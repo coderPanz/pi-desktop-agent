@@ -60,9 +60,13 @@ const mainOptions = {
 // preload 层打包配置
 const preloadOptions = {
   ...shared,
-  entryPoints: [path.join(appRoot, "src/preload/index.ts")],
-  // eletron 的 preload 沙盒环境不支持 esm，因为沙盒环境下只做了 cjs 的适配，没有 esm 加载器。
-  outfile: path.join(outDir, "preload/index.cjs"),
+  entryPoints: {
+    index: path.join(appRoot, "src/preload/index.ts"),
+    subapp: path.join(appRoot, "src/subapp-preload/index.ts"),
+  },
+  // Electron sandbox preload 只支持 CJS；主窗口与 Subapp 使用不同的窄桥。
+  outdir: path.join(outDir, "preload"),
+  outExtension: { ".js": ".cjs" },
   format: "cjs" as const,
 }
 
