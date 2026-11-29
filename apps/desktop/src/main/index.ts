@@ -21,6 +21,7 @@ import { registerIpc } from "./ipc.ts"
 import { DesktopRuntime } from "./runtime.ts"
 import { loadDesktopEnv } from "./config.ts"
 import { registerSubappScheme } from "./subapps/electron-runtime-adapter.ts"
+import { registerSubappInstallIpc } from "./subapps/ipc.ts"
 import { SubappPlatform } from "./subapps/platform.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
@@ -40,6 +41,7 @@ if (!gotLock) {
   let runtime: DesktopRuntime | undefined // 桌面端 harness 运行时
   let unregisterIpc: (() => void) | undefined // 注销 IPC 回调
   let subappPlatform: SubappPlatform | undefined
+  let unregisterSubappIpc: (() => void) | undefined
   //  停流程：「停推送 → 结算审批 → 停帧 → 关 Harness」
   let stopping: Promise<void> | undefined
 
@@ -133,6 +135,8 @@ if (!gotLock) {
       console.log("[main] 开始收尾：停推送 → 结算审批 → 停帧 → 关 Harness")
       unregisterIpc?.() // 注销 IPC 回调，也就是注销 pi.invoke 的ipc监听
       unregisterIpc = undefined
+      unregisterSubappIpc?.()
+      unregisterSubappIpc = undefined
       await subappPlatform?.close()
       subappPlatform = undefined
       await runtime?.close()
@@ -183,7 +187,9 @@ if (!gotLock) {
         dataRoot: runtime.info.dataDir,
         host: mainWindow,
         preload: path.join(mainDir, "../preload/subapp.cjs"),
+        buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
       })
+      unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()
     })
     .catch((error: unknown) => {

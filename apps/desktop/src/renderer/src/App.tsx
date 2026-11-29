@@ -10,6 +10,7 @@ import { Icon } from "./components/Icon.tsx"
 import { MessageList } from "./components/MessageList.tsx"
 import { HostFailureBanner } from "./components/HostFailureBanner.tsx"
 import { ModelSettingsDialog } from "./components/ModelSettingsDialog.tsx"
+import { SubappInstallDialog } from "./components/SubappInstallDialog.tsx"
 import {
   compactionFailure,
   generationFailure,
@@ -35,6 +36,7 @@ export function App() {
   // 模型配置（密钥不回显）；保存后只影响新建会话
   const modelSettings = useModelSettings(host.loaded)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
   // 文件在卡片内被编辑后，用它触发「本轮改动」刷新
   const [changesRevision, setChangesRevision] = useState(0)
   // 当前活动会话的 id【界面： 左侧会话列表的“选中项”】相当于整个界面的数据源指针
@@ -300,6 +302,13 @@ export function App() {
           onClearKey={modelSettings.clearKey}
         />
       ) : null}
+
+      {installCandidateId === null ? null : <SubappInstallDialog candidateId={installCandidateId} onClose={() => {
+        const url = new URL(window.location.href)
+        url.searchParams.delete("subappInstall")
+        window.history.replaceState({}, "", url)
+        setInstallCandidateId(null)
+      }} />}
 
       <HostFailureBanner status={host.status} restarting={busyAction === "重启"} onRestart={() => {
         void run("重启", host.restart)

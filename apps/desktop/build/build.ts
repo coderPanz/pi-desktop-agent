@@ -5,6 +5,7 @@
  *   tsx build/build.ts --gate    只构建 main，并用 Electron 跑存储验证
  */
 import { spawn } from "node:child_process" // 创建子进程-跑程序
+import { copyFile, mkdir } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url" // 将 file URL 转为标准 path
 
@@ -80,6 +81,13 @@ async function buildPreload(): Promise<void> {
   await esbuild(preloadOptions)
 }
 
+/** Build Worker 作为独立 Node 入口保留，不能被 main bundle 内联后在主进程执行。 */
+async function buildSubappWorker(): Promise<void> {
+  const directory = path.join(outDir, "build")
+  await mkdir(directory, { recursive: true })
+  await copyFile(path.join(appRoot, "build/subapp-build-worker.mjs"), path.join(directory, "subapp-build-worker.mjs"))
+}
+
 // 构建渲染进程
 async function buildRenderer(): Promise<void> {
   await viteBuild({ configFile: path.join(appRoot, "vite.config.ts") })
@@ -130,6 +138,7 @@ function spawnApp(devServerUrl?: string) {
 async function runDev(): Promise<void> {
   await buildMain()
   await buildPreload()
+  await buildSubappWorker()
 
   // 编程式启动 Vite dev server（复用同一份 vite.config.ts，renderer 改动走 HMR）
   const server = await createServer({
@@ -197,6 +206,7 @@ if (isGate) {
   // 默认：全量构建一次就结束，不 watch、不拉起 Electron
   await buildMain()
   await buildPreload()
+  await buildSubappWorker()
   await buildRenderer()
-  console.log("[build] 完成：dist/main、dist/preload、dist/renderer")
+  console.log("[build] 完成：dist/main、dist/preload、dist/build、dist/renderer")
 }

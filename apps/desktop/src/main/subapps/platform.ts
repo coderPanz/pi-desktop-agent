@@ -2,24 +2,32 @@ import { readFile } from "node:fs/promises"
 import path from "node:path"
 
 import type { BrowserWindow } from "electron"
-import type { SubappInstallation } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
 
 import { ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
-import { SubappPackageError } from "./package-store.ts"
+import { SubappInstaller } from "./installer.ts"
+import { SubappPackageBuilder } from "./package-builder.ts"
+import { SubappInstallCandidateStore, SubappPackageError } from "./package-store.ts"
 import { SubappRuntimeManager } from "./runtime-manager.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
   readonly installations: SubappInstallationStore
   readonly runtimes: SubappRuntimeManager
+  readonly #builder: SubappPackageBuilder
+  readonly #candidates: SubappInstallCandidateStore
+  readonly #installer: SubappInstaller
 
-  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager }) {
+  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller }) {
     this.installations = input.installations
     this.runtimes = input.runtimes
+    this.#builder = input.builder
+    this.#candidates = input.candidates
+    this.#installer = input.installer
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const runtimes = new SubappRuntimeManager({
@@ -30,7 +38,30 @@ export class SubappPlatform {
         resolvePackage: async installation => await resolvePackage(input.dataRoot, installation),
       }),
     })
-    return new SubappPlatform({ installations, runtimes })
+    const candidates = new SubappInstallCandidateStore()
+    return new SubappPlatform({
+      installations,
+      runtimes,
+      candidates,
+      builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker }),
+      installer: new SubappInstaller({ candidates, installations }),
+    })
+  }
+
+  async buildInstallCandidate(input: { manifest: SubappPackageManifest; source: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
+    const published = await this.#builder.buildAndPublish(input.manifest, input.source)
+    return this.#candidates.create({ packageHash: published.packageHash, manifest: input.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
+  }
+
+  getInstallReview(input: { candidateId: string; trustedSenderId: number }): SubappInstallReview {
+    const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
+    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, expiresAt: candidate.expiresAt, manifest: candidate.manifest }
+  }
+
+  async confirmInstall(input: { candidateId: string; trustedSenderId: number; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {
+    const installation = await this.#installer.confirm(input)
+    await this.runtimes.start(installation.installationId)
+    return (await this.installations.get(installation.installationId)) ?? installation
   }
 
   /** 应用重启后只恢复此前 ready 的 installation；缺 package 或启动失败保持 failed，不回退到主进程执行。 */

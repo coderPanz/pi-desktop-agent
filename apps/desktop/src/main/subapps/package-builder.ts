@@ -39,7 +39,9 @@ export class SubappPackageBuilder {
     try {
       const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
         const child = spawn(sandbox.prefix[0]!, [...sandbox.prefix.slice(1), process.execPath, this.#worker, input, output], {
-          stdio: ["ignore", "ignore", "pipe"], env: { PATH: process.env.PATH ?? "" },
+          stdio: ["ignore", "ignore", "pipe"],
+          // Electron 主进程中的 process.execPath 指向 Electron binary；显式切到 Node worker 模式。
+          env: { PATH: process.env.PATH ?? "", ELECTRON_RUN_AS_NODE: "1" },
         })
         let stderr = ""
         child.stderr.on("data", chunk => { stderr = `${stderr}${String(chunk)}`.slice(-8_192) })

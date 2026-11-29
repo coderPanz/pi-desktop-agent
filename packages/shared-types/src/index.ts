@@ -75,7 +75,7 @@ export type {
 export type { ApprovalPush, PushChannel, PushMap, Subscribe } from "./push.ts"
 
 export { IPC_INVOKE_CHANNEL, PUSH_CHANNELS } from "./bridge.ts"
-export type { BridgeInvoke, BridgeSubscribe, PiBridge } from "./bridge.ts"
+export type { BridgeInvoke, BridgeSubscribe, PiBridge, SubappHostBridge } from "./bridge.ts"
 
 export type {
   SubappCapabilityName,
@@ -85,5 +85,7 @@ export type {
   SubappInstallationState,
   SubappInstallation,
   SubappInstallCandidate,
+  SubappInstallReview,
+  SubappInstallConfirmation,
   SubappRuntimeStatus,
 } from "./subapps.ts"

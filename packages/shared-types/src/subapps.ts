@@ -72,6 +72,18 @@ export interface SubappInstallCandidate {
   consumedAt?: number
 }
 
+export interface SubappInstallReview {
+  candidateId: string
+  packageHash: string
+  expiresAt: number
+  manifest: SubappPackageManifest
+}
+
+export interface SubappInstallConfirmation {
+  candidateId: string
+  grantedCapabilities: readonly SubappCapabilityName[]
+}
+
 export interface SubappRuntimeStatus {
   installationId: string
   ui: "stopped" | "starting" | "ready" | "failed"

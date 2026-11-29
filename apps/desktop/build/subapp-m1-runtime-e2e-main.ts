@@ -4,11 +4,9 @@ import os from "node:os"
 import path from "node:path"
 
 import { app, BrowserWindow, WebContentsView } from "electron"
-import type { SubappGrant, SubappPackageManifest } from "@pi/shared-types"
+import type { SubappPackageManifest } from "@pi/shared-types"
 
 import { registerSubappScheme } from "../src/main/subapps/electron-runtime-adapter.ts"
-import { SubappInstallationStore } from "../src/main/subapps/installation-store.ts"
-import { SubappPackageStore } from "../src/main/subapps/package-store.ts"
 import { SubappPlatform } from "../src/main/subapps/platform.ts"
 
 registerSubappScheme()
@@ -30,24 +28,26 @@ const run = async (): Promise<void> => {
     await mkdir(path.join(source, "ui"), { recursive: true })
     await mkdir(path.join(source, "service"), { recursive: true })
     await writeFile(path.join(source, "ui/index.html"), "<!doctype html><script>document.title = `${typeof process}|${typeof require}|${typeof window.piSubapp}`</script>")
-    await writeFile(path.join(source, "service/index.js"), "globalThis.__serviceStarted = true")
-    const published = await new SubappPackageStore(root).publish(manifest, source)
-    const installationId = "runtime-e2e-installation"
-    const grant: SubappGrant = { installationId, packageId: manifest.packageId, packageVersion: manifest.packageVersion, grantedAt: Date.now(), capabilities: [] }
-    const installations = new SubappInstallationStore(root)
-    await installations.create({ installationId, packageId: manifest.packageId, packageVersion: manifest.packageVersion, packageHash: published.packageHash, grant })
+    await writeFile(path.join(source, "service/index.ts"), "globalThis.__serviceStarted = true")
 
     await app.whenReady()
     host = new BrowserWindow({ show: false })
-    platform = await SubappPlatform.open({ dataRoot: root, host, preload: path.resolve("apps/desktop/dist/preload/subapp.cjs") })
-    assert.equal((await platform.runtimes.start(installationId)).service, "ready")
-    assert.equal((await installations.get(installationId))?.state, "ready")
+    platform = await SubappPlatform.open({
+      dataRoot: root,
+      host,
+      preload: path.resolve("apps/desktop/dist/preload/subapp.cjs"),
+      buildWorker: path.resolve("apps/desktop/dist/build/subapp-build-worker.mjs"),
+    })
+    const candidate = await platform.buildInstallCandidate({ manifest, source, trustedSenderId: host.webContents.id })
+    const installation = await platform.confirmInstall({ candidateId: candidate.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: [] })
+    assert.equal(installation.state, "ready")
+    assert.equal((await platform.installations.get(installation.installationId))?.state, "ready")
     const views = host.contentView.children.filter((view): view is WebContentsView => view instanceof WebContentsView)
     assert.equal(views.length, 2)
     const title = await views[0]!.webContents.executeJavaScript("document.title")
     assert.equal(title, "undefined|undefined|object")
-    await platform.runtimes.disable(installationId)
-    assert.equal((await installations.get(installationId))?.state, "disabled")
+    await platform.runtimes.disable(installation.installationId)
+    assert.equal((await platform.installations.get(installation.installationId))?.state, "disabled")
     console.log("✓ M1 Runtime E2E｜不可变 package → installation → sandboxed UI/Service Runtime → 禁用通过")
   } catch (error) {
     console.error("M1 Runtime E2E 失败", error)

@@ -12,6 +12,7 @@
  */
 import type { IpcChannel, IpcRequest, IpcResult } from "./ipc.ts"
 import type { PushChannel, PushMap } from "./push.ts"
+import type { SubappInstallConfirmation, SubappInstallReview, SubappInstallation } from "./subapps.ts"
 
 /**
  * 一条命令：成功带值，失败带码。
@@ -35,7 +36,14 @@ export type BridgeSubscribe = <K extends PushChannel>(
 export const IPC_INVOKE_CHANNEL = "pi:invoke"
 export const PUSH_CHANNELS: readonly PushChannel[] = ["view", "host.status", "approval", "submission", "conv.title"]
 
+export type SubappHostBridge = {
+  /** 安装确认使用固定 IPC；不暴露通用的 Subapp IPC channel。 */
+  readonly getInstallReview: (candidateId: string) => Promise<SubappInstallReview>
+  readonly confirmInstall: (request: SubappInstallConfirmation) => Promise<SubappInstallation>
+}
+
 export type PiBridge = {
   readonly invoke: BridgeInvoke
   readonly subscribe: BridgeSubscribe
+  readonly subapps: SubappHostBridge
 }

@@ -10,7 +10,7 @@ import { contextBridge, ipcRenderer } from "electron"
 
 // IPC_INVOKE_CHANNEL：“pi:invoke”
 import { IPC_INVOKE_CHANNEL, PUSH_CHANNELS } from "@pi/shared-types"
-import type { BridgeInvoke, BridgeSubscribe, PiBridge } from "@pi/shared-types"
+import type { BridgeInvoke, BridgeSubscribe, PiBridge, SubappHostBridge } from "@pi/shared-types"
 
 // 渲染进程发起调用、等待主进程返回结果，返回 Promise
 const invoke: BridgeInvoke = async (channel, request) => await ipcRenderer.invoke(IPC_INVOKE_CHANNEL, channel, request)
@@ -34,9 +34,15 @@ const subscribe: BridgeSubscribe = (channel, listener) => {
   
 }
 
+const subapps: SubappHostBridge = Object.freeze({
+  getInstallReview: async candidateId => await ipcRenderer.invoke("pi:subapps:get-install-review", candidateId),
+  confirmInstall: async request => await ipcRenderer.invoke("pi:subapps:confirm-install", request),
+})
+
 const api: PiBridge & { debug: { ping(): string } } = {
   invoke,
   subscribe,
+  subapps,
   // 渲染进程是否真的拿到桥：占位页与自测用它确认。
   debug: { ping: () => "pong" },
 }
