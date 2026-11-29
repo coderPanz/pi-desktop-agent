@@ -28,7 +28,8 @@
     "p0:subapps:extension-proxy": "tsx apps/desktop/build/subapp-p0-extension-proxy.ts",
     "p0:subapps:service-runtime": "pnpm --filter @pi/desktop exec electron build/subapp-p0-service-runtime.mjs",
     "p0:subapps:storage-broker": "tsx apps/desktop/build/subapp-p0-storage-broker.ts",
-    "p0:subapps:e2e": "tsx apps/desktop/build/run-subapp-p0-e2e.ts"
+    "p0:subapps:e2e": "tsx apps/desktop/build/run-subapp-p0-e2e.ts",
+    "m1:subapps:package-store": "tsx apps/desktop/build/subapp-m1-package-store.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",
