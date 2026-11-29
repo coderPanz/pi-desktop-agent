@@ -20,16 +20,25 @@ const run = async (): Promise<void> => {
   const sessions = new SubappAiSessionManager({ dataRoot })
 
   try {
+    await sessions.saveContextSnapshot("beta-installation", { id: "selected-content-01", createdAt: 2, source: "user-selected-main-conversation", content: { text: "用户明确选择的上下文" } })
+    assert.deepEqual(await sessions.readContextSnapshot("beta-installation", "selected-content-01"), { id: "selected-content-01", createdAt: 2, source: "user-selected-main-conversation", content: { text: "用户明确选择的上下文" } })
+    assert.equal(await sessions.readContextSnapshot("alpha-installation", "selected-content-01"), undefined)
     const alpha = await sessions.openDefault("alpha-installation")
     const beta = await sessions.openDefault("beta-installation", {
       id: "user-approved-snapshot-01",
       createdAt: 1,
       source: "user-selected-main-conversation",
     })
+    const alphaWorkspace = await sessions.openSession({ installationId: "alpha-installation", name: "workspace", profile: "coding-readonly", grantedCapabilities: ["workspace.read", "workspace.write", "command.run"] })
 
     assert.notEqual(alpha.storageFile, mainStorageFile)
     assert.notEqual(beta.storageFile, mainStorageFile)
     assert.notEqual(alpha.storageFile, beta.storageFile)
+    assert.notEqual(alpha.storageFile, alphaWorkspace.storageFile)
+    assert.equal(alphaWorkspace.sessionId, "subapp:alpha-installation:workspace")
+    assert.equal(alphaWorkspace.profile, "coding-readonly")
+    assert.deepEqual(alphaWorkspace.toolNames, [])
+    assert.deepEqual(alphaWorkspace.allowedTools, ["workspace.read"])
     assert.equal(alpha.contextSnapshot, undefined)
     assert.deepEqual(beta.contextSnapshot, {
       id: "user-approved-snapshot-01",
@@ -42,6 +51,10 @@ const run = async (): Promise<void> => {
     assert.match(beta.sessionId, /^subapp:beta-installation:default$/)
     assert.notEqual(alpha.storageFile, path.join(dataRoot, "host", "main.sqlite"))
 
+    await assert.rejects(
+      async () => await sessions.openSession({ installationId: "alpha-installation", name: "../forged", profile: "analysis" }),
+      /名称无效/,
+    )
     await assert.rejects(
       async () => await sessions.openDefault("../forged-installation"),
       /受验证的 installationId/,

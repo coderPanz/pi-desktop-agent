@@ -81,7 +81,7 @@ export interface SubappInstallCandidate {
 }
 
 /** Public SDK v1 的低风险操作；payload 不包含 installationId，可信身份由 WebContents 重算。 */
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run"
 
 export interface SubappSdkRequest {
   operation: SubappSdkOperation

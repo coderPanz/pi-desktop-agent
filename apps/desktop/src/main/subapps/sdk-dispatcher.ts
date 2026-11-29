@@ -5,6 +5,7 @@ import { appendFile, mkdir, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 
 import { StorageBroker } from "./storage-broker.ts"
+import type { SubappAiProfile } from "./ai-session-manager.ts"
 import type { SubappSdkDispatcher } from "./electron-runtime-adapter.ts"
 import { SubappPackageError } from "./package-store.ts"
 
@@ -14,11 +15,13 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #storage = new Map<string, StorageBroker>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
+  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string }>
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string }>) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
+    this.#aiRun = aiRun
   }
 
   async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown> {
@@ -34,6 +37,16 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
 
   async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown> {
     const { installation, request } = input
+    if (request.operation === "ai.run") {
+      if (input.source !== "service") throw new SubappPackageError("AI run 仅允许 Subapp Service Runtime 请求。")
+      if (!installation.grant.capabilities.includes("ai.run")) throw new SubappPackageError("用户未授予 ai.run capability。")
+      const sessionName = request.payload["sessionName"]
+      const profile = request.payload["profile"]
+      const prompt = request.payload["prompt"]
+      if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
+      if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
+      return await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt })
+    }
     if (request.operation === "network.fetch") {
       if (!installation.grant.capabilities.includes("network.fetch")) throw new SubappPackageError("用户未授予 network.fetch capability。")
       const urlText = request.payload["url"]
@@ -143,6 +156,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     return storage
   }
 }
+
+const isAiProfile = (value: string): value is SubappAiProfile => ["analysis", "coding-readonly", "coding-workspace", "coding-git", "coding-networked", "automation"].includes(value)
 
 const isJsonValue = (value: unknown): value is JsonValue => {
   if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return true

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises"
 import path from "node:path"
 
 import type { BrowserWindow } from "electron"
+import type { ModelRef } from "@earendil-works/pi-durable"
 import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
 
 import { ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
@@ -12,6 +13,9 @@ import { SubappPackageBuilder } from "./package-builder.ts"
 import { SubappInstallCandidateStore, SubappPackageError } from "./package-store.ts"
 import { SubappRuntimeManager } from "./runtime-manager.ts"
 import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
+import { SubappAiSessionManager } from "./ai-session-manager.ts"
+import { SubappAiRunGovernor } from "./ai-run-governor.ts"
+import { createIsolatedHarnessRunner, SubappAiService } from "./ai-service.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -21,22 +25,26 @@ export class SubappPlatform {
   readonly #candidates: SubappInstallCandidateStore
   readonly #installer: SubappInstaller
   readonly #sdk: SubappSdkBrokerDispatcher
+  readonly aiSessions: SubappAiSessionManager
 
-  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher }) {
+  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager }) {
     this.installations = input.installations
     this.runtimes = input.runtimes
     this.#builder = input.builder
     this.#candidates = input.candidates
     this.#installer = input.installer
     this.#sdk = input.sdk
+    this.aiSessions = input.aiSessions
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
     const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
-    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot })
+    const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps") })
+    const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
+    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }))
     const runtimes = new SubappRuntimeManager({
       installations,
       factory: new ElectronSubappRuntimeFactory({
@@ -54,6 +62,7 @@ export class SubappPlatform {
       builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker }),
       installer: new SubappInstaller({ candidates, installations }),
       sdk,
+      aiSessions,
     })
   }
 
@@ -86,6 +95,7 @@ export class SubappPlatform {
   async close(): Promise<void> {
     await this.runtimes.stopAll()
     await this.#sdk.close()
+    await this.aiSessions.close()
   }
 }
 

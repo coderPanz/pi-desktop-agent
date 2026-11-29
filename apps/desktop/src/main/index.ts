@@ -189,6 +189,7 @@ if (!gotLock) {
         preload: path.join(mainDir, "../preload/subapp.cjs"),
         buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
         workspaceRoot: runtime.paths.workspace,
+        model: runtime.info.model,
       })
       unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()
