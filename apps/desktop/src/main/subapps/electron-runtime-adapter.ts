@@ -1,9 +1,9 @@
 import path from "node:path"
 import { readFile } from "node:fs/promises"
 
-import { protocol, WebContentsView } from "electron"
+import { ipcMain, protocol, WebContentsView } from "electron"
 import type { BrowserWindow } from "electron"
-import type { SubappInstallation } from "@pi/shared-types"
+import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
 
 import type { SubappRuntimeFactory, SubappRuntimeHandle } from "./runtime-manager.ts"
 import { SubappPackageError } from "./package-store.ts"
@@ -12,6 +12,11 @@ const scheme = "pi-subapp"
 const packageRoots = new Map<string, string>()
 let protocolInstalled = false
 let schemeRegistered = false
+const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
+
+export interface SubappSdkDispatcher {
+  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown>
+}
 
 /** 必须在 app.whenReady() 前调用；否则 Electron 不会把自定义 scheme 当成安全标准 origin。 */
 export const registerSubappScheme = (): void => {
@@ -27,6 +32,11 @@ export const registerSubappScheme = (): void => {
 export const installSubappProtocol = (): void => {
   if (protocolInstalled) return
   protocolInstalled = true
+  ipcMain.handle("pi-subapp:sdk", async (event, request: unknown) => {
+    const dispatch = sdkSenders.get(event.sender.id)
+    if (dispatch === undefined || !isSdkRequest(request)) throw new SubappPackageError("不受信任或无效的 Subapp SDK 请求。")
+    return await dispatch(request)
+  })
   protocol.handle(scheme, async request => {
     const url = new URL(request.url)
     const root = packageRoots.get(url.hostname)
@@ -57,32 +67,42 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   readonly #host: BrowserWindow
   readonly #preload: string
   readonly #resolvePackage: (installation: SubappInstallation) => Promise<string>
+  readonly #dispatcher: SubappSdkDispatcher
 
-  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string> }) {
+  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#resolvePackage = input.resolvePackage
+    this.#dispatcher = input.dispatcher
   }
 
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
     const packageRoot = await this.#resolvePackage(installation)
-    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot })
+    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher })
   }
 }
+
+const isSdkRequest = (value: unknown): value is SubappSdkRequest =>
+  typeof value === "object" && value !== null
+  && typeof (value as { operation?: unknown }).operation === "string"
+  && typeof (value as { payload?: unknown }).payload === "object"
+  && (value as { payload?: unknown }).payload !== null
 
 class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #host: BrowserWindow
   readonly #preload: string
   readonly #installation: SubappInstallation
   readonly #packageRoot: string
+  readonly #dispatcher: SubappSdkDispatcher
   #ui: WebContentsView | undefined
   #service: WebContentsView | undefined
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
     this.#packageRoot = input.packageRoot
+    this.#dispatcher = input.dispatcher
   }
 
   async start(): Promise<void> {
@@ -95,7 +115,8 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#host.contentView.addChildView(this.#service)
     this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     this.#service.setBounds({ x: 0, y: 0, width: 1, height: 1 })
-    for (const view of [this.#ui, this.#service]) {
+    for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
+      sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request }))
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
       view.webContents.on("will-navigate", event => event.preventDefault())
     }
@@ -107,6 +128,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
 
   async stop(): Promise<void> {
     for (const view of [this.#ui, this.#service]) {
+      if (view !== undefined) sdkSenders.delete(view.webContents.id)
       if (view !== undefined && !view.webContents.isDestroyed()) view.webContents.close()
     }
     this.#ui = undefined

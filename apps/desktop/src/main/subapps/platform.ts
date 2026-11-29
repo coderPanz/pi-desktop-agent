@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 
@@ -10,6 +11,7 @@ import { SubappInstaller } from "./installer.ts"
 import { SubappPackageBuilder } from "./package-builder.ts"
 import { SubappInstallCandidateStore, SubappPackageError } from "./package-store.ts"
 import { SubappRuntimeManager } from "./runtime-manager.ts"
+import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -18,24 +20,30 @@ export class SubappPlatform {
   readonly #builder: SubappPackageBuilder
   readonly #candidates: SubappInstallCandidateStore
   readonly #installer: SubappInstaller
+  readonly #sdk: SubappSdkBrokerDispatcher
 
-  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller }) {
+  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher }) {
     this.installations = input.installations
     this.runtimes = input.runtimes
     this.#builder = input.builder
     this.#candidates = input.candidates
     this.#installer = input.installer
+    this.#sdk = input.sdk
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
+    const workspaceRoot = path.resolve(input.workspaceRoot)
+    const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
+    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot })
     const runtimes = new SubappRuntimeManager({
       installations,
       factory: new ElectronSubappRuntimeFactory({
         host: input.host,
         preload: input.preload,
         resolvePackage: async installation => await resolvePackage(input.dataRoot, installation),
+        dispatcher: sdk,
       }),
     })
     const candidates = new SubappInstallCandidateStore()
@@ -45,6 +53,7 @@ export class SubappPlatform {
       candidates,
       builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker }),
       installer: new SubappInstaller({ candidates, installations }),
+      sdk,
     })
   }
 
@@ -76,6 +85,7 @@ export class SubappPlatform {
 
   async close(): Promise<void> {
     await this.runtimes.stopAll()
+    await this.#sdk.close()
   }
 }
 

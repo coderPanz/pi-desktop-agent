@@ -33,12 +33,20 @@ export interface SubappPackageManifest {
   capabilities: readonly SubappCapabilityRequest[]
 }
 
+/** 最终 grant 必须保存 scope；能力名称本身不足以表达 workspace root 或 network host 边界。 */
+export interface SubappCapabilityGrant {
+  name: SubappCapabilityName
+  scopes: readonly string[]
+}
+
 export interface SubappGrant {
   installationId: string
   packageId: string
   packageVersion: string
   grantedAt: number
   capabilities: readonly SubappCapabilityName[]
+  /** 与 capabilities 同步的最终 scope 快照；缺项等于该能力没有 scope。 */
+  scopedCapabilities: readonly SubappCapabilityGrant[]
 }
 
 export type SubappInstallationState =
@@ -70,6 +78,14 @@ export interface SubappInstallCandidate {
   trustedSenderId: number
   expiresAt: number
   consumedAt?: number
+}
+
+/** Public SDK v1 的低风险操作；payload 不包含 installationId，可信身份由 WebContents 重算。 */
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch"
+
+export interface SubappSdkRequest {
+  operation: SubappSdkOperation
+  payload: Record<string, unknown>
 }
 
 export interface SubappInstallReview {

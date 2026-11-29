@@ -16,6 +16,7 @@ const run = async (): Promise<void> => {
     packageVersion: "1.0.0",
     grantedAt: 1,
     capabilities: ["workspace.read"],
+    scopedCapabilities: [{ name: "workspace.read", scopes: ["workspace:demo", "docs"] }],
   }
   try {
     const store = new SubappInstallationStore(root)

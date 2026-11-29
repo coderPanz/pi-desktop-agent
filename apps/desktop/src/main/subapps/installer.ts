@@ -34,6 +34,9 @@ export class SubappInstaller {
       packageVersion: candidate.manifest.packageVersion,
       grantedAt: now,
       capabilities: granted,
+      scopedCapabilities: candidate.manifest.capabilities
+        .filter(capability => granted.includes(capability.name))
+        .map(capability => ({ name: capability.name, scopes: capability.scopes ?? [] })),
     }
     return await this.#installations.create({
       installationId,

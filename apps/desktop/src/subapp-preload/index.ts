@@ -1,14 +1,32 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-/**
- * Subapp 专用 preload。不要复用主窗口的 window.pi；这里只暴露版本化 Public SDK 的最小生命周期面。
- * M2 会在此基础上增加经 Capability Broker 验证的 workspace / storage / network 方法。
- */
+import type { SubappSdkOperation } from "@pi/shared-types"
+
+/** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
+const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
+  await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
+
 const api = Object.freeze({
   apiVersion: 1,
-  runtime: Object.freeze({
-    ready: (): Promise<{ accepted: boolean }> => ipcRenderer.invoke("pi-subapp:runtime-ready"),
+  storage: Object.freeze({
+    get: async (key: string): Promise<unknown> => await invoke("storage.kv.get", { key }),
+    set: async (key: string, value: unknown): Promise<void> => await invoke("storage.kv.set", { key, value }),
+    records: Object.freeze({
+      put: async (collection: string, key: string, value: unknown): Promise<void> => await invoke("storage.records.put", { collection, key, value }),
+      list: async (collection: string): Promise<readonly { key: string; value: unknown }[]> => await invoke("storage.records.list", { collection }),
+    }),
+    blobs: Object.freeze({
+      put: async (bytes: Uint8Array): Promise<{ id: string; bytes: number }> => await invoke("storage.blobs.put", { bytes }),
+      get: async (id: string): Promise<Uint8Array | undefined> => await invoke("storage.blobs.get", { id }),
+      delete: async (id: string): Promise<boolean> => await invoke("storage.blobs.delete", { id }),
+    }),
   }),
+  workspace: Object.freeze({
+    readText: async (path: string): Promise<string> => await invoke("workspace.read", { path }),
+    list: async (path = "."): Promise<readonly string[]> => await invoke("workspace.list", { path }),
+  }),
+  system: Object.freeze({ notify: async (title: string, body: string): Promise<void> => await invoke("system.notify", { title, body }) }),
+  network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
 })
 
 contextBridge.exposeInMainWorld("piSubapp", api)

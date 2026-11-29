@@ -34,7 +34,8 @@
     "m1:subapps:runtime-manager": "tsx apps/desktop/build/subapp-m1-runtime-manager.ts",
     "m1:subapps:runtime-e2e": "pnpm --filter @pi/desktop build && tsx apps/desktop/build/run-subapp-m1-runtime-e2e.ts",
     "m1:subapps:package-builder": "tsx apps/desktop/build/subapp-m1-package-builder.ts",
-    "m1:subapps:installer": "tsx apps/desktop/build/subapp-m1-installer.ts"
+    "m1:subapps:installer": "tsx apps/desktop/build/subapp-m1-installer.ts",
+    "m2:subapps:network-broker": "tsx apps/desktop/build/subapp-m2-network-broker.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",

@@ -11,7 +11,7 @@ import { SubappRuntimeManager, type SubappRuntimeFactory } from "../src/main/sub
 const run = async (): Promise<void> => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-m1-runtime-"))
   const installationId = "runtime-installation"
-  const grant: SubappGrant = { installationId, packageId: "demo", packageVersion: "1.0.0", grantedAt: 1, capabilities: [] }
+  const grant: SubappGrant = { installationId, packageId: "demo", packageVersion: "1.0.0", grantedAt: 1, capabilities: [], scopedCapabilities: [] }
   let starts = 0
   let stops = 0
   const factory: SubappRuntimeFactory = {

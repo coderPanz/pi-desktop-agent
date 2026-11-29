@@ -18,6 +18,7 @@ const run = async (): Promise<void> => {
     await assert.rejects(async () => await installer.confirm({ candidateId: candidate.candidateId, trustedSenderId: 1, grantedCapabilities: [], now: 2 }), /必须授予/)
     const installation = await installer.confirm({ candidateId: candidate.candidateId, trustedSenderId: 1, grantedCapabilities: ["workspace.read"], now: 3 })
     assert.deepEqual(installation.grant.capabilities, ["workspace.read"])
+    assert.deepEqual(installation.grant.scopedCapabilities, [{ name: "workspace.read", scopes: [] }])
     await assert.rejects(async () => await installer.confirm({ candidateId: candidate.candidateId, trustedSenderId: 1, grantedCapabilities: ["workspace.read"], now: 4 }), /只能确认一次/)
     console.log("✓ M1 Installer｜候选 sender、必需授权、最小 grant 与单次确认通过")
   } finally { await rm(root, { recursive: true, force: true }) }
