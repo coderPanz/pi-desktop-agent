@@ -31,7 +31,10 @@
     "p0:subapps:e2e": "tsx apps/desktop/build/run-subapp-p0-e2e.ts",
     "m1:subapps:package-store": "tsx apps/desktop/build/subapp-m1-package-store.ts",
     "m1:subapps:installation-store": "tsx apps/desktop/build/subapp-m1-installation-store.ts",
-    "m1:subapps:runtime-manager": "tsx apps/desktop/build/subapp-m1-runtime-manager.ts"
+    "m1:subapps:runtime-manager": "tsx apps/desktop/build/subapp-m1-runtime-manager.ts",
+    "m1:subapps:runtime-e2e": "pnpm --filter @pi/desktop build && tsx apps/desktop/build/run-subapp-m1-runtime-e2e.ts",
+    "m1:subapps:package-builder": "tsx apps/desktop/build/subapp-m1-package-builder.ts",
+    "m1:subapps:installer": "tsx apps/desktop/build/subapp-m1-installer.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",

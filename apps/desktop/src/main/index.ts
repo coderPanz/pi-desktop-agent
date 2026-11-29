@@ -20,11 +20,15 @@ import { registerIpc } from "./ipc.ts"
 /** 纯 Node 的运行时装配（存储 → Harness → 会话/帧/审批/路由）； */
 import { DesktopRuntime } from "./runtime.ts"
 import { loadDesktopEnv } from "./config.ts"
+import { registerSubappScheme } from "./subapps/electron-runtime-adapter.ts"
+import { SubappPlatform } from "./subapps/platform.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
 const mainDir = path.dirname(fileURLToPath(import.meta.url))
 if (!app.isPackaged) loadDesktopEnv(path.resolve(app.getAppPath(), "../../.env"))
 const devServerUrl = process.env.PI_DEV_SERVER_URL
+// 必须在 Electron ready 前注册，确保 pi-subapp:// 是受 Chromium 同源策略保护的标准 origin。
+registerSubappScheme()
 
 // 单例锁
 const gotLock = app.requestSingleInstanceLock()
@@ -35,6 +39,7 @@ if (!gotLock) {
   let mainWindow: BrowserWindow | undefined // 主窗口
   let runtime: DesktopRuntime | undefined // 桌面端 harness 运行时
   let unregisterIpc: (() => void) | undefined // 注销 IPC 回调
+  let subappPlatform: SubappPlatform | undefined
   //  停流程：「停推送 → 结算审批 → 停帧 → 关 Harness」
   let stopping: Promise<void> | undefined
 
@@ -128,6 +133,8 @@ if (!gotLock) {
       console.log("[main] 开始收尾：停推送 → 结算审批 → 停帧 → 关 Harness")
       unregisterIpc?.() // 注销 IPC 回调，也就是注销 pi.invoke 的ipc监听
       unregisterIpc = undefined
+      await subappPlatform?.close()
+      subappPlatform = undefined
       await runtime?.close()
       runtime = undefined
       console.log("[main] 收尾完成")
@@ -172,6 +179,12 @@ if (!gotLock) {
       console.log("[main] 运行时就绪", { dataDir: runtime.info.dataDir })
 
       mainWindow = await createWindow()
+      subappPlatform = await SubappPlatform.open({
+        dataRoot: runtime.info.dataDir,
+        host: mainWindow,
+        preload: path.join(mainDir, "../preload/subapp.cjs"),
+      })
+      await subappPlatform.restore()
     })
     .catch((error: unknown) => {
       console.error("启动失败：", error)

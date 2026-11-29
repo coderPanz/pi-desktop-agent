@@ -70,12 +70,17 @@ export class SubappInstallCandidateStore {
     return candidate
   }
 
-  consume(candidateId: string, trustedSenderId: number, now: number = Date.now()): SubappInstallCandidate {
+  inspect(candidateId: string, trustedSenderId: number, now: number = Date.now()): SubappInstallCandidate {
     const candidate = this.#candidates.get(candidateId)
     if (candidate === undefined) throw new SubappPackageError("安装候选不存在。")
     if (candidate.trustedSenderId !== trustedSenderId) throw new SubappPackageError("安装候选不属于当前可信 sender。")
     if (candidate.expiresAt <= now) throw new SubappPackageError("安装候选已过期。")
     if (candidate.consumedAt !== undefined) throw new SubappPackageError("安装候选只能确认一次。")
+    return candidate
+  }
+
+  consume(candidateId: string, trustedSenderId: number, now: number = Date.now()): SubappInstallCandidate {
+    const candidate = this.inspect(candidateId, trustedSenderId, now)
     const consumed = { ...candidate, consumedAt: now }
     this.#candidates.set(candidateId, consumed)
     return consumed

@@ -50,6 +50,8 @@ export {
   sandboxModeFromEnv,
   sandboxNetworkFromEnv,
   SANDBOX_EXEC,
+  prepareSandbox,
+  sandboxCommand,
   seatbeltAvailable,
   type SandboxMode,
   type SandboxNetwork,
