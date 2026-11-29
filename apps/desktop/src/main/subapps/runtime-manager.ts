@@ -1,0 +1,93 @@
+import type { SubappInstallation, SubappRuntimeStatus } from "@pi/shared-types"
+
+import type { SubappInstallationStore } from "./installation-store.ts"
+import { SubappPackageError } from "./package-store.ts"
+
+export interface SubappRuntimeHandle {
+  start(): Promise<void>
+  stop(): Promise<void>
+}
+
+/** M1 Runtime Adapter 的正式边界；后续实现只能创建 sandboxed UI / Service WebContents。 */
+export interface SubappRuntimeFactory {
+  create(installation: SubappInstallation): Promise<SubappRuntimeHandle>
+}
+
+/**
+ * 管理 installation 生命周期，不允许 renderer 直接持有 Runtime 或自行修改 installation state。
+ * 当前只依赖 Runtime Adapter；Electron UI / Service WebContents 会在下一节点填入该 Adapter。
+ */
+export class SubappRuntimeManager {
+  readonly #installations: SubappInstallationStore
+  readonly #factory: SubappRuntimeFactory
+  readonly #active = new Map<string, SubappRuntimeHandle>()
+  readonly #status = new Map<string, SubappRuntimeStatus>()
+
+  constructor(input: { installations: SubappInstallationStore; factory: SubappRuntimeFactory }) {
+    this.#installations = input.installations
+    this.#factory = input.factory
+  }
+
+  status(installationId: string): SubappRuntimeStatus | undefined {
+    return this.#status.get(installationId)
+  }
+
+  async start(installationId: string): Promise<SubappRuntimeStatus> {
+    const installation = await this.#installations.get(installationId)
+    if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+    if (this.#active.has(installationId)) return this.#requiredStatus(installationId)
+    if (installation.state !== "installed" && installation.state !== "disabled" && installation.state !== "failed")
+      throw new SubappPackageError(`当前 installation 状态 ${installation.state} 不能启动。`)
+
+    await this.#installations.transition(installationId, "starting")
+    this.#status.set(installationId, { installationId, ui: "starting", service: "starting", updatedAt: Date.now() })
+    try {
+      const runtime = await this.#factory.create(installation)
+      await runtime.start()
+      this.#active.set(installationId, runtime)
+      await this.#installations.transition(installationId, "ready")
+      const ready: SubappRuntimeStatus = { installationId, ui: "ready", service: "ready", updatedAt: Date.now() }
+      this.#status.set(installationId, ready)
+      return ready
+    } catch (error) {
+      await this.#installations.transition(installationId, "failed")
+      const failed: SubappRuntimeStatus = {
+        installationId,
+        ui: "failed",
+        service: "failed",
+        updatedAt: Date.now(),
+        error: { code: "runtime_start_failed", message: error instanceof Error ? error.message : String(error) },
+      }
+      this.#status.set(installationId, failed)
+      throw error
+    }
+  }
+
+  async disable(installationId: string): Promise<void> {
+    const runtime = this.#active.get(installationId)
+    if (runtime !== undefined) {
+      this.#active.delete(installationId)
+      await runtime.stop()
+    }
+    const installation = await this.#installations.get(installationId)
+    if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+    if (installation.state !== "disabled") await this.#installations.transition(installationId, "disabled")
+    this.#status.set(installationId, { installationId, ui: "stopped", service: "stopped", updatedAt: Date.now() })
+  }
+
+  async stopAll(): Promise<void> {
+    await Promise.all([...this.#active.entries()].map(async ([installationId, runtime]) => {
+      this.#active.delete(installationId)
+      await runtime.stop()
+      const installation = await this.#installations.get(installationId)
+      if (installation?.state === "ready") await this.#installations.transition(installationId, "disabled")
+      this.#status.set(installationId, { installationId, ui: "stopped", service: "stopped", updatedAt: Date.now() })
+    }))
+  }
+
+  #requiredStatus(installationId: string): SubappRuntimeStatus {
+    const status = this.#status.get(installationId)
+    if (status === undefined) throw new SubappPackageError("活跃 Runtime 缺少状态。")
+    return status
+  }
+}
