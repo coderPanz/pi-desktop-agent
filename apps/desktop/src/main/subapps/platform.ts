@@ -6,7 +6,7 @@ import type { BrowserWindow } from "electron"
 import type { ModelRef, Registry, ToolRegistration } from "@earendil-works/pi-durable"
 import type { Models } from "@earendil-works/pi-ai"
 import { createPiRegistry } from "@pi/core"
-import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappPackageManifest } from "@pi/shared-types"
 
 import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
@@ -164,6 +164,49 @@ export class SubappPlatform {
     this.runtimes.showUi(installationId, { x: 0, y: 0, width, height })
   }
   closeUi(installationId: string): void { this.runtimes.hideUi(installationId) }
+
+  /** 主窗口管理动作；停掉 UI / Service 并撤销运行时 Tool proxy，保留 installation 以便用户后续显式启用。 */
+  async disableInstallation(installationId: string): Promise<void> {
+    if (await this.installations.get(installationId) === undefined) throw new SubappPackageError("installation 不存在。")
+    await this.runtimes.disable(installationId)
+  }
+
+  /** Job 运营面板只返回 metadata；不返回 input / progress message / 业务输出。 */
+  async listJobs(installationId?: string): Promise<readonly SubappJobSummary[]> {
+    return (await this.jobs.list({ installationId })).map(job => ({
+      jobId: job.jobId,
+      installationId: job.installationId,
+      trigger: job.trigger,
+      state: job.state,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+      attempt: job.attempt,
+      ...(job.progress === undefined ? {} : { progress: { current: job.progress.current, ...(job.progress.total === undefined ? {} : { total: job.progress.total }) } }),
+      ...(job.error === undefined ? {} : { error: { code: job.error.code } }),
+    }))
+  }
+
+  async cancelJob(jobId: string): Promise<void> {
+    if (await this.jobs.get(jobId) === undefined) throw new SubappPackageError("Job 不存在。")
+    await this.jobs.cancel(jobId)
+  }
+
+  async listDiagnostics(input: { kind: SubappDiagnosticKind; installationId?: string; limit?: number }): Promise<readonly SubappDiagnosticEvent[]> {
+    return (await this.diagnostics.list(input)).map(event => ({
+      at: event.at,
+      installationId: event.installationId,
+      ...(typeof event.state === "string" ? { state: event.state } : {}),
+      ...(typeof event.operation === "string" ? { operation: event.operation } : {}),
+      ...(typeof event.outcome === "string" ? { outcome: event.outcome } : {}),
+    }))
+  }
+
+  async enableInstallation(installationId: string): Promise<void> {
+    const installation = await this.installations.get(installationId)
+    if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+    if (installation.state !== "disabled") throw new SubappPackageError("仅 disabled 的 installation 可以重新启用。")
+    await this.runtimes.start(installationId)
+  }
 
   /** Host / 用户撤销 grant 时立即停 Runtime 并卸载所有主对话 Tool Proxy；不允许在旧 Runtime 内热降权。 */
   async revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {

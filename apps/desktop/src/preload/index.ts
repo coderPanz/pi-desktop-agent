@@ -40,6 +40,12 @@ const subapps: SubappHostBridge = Object.freeze({
   listInstallations: async () => await ipcRenderer.invoke("pi:subapps:list-installations"),
   openUi: async installationId => await ipcRenderer.invoke("pi:subapps:open-ui", installationId),
   closeUi: async installationId => await ipcRenderer.invoke("pi:subapps:close-ui", installationId),
+  disableInstallation: async installationId => await ipcRenderer.invoke("pi:subapps:disable", installationId),
+  enableInstallation: async installationId => await ipcRenderer.invoke("pi:subapps:enable", installationId),
+  revokeCapabilities: async (installationId, capabilities) => await ipcRenderer.invoke("pi:subapps:revoke-capabilities", installationId, capabilities),
+  listDiagnostics: async (kind, installationId) => await ipcRenderer.invoke("pi:subapps:list-diagnostics", kind, installationId),
+  listJobs: async installationId => await ipcRenderer.invoke("pi:subapps:list-jobs", installationId),
+  cancelJob: async jobId => await ipcRenderer.invoke("pi:subapps:cancel-job", jobId),
 })
 
 const api: PiBridge & { debug: { ping(): string } } = {

@@ -102,6 +102,10 @@ const run = async (): Promise<void> => {
     assert.equal(upgraded.state, "ready")
     await platform.revokeCapabilities(secondInstallation.installationId, ["network.fetch"])
     assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
+    await platform.enableInstallation(secondInstallation.installationId)
+    assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "ready")
+    await platform.disableInstallation(secondInstallation.installationId)
+    assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
     assert.equal(registry.snapshot().tools().some(entry => entry.tool.name === "user.runtime-e2e.ping"), false)
     console.log("✓ M1 Runtime E2E｜不可变 package → installation → sandboxed UI/Service Runtime → 禁用通过")
   } catch (error) {

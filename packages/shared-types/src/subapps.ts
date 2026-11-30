@@ -113,8 +113,29 @@ export interface SubappInstallCandidate {
 }
 
 /** Public SDK v1 的低风险操作；payload 不包含 installationId，可信身份由 WebContents 重算。 */
+export type SubappDiagnosticKind = "sdk" | "jobs"
+export interface SubappDiagnosticEvent {
+  at: number
+  installationId: string
+  state?: string
+  operation?: string
+  outcome?: string
+}
+
 export type SubappJobTrigger = "manual" | "schedule" | "event"
 export type SubappJobState = "queued" | "running" | "succeeded" | "failed" | "cancelled"
+
+export interface SubappJobSummary {
+  jobId: string
+  installationId: string
+  trigger: SubappJobTrigger
+  state: SubappJobState
+  createdAt: number
+  updatedAt: number
+  attempt: number
+  progress?: { current: number; total?: number }
+  error?: { code: string }
+}
 
 export interface SubappJob {
   jobId: string

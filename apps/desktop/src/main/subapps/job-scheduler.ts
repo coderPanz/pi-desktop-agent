@@ -53,6 +53,14 @@ export class SubappJobScheduler {
 
   async get(jobId: string): Promise<SubappJob | undefined> { return await readFile(this.#file(jobId), "utf8").then(value => JSON.parse(value) as SubappJob).catch(error => (isMissing(error) ? undefined : Promise.reject(error))) }
 
+  /** 运营面板仅取 metadata；绝不把 Job input 或 progress message 返回给 Renderer。 */
+  async list(input: { installationId?: string; limit?: number } = {}): Promise<readonly SubappJob[]> {
+    const limit = Math.min(Math.max(input.limit ?? 100, 1), 500)
+    const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
+    const jobs = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5))))
+    return jobs.filter((job): job is SubappJob => job !== undefined && (input.installationId === undefined || job.installationId === input.installationId)).sort((left, right) => right.updatedAt - left.updatedAt).slice(0, limit)
+  }
+
   async reportProgress(jobId: string, progress: NonNullable<SubappJob["progress"]>): Promise<void> {
     if (!Number.isFinite(progress.current) || progress.current < 0 || (progress.total !== undefined && (!Number.isFinite(progress.total) || progress.total < progress.current)) || (progress.message !== undefined && progress.message.length > 500)) throw new Error("Subapp Job progress 无效。")
     const job = await this.get(jobId)

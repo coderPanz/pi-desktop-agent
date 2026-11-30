@@ -12,7 +12,7 @@
  */
 import type { IpcChannel, IpcRequest, IpcResult } from "./ipc.ts"
 import type { PushChannel, PushMap } from "./push.ts"
-import type { SubappInstallConfirmation, SubappInstallReview, SubappInstallation } from "./subapps.ts"
+import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallConfirmation, SubappInstallReview, SubappInstallation, SubappJobSummary } from "./subapps.ts"
 
 /**
  * 一条命令：成功带值，失败带码。
@@ -43,6 +43,12 @@ export type SubappHostBridge = {
   readonly listInstallations: () => Promise<readonly SubappInstallation[]>
   readonly openUi: (installationId: string) => Promise<void>
   readonly closeUi: (installationId: string) => Promise<void>
+  readonly disableInstallation: (installationId: string) => Promise<void>
+  readonly enableInstallation: (installationId: string) => Promise<void>
+  readonly revokeCapabilities: (installationId: string, capabilities: readonly SubappCapabilityName[]) => Promise<SubappInstallation>
+  readonly listDiagnostics: (kind: SubappDiagnosticKind, installationId?: string) => Promise<readonly SubappDiagnosticEvent[]>
+  readonly listJobs: (installationId?: string) => Promise<readonly SubappJobSummary[]>
+  readonly cancelJob: (jobId: string) => Promise<void>
 }
 
 export type PiBridge = {

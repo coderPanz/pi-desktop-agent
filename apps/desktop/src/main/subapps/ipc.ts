@@ -1,5 +1,5 @@
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
-import type { SubappInstallConfirmation } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappInstallConfirmation } from "@pi/shared-types"
 
 import type { SubappPlatform } from "./platform.ts"
 
@@ -8,6 +8,12 @@ const channel = "pi:subapps:confirm-install"
 const listChannel = "pi:subapps:list-installations"
 const openUiChannel = "pi:subapps:open-ui"
 const closeUiChannel = "pi:subapps:close-ui"
+const disableChannel = "pi:subapps:disable"
+const enableChannel = "pi:subapps:enable"
+const revokeCapabilitiesChannel = "pi:subapps:revoke-capabilities"
+const diagnosticsChannel = "pi:subapps:list-diagnostics"
+const listJobsChannel = "pi:subapps:list-jobs"
+const cancelJobChannel = "pi:subapps:cancel-job"
 
 /** 主窗口安装确认专用 IPC；Subapp Runtime 永远没有这个 channel 的 bridge。 */
 export const registerSubappInstallIpc = (input: {
@@ -40,12 +46,42 @@ export const registerSubappInstallIpc = (input: {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 关闭请求。")
     input.platform.closeUi(installationId)
   })
+  ipcMain.handle(disableChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 停用请求。")
+    await input.platform.disableInstallation(installationId)
+  })
+  ipcMain.handle(enableChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 启用请求。")
+    await input.platform.enableInstallation(installationId)
+  })
+  ipcMain.handle(revokeCapabilitiesChannel, async (event, installationId: unknown, capabilities: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string" || !Array.isArray(capabilities) || !capabilities.every(value => typeof value === "string")) throw new Error("无效的 Subapp 权限撤销请求。")
+    return await input.platform.revokeCapabilities(installationId, capabilities as SubappCapabilityName[])
+  })
+  ipcMain.handle(diagnosticsChannel, async (event, kind: unknown, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || (kind !== "sdk" && kind !== "jobs") || (installationId !== undefined && typeof installationId !== "string")) throw new Error("无效的 Subapp 诊断读取请求。")
+    return await input.platform.listDiagnostics({ kind, installationId })
+  })
+  ipcMain.handle(listJobsChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || (installationId !== undefined && typeof installationId !== "string")) throw new Error("无效的 Subapp Job 列表请求。")
+    return await input.platform.listJobs(installationId)
+  })
+  ipcMain.handle(cancelJobChannel, async (event, jobId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof jobId !== "string") throw new Error("无效的 Subapp Job 取消请求。")
+    await input.platform.cancelJob(jobId)
+  })
   return () => {
     ipcMain.removeHandler(reviewChannel)
     ipcMain.removeHandler(channel)
     ipcMain.removeHandler(listChannel)
     ipcMain.removeHandler(openUiChannel)
     ipcMain.removeHandler(closeUiChannel)
+    ipcMain.removeHandler(disableChannel)
+    ipcMain.removeHandler(enableChannel)
+    ipcMain.removeHandler(revokeCapabilitiesChannel)
+    ipcMain.removeHandler(diagnosticsChannel)
+    ipcMain.removeHandler(listJobsChannel)
+    ipcMain.removeHandler(cancelJobChannel)
   }
 }
 
