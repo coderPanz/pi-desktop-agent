@@ -2,9 +2,10 @@ import { createHash, randomUUID } from "node:crypto"
 import { cp, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 
-import type { SubappInstallCandidate, SubappPackageManifest } from "@pi/shared-types"
+import type { SubappInstallCandidate, SubappPackageManifest, SubappPackageSignature } from "@pi/shared-types"
 
 import { validateSubappExtensionManifest } from "./extension-manifest.ts"
+import { SubappPackageTrustStore } from "./package-trust.ts"
 
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
@@ -23,21 +24,30 @@ export class SubappPackageError extends Error {
  */
 export class SubappPackageStore {
   readonly #root: string
+  readonly #trust: SubappPackageTrustStore
 
-  constructor(dataRoot: string) {
+  constructor(dataRoot: string, options: { trust?: SubappPackageTrustStore } = {}) {
     this.#root = path.join(path.resolve(dataRoot), "subapps", "packages")
+    this.#trust = options.trust ?? new SubappPackageTrustStore()
   }
 
-  async publish(manifest: SubappPackageManifest, sourceDirectory: string): Promise<{ packageHash: string; directory: string }> {
+  async publish(manifest: SubappPackageManifest, sourceDirectory: string, signatureOrSigner?: SubappPackageSignature | ((packageHash: string) => SubappPackageSignature)): Promise<{ packageHash: string; directory: string; trust: { status: "unsigned" | "trusted"; publisherKeyId?: string } }> {
     validateManifest(manifest)
     const source = path.resolve(sourceDirectory)
     await assertBundle(source)
-    const packageHash = await hashBundle(manifest, source)
+    const packageHash = await hashSubappPackage(manifest, source)
+    const signature = typeof signatureOrSigner === "function" ? signatureOrSigner(packageHash) : signatureOrSigner
+    this.#trust.verify(packageHash, signature)
     const directory = path.join(this.#root, manifest.packageId, "versions", manifest.packageVersion)
     const existing = await readExistingHash(directory)
     if (existing !== undefined) {
       if (existing !== packageHash) throw new SubappPackageError("相同 packageVersion 已存在不同内容，拒绝覆盖不可变 package。")
-      return { packageHash, directory }
+      // 不允许把已发布的 unsigned artifact 事后标成 signed；签名也是 immutable provenance 的一部分。
+      if (signature !== undefined) {
+        const recorded = await readFile(path.join(directory, ".package-signature.json"), "utf8").then(value => JSON.parse(value) as SubappPackageSignature).catch(() => undefined)
+        if (recorded === undefined || JSON.stringify(recorded) !== JSON.stringify(signature)) throw new SubappPackageError("已存在 package 的签名 provenance 不一致，拒绝覆盖。")
+      }
+      return { packageHash, directory, trust: signature === undefined ? { status: "unsigned" } : { status: "trusted", publisherKeyId: signature.keyId } }
     }
 
     const staging = `${directory}.staging-${randomUUID()}`
@@ -46,12 +56,13 @@ export class SubappPackageStore {
       await cp(source, staging, { recursive: true, dereference: false, errorOnExist: true })
       await writeFile(path.join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8")
       await writeFile(path.join(staging, ".package-hash"), `${packageHash}\n`, "utf8")
+      if (signature !== undefined) await writeFile(path.join(staging, ".package-signature.json"), `${JSON.stringify(signature)}\n`, "utf8")
       await rename(staging, directory)
     } catch (error) {
       await rm(staging, { recursive: true, force: true })
       throw error
     }
-    return { packageHash, directory }
+    return { packageHash, directory, trust: signature === undefined ? { status: "unsigned" } : { status: "trusted", publisherKeyId: signature.keyId } }
   }
 }
 
@@ -64,6 +75,7 @@ export class SubappInstallCandidateStore {
     const candidate: SubappInstallCandidate = {
       candidateId: randomUUID(),
       packageHash: input.packageHash,
+      trust: input.trust,
       manifest: input.manifest,
       trustedSenderId: input.trustedSenderId,
       expiresAt: now + input.ttlMs,
@@ -134,7 +146,7 @@ const assertBundle = async (directory: string): Promise<void> => {
   }
 }
 
-const hashBundle = async (manifest: SubappPackageManifest, directory: string): Promise<string> => {
+export const hashSubappPackage = async (manifest: SubappPackageManifest, directory: string): Promise<string> => {
   const hash = createHash("sha256")
   hash.update(JSON.stringify(manifest))
   const files: string[] = []

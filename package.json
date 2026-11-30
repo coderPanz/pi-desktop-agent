@@ -48,7 +48,9 @@
     "m7:subapps:storage-migrations": "tsx apps/desktop/build/subapp-m7-storage-migrations.ts",
     "m7:subapps:upgrade-compatibility": "tsx apps/desktop/build/subapp-m7-upgrade-compatibility.ts",
     "verify:subapps": "pnpm typecheck && pnpm lint && pnpm m3:subapps:ai-service && pnpm m4:subapps:extension-manifest && pnpm m6:subapps:job-scheduler && pnpm m6:subapps:resource-governor && pnpm m7:subapps:compatibility && pnpm m7:subapps:diagnostics && pnpm m7:subapps:storage-migrations && pnpm m7:subapps:upgrade-compatibility && pnpm m1:subapps:runtime-e2e",
-    "verify:subapps:provider": "pnpm m3:subapps:provider-e2e"
+    "verify:subapps:provider": "pnpm m3:subapps:provider-e2e",
+    "m8:subapps:package-trust": "tsx apps/desktop/build/subapp-m8-package-trust.ts",
+    "m8:subapps:publisher-registry": "tsx apps/desktop/build/subapp-m8-publisher-registry.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",

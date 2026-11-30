@@ -4,9 +4,10 @@ import os from "node:os"
 import path from "node:path"
 
 import { prepareSandbox } from "@pi/core"
-import type { SubappPackageManifest } from "@pi/shared-types"
+import type { SubappPackageManifest, SubappPackageSignature } from "@pi/shared-types"
 
 import { SubappPackageError, SubappPackageStore } from "./package-store.ts"
+import type { SubappPackageTrustStore } from "./package-trust.ts"
 
 /**
  * Host 只负责准备一次性 job 目录与发布不可变 artifact；所有 TS 编译都在禁网 Seatbelt 子进程。
@@ -15,20 +16,23 @@ import { SubappPackageError, SubappPackageStore } from "./package-store.ts"
 export class SubappPackageBuilder {
   readonly #store: SubappPackageStore
   readonly #worker: string
+  readonly #sign: ((packageHash: string) => SubappPackageSignature) | undefined
 
-  constructor(input: { dataRoot: string; worker?: string }) {
-    this.#store = new SubappPackageStore(input.dataRoot)
+  constructor(input: { dataRoot: string; worker?: string; sign?: (packageHash: string) => SubappPackageSignature; trust?: SubappPackageTrustStore }) {
+    this.#store = new SubappPackageStore(input.dataRoot, { trust: input.trust })
     this.#worker = input.worker ?? path.resolve(process.cwd(), "apps/desktop/build/subapp-build-worker.mjs")
+    this.#sign = input.sign
   }
 
-  async buildAndPublish(manifest: SubappPackageManifest, source: string): Promise<{ packageHash: string; directory: string }> {
+  async buildAndPublish(manifest: SubappPackageManifest, source: string): Promise<{ packageHash: string; directory: string; trust: { status: "unsigned" | "trusted"; publisherKeyId?: string } }> {
     const job = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-build-"))
     try {
       const input = path.join(job, "input")
       const output = path.join(job, "output")
       await cp(path.resolve(source), input, { recursive: true, dereference: true, errorOnExist: true })
       await this.#runWorker(job, input, output)
-      return await this.#store.publish(manifest, output)
+      // hash 仅在 Package Store 内计算；签名回调只得到 digest，不能修改 manifest / bundle。
+      return await this.#store.publish(manifest, output, this.#sign)
     } finally {
       await rm(job, { recursive: true, force: true })
     }

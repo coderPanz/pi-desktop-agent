@@ -13,7 +13,7 @@ const run = async (): Promise<void> => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-m1-installer-"))
   try {
     const candidates = new SubappInstallCandidateStore()
-    const candidate = candidates.create({ packageHash: "hash", manifest, trustedSenderId: 1, ttlMs: 1_000, now: 1 })
+    const candidate = candidates.create({ packageHash: "hash", trust: { status: "unsigned" }, manifest, trustedSenderId: 1, ttlMs: 1_000, now: 1 })
     const installer = new SubappInstaller({ candidates, installations: new SubappInstallationStore(root) })
     await assert.rejects(async () => await installer.confirm({ candidateId: candidate.candidateId, trustedSenderId: 1, grantedCapabilities: [], now: 2 }), /必须授予/)
     const installation = await installer.confirm({ candidateId: candidate.candidateId, trustedSenderId: 1, grantedCapabilities: ["workspace.read"], now: 3 })

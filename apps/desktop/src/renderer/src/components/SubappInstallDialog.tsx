@@ -32,7 +32,7 @@ export function SubappInstallDialog({ candidateId, onClose }: Props) {
     <section className="subapp-install-dialog">
       <h2>{review?.manifest.name ?? "读取安装信息"}</h2>
       {review !== undefined && <>
-        <p>{review.manifest.description}</p><p>版本：{review.manifest.packageVersion} · 确认截止：{expires}</p>
+        <p>{review.manifest.description}</p><p>版本：{review.manifest.packageVersion} · 确认截止：{expires}</p><p>发布者：{review.trust.status === "trusted" ? `已验证签名（${review.trust.publisherKeyId}）` : "未签名（仅在 Host 开发策略允许时可安装）"}</p>
         <h3>请求的能力</h3>
         {review.manifest.capabilities.map(capability => <label key={capability.name} className="subapp-capability"><input type="checkbox" checked={grants.has(capability.name)} disabled={capability.required || busy} onChange={() => setGrants(current => { const next = new Set(current); if (next.has(capability.name)) next.delete(capability.name); else next.add(capability.name); return next })} /> <b>{capability.name}</b>{capability.required ? "（必需）" : "（可选）"}<small>{capability.reason}</small></label>)}
         <footer><button onClick={onClose} disabled={busy}>取消</button><button onClick={() => void confirm()} disabled={busy}>{busy ? "正在安装…" : "确认安装"}</button></footer>

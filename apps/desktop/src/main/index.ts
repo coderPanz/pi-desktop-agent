@@ -23,6 +23,7 @@ import { loadDesktopEnv } from "./config.ts"
 import { registerSubappScheme } from "./subapps/electron-runtime-adapter.ts"
 import { registerSubappInstallIpc } from "./subapps/ipc.ts"
 import { SubappPlatform } from "./subapps/platform.ts"
+import { SubappPublisherRegistry } from "./subapps/publisher-registry.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
 const mainDir = path.dirname(fileURLToPath(import.meta.url))
@@ -183,6 +184,8 @@ if (!gotLock) {
       console.log("[main] 运行时就绪", { dataDir: runtime.info.dataDir })
 
       mainWindow = await createWindow()
+      // 生产环境默认拒绝 unsigned package；受信任 key 仅从 Host data dir 读取。
+      const packageTrust = await new SubappPublisherRegistry(runtime.info.dataDir).activeTrust(app.isPackaged)
       subappPlatform = await SubappPlatform.open({
         dataRoot: runtime.info.dataDir,
         host: mainWindow,
@@ -193,6 +196,7 @@ if (!gotLock) {
         models: runtime.subappModels,
         registry: runtime.registry,
         hostVersion: runtime.info.appVersion,
+        packageTrust,
       })
       unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()

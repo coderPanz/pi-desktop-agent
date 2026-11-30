@@ -36,6 +36,13 @@ export interface SubappExtensionManifest {
   tools: readonly SubappExtensionToolManifest[]
 }
 
+/** Detached signature over `pi-subapp-package-v1:<immutable packageHash>`。 */
+export interface SubappPackageSignature {
+  keyId: string
+  algorithm: "ed25519"
+  signature: string
+}
+
 export interface SubappPackageManifest {
   formatVersion: 1
   apiVersion: 1
@@ -92,9 +99,13 @@ export interface SubappInstallation {
   grant: SubappGrant
 }
 
+export type SubappPackageTrustStatus = "unsigned" | "trusted"
+
 export interface SubappInstallCandidate {
   candidateId: string
   packageHash: string
+  /** Host 已验签后的安装来源摘要；renderer 不可填写或提升它。 */
+  trust: { status: SubappPackageTrustStatus; publisherKeyId?: string }
   manifest: SubappPackageManifest
   trustedSenderId: number
   expiresAt: number
@@ -129,6 +140,7 @@ export interface SubappSdkRequest {
 export interface SubappInstallReview {
   candidateId: string
   packageHash: string
+  trust: { status: SubappPackageTrustStatus; publisherKeyId?: string }
   expiresAt: number
   manifest: SubappPackageManifest
 }

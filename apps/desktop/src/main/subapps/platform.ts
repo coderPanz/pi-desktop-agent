@@ -24,6 +24,7 @@ import { SubappJobResourceGovernor } from "./job-resource-governor.ts"
 import { SubappDiagnostics } from "./diagnostics.ts"
 import { SubappStorageMigrations } from "./storage-migrations.ts"
 import { assertSubappUpgradeCompatibility } from "./upgrade-compatibility.ts"
+import type { SubappPackageTrustStore } from "./package-trust.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -61,7 +62,7 @@ export class SubappPlatform {
     this.migrations = input.migrations
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
@@ -94,7 +95,7 @@ export class SubappPlatform {
       installations,
       runtimes: runtimes,
       candidates,
-      builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker }),
+      builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker, trust: input.packageTrust }),
       installer: new SubappInstaller({ candidates, installations }),
       sdk,
       aiSessions,
@@ -140,12 +141,12 @@ export class SubappPlatform {
   async buildInstallCandidate(input: { manifest: SubappPackageManifest; source: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
     if (input.manifest.minimumHostVersion !== undefined && compareSemver(this.#hostVersion, input.manifest.minimumHostVersion) < 0) throw new SubappPackageError(`当前 Host ${this.#hostVersion} 低于 Subapp 最低版本 ${input.manifest.minimumHostVersion}。`)
     const published = await this.#builder.buildAndPublish(input.manifest, input.source)
-    return this.#candidates.create({ packageHash: published.packageHash, manifest: input.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
+    return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: input.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
 
   getInstallReview(input: { candidateId: string; trustedSenderId: number }): SubappInstallReview {
     const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
-    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, expiresAt: candidate.expiresAt, manifest: candidate.manifest }
+    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest }
   }
 
   async confirmInstall(input: { candidateId: string; trustedSenderId: number; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {

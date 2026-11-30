@@ -41,7 +41,7 @@ const run = async (): Promise<void> => {
     )
 
     const candidates = new SubappInstallCandidateStore()
-    const candidate = candidates.create({ packageHash: first.packageHash, manifest, trustedSenderId: 42, ttlMs: 1_000, now: 10 })
+    const candidate = candidates.create({ packageHash: first.packageHash, trust: first.trust, manifest, trustedSenderId: 42, ttlMs: 1_000, now: 10 })
     await assert.rejects(async () => candidates.consume(candidate.candidateId, 7, 11), /可信 sender/)
     assert.equal(candidates.consume(candidate.candidateId, 42, 11).consumedAt, 11)
     await assert.rejects(async () => candidates.consume(candidate.candidateId, 42, 12), /只能确认一次/)
