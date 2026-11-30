@@ -96,6 +96,10 @@ const run = async (): Promise<void> => {
 
     const second = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.1" }, source, trustedSenderId: host.webContents.id })
     const secondInstallation = await platform.confirmInstall({ candidateId: second.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
+    const upgrade = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.2", storageSchemaVersion: 1 }, source, trustedSenderId: host.webContents.id })
+    const upgraded = await platform.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: upgrade.candidateId, trustedSenderId: host.webContents.id })
+    assert.equal(upgraded.packageVersion, "1.0.2")
+    assert.equal(upgraded.state, "ready")
     await platform.revokeCapabilities(secondInstallation.installationId, ["network.fetch"])
     assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
     assert.equal(registry.snapshot().tools().some(entry => entry.tool.name === "user.runtime-e2e.ping"), false)

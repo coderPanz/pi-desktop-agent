@@ -91,6 +91,8 @@ export class SubappInstallCandidateStore {
 
 const validateManifest = (manifest: SubappPackageManifest): void => {
   if (manifest.formatVersion !== 1 || manifest.apiVersion !== 1) throw new SubappPackageError("不支持的 Subapp package / API 版本。")
+  if (manifest.minimumHostVersion !== undefined && !versionPattern.test(manifest.minimumHostVersion)) throw new SubappPackageError("minimumHostVersion 必须是 semver。")
+  if (manifest.storageSchemaVersion !== undefined && (!Number.isInteger(manifest.storageSchemaVersion) || manifest.storageSchemaVersion < 1)) throw new SubappPackageError("storageSchemaVersion 必须为正整数。")
   if (!idPattern.test(manifest.packageId) || !versionPattern.test(manifest.packageVersion))
     throw new SubappPackageError("packageId 或 packageVersion 格式无效。")
   if (manifest.name.trim() === "" || manifest.description.trim() === "") throw new SubappPackageError("package 必须包含名称和描述。")

@@ -42,7 +42,11 @@
     "m3:subapps:provider-e2e": "tsx apps/desktop/build/subapp-m3-provider-e2e.ts",
     "m4:subapps:extension-manifest": "tsx apps/desktop/build/subapp-m4-extension-manifest.ts",
     "m6:subapps:job-scheduler": "tsx apps/desktop/build/subapp-m6-job-scheduler.ts",
-    "m6:subapps:resource-governor": "tsx apps/desktop/build/subapp-m6-resource-governor.ts"
+    "m6:subapps:resource-governor": "tsx apps/desktop/build/subapp-m6-resource-governor.ts",
+    "m7:subapps:compatibility": "tsx apps/desktop/build/subapp-m7-compatibility.ts",
+    "m7:subapps:diagnostics": "tsx apps/desktop/build/subapp-m7-diagnostics.ts",
+    "m7:subapps:storage-migrations": "tsx apps/desktop/build/subapp-m7-storage-migrations.ts",
+    "m7:subapps:upgrade-compatibility": "tsx apps/desktop/build/subapp-m7-upgrade-compatibility.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",

@@ -41,8 +41,10 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
+const features = new Set(["storage.kv", "storage.records", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "ai.run"])
 const api = Object.freeze({
   apiVersion: 1,
+  supports: (feature: string): boolean => features.has(feature),
   storage: Object.freeze({
     get: async (key: string): Promise<unknown> => await invoke("storage.kv.get", { key }),
     set: async (key: string, value: unknown): Promise<void> => await invoke("storage.kv.set", { key, value }),

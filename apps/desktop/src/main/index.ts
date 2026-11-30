@@ -191,6 +191,7 @@ if (!gotLock) {
         workspaceRoot: runtime.paths.workspace,
         model: runtime.info.model,
         registry: runtime.registry,
+        hostVersion: runtime.info.appVersion,
       })
       unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()

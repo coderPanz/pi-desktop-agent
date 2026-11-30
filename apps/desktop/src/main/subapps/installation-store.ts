@@ -105,6 +105,7 @@ export class SubappInstallationStore {
       packageVersion: next.packageVersion,
       packageHash: next.packageHash,
       rollback: { packageVersion: current.packageVersion, packageHash: current.packageHash },
+      grant: { ...current.grant, packageVersion: next.packageVersion },
       state: "upgrading",
       updatedAt: now,
     }
@@ -121,6 +122,7 @@ export class SubappInstallationStore {
       packageVersion: current.rollback.packageVersion,
       packageHash: current.rollback.packageHash,
       rollback: undefined,
+      grant: { ...current.grant, packageVersion: current.rollback.packageVersion },
       state: "ready",
       updatedAt: now,
     }

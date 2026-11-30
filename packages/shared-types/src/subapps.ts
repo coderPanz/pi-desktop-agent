@@ -39,6 +39,10 @@ export interface SubappExtensionManifest {
 export interface SubappPackageManifest {
   formatVersion: 1
   apiVersion: 1
+  /** 可选的宿主最低 semver；Host 在 build / install 前失败关闭。 */
+  minimumHostVersion?: string
+  /** package 自己的 storage namespace schema 版本；迁移只能由 Host 调度。 */
+  storageSchemaVersion?: number
   packageId: string
   packageVersion: string
   name: string

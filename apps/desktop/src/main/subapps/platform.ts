@@ -20,6 +20,9 @@ import { createIsolatedHarnessRunner, SubappAiService } from "./ai-service.ts"
 import { SubappExtensionRegistry } from "./extension-registry.ts"
 import { SubappJobScheduler } from "./job-scheduler.ts"
 import { SubappJobResourceGovernor } from "./job-resource-governor.ts"
+import { SubappDiagnostics } from "./diagnostics.ts"
+import { SubappStorageMigrations } from "./storage-migrations.ts"
+import { assertSubappUpgradeCompatibility } from "./upgrade-compatibility.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -32,11 +35,17 @@ export class SubappPlatform {
   readonly aiSessions: SubappAiSessionManager
   readonly #extensions: SubappExtensionRegistry
   readonly #host: BrowserWindow
+  readonly #hostVersion: string
+  readonly #dataRoot: string
   readonly jobs: SubappJobScheduler
   readonly jobResources: SubappJobResourceGovernor
+  readonly diagnostics: SubappDiagnostics
+  readonly migrations: SubappStorageMigrations
 
-  private constructor(input: { host: BrowserWindow; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor }) {
+  private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
+    this.#hostVersion = input.hostVersion
+    this.#dataRoot = input.dataRoot
     this.installations = input.installations
     this.runtimes = input.runtimes
     this.#builder = input.builder
@@ -47,9 +56,11 @@ export class SubappPlatform {
     this.#extensions = input.extensions
     this.jobs = input.jobs
     this.jobResources = input.jobResources
+    this.diagnostics = input.diagnostics
+    this.migrations = input.migrations
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; registry?: Registry<ToolRegistration> }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; registry?: Registry<ToolRegistration>; hostVersion?: string }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
@@ -57,6 +68,8 @@ export class SubappPlatform {
     const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps") })
     const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
     const jobResources = new SubappJobResourceGovernor()
+    const diagnostics = new SubappDiagnostics(input.dataRoot)
+    const migrations = new SubappStorageMigrations(input.dataRoot)
     const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }), usage => jobResources.charge(usage))
     const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
     const jobs = new SubappJobScheduler({ dataRoot: input.dataRoot, executor: createElectronSubappJobExecutor() })
@@ -75,6 +88,8 @@ export class SubappPlatform {
     const candidates = new SubappInstallCandidateStore()
     return new SubappPlatform({
       host: input.host,
+      hostVersion: input.hostVersion ?? "0.0.0",
+      dataRoot: input.dataRoot,
       installations,
       runtimes: runtimes,
       candidates,
@@ -85,7 +100,34 @@ export class SubappPlatform {
       extensions,
       jobs,
       jobResources,
+      diagnostics,
+      migrations,
     })
+  }
+
+  /** Host candidate 驱动的升级：先兼容性门，再停旧 Runtime、推进 schema marker、重启新版本；任一步失败均 rollback package。 */
+  async upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number }): Promise<SubappInstallation> {
+    const current = await this.installations.get(input.installationId)
+    if (current === undefined) throw new SubappPackageError("installation 不存在。")
+    const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
+    if (candidate.manifest.packageId !== current.packageId) throw new SubappPackageError("升级 candidate packageId 不匹配。")
+    const currentManifest = await readPackageManifest(await resolvePackage(this.#dataRoot, current))
+    const schema = await this.migrations.version(current.installationId)
+    assertSubappUpgradeCompatibility({ current: currentManifest, next: candidate.manifest, hostVersion: this.#hostVersion, currentStorageSchemaVersion: schema })
+    this.#candidates.consume(input.candidateId, input.trustedSenderId)
+    await this.installations.beginUpgrade(current.installationId, { packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash })
+    try {
+      await this.runtimes.disable(current.installationId)
+      if (candidate.manifest.storageSchemaVersion !== undefined) await this.migrations.migrate({ installationId: current.installationId, targetVersion: candidate.manifest.storageSchemaVersion, run: async () => {} })
+      await this.runtimes.start(current.installationId)
+      return (await this.installations.get(current.installationId)) ?? current
+    } catch (error) {
+      await this.installations.rollback(current.installationId)
+      // rollback 恢复 package 引用后仍需经过 disabled → starting → ready，绝不让旧 bundle 直接在主进程恢复。
+      await this.runtimes.disable(current.installationId)
+      await this.runtimes.start(current.installationId)
+      throw error
+    }
   }
 
   async enqueueJob(installationId: string, input: Record<string, unknown> = {}) {
@@ -95,6 +137,7 @@ export class SubappPlatform {
   }
 
   async buildInstallCandidate(input: { manifest: SubappPackageManifest; source: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
+    if (input.manifest.minimumHostVersion !== undefined && compareSemver(this.#hostVersion, input.manifest.minimumHostVersion) < 0) throw new SubappPackageError(`当前 Host ${this.#hostVersion} 低于 Subapp 最低版本 ${input.manifest.minimumHostVersion}。`)
     const published = await this.#builder.buildAndPublish(input.manifest, input.source)
     return this.#candidates.create({ packageHash: published.packageHash, manifest: input.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
@@ -153,6 +196,16 @@ export class SubappPlatform {
     await this.aiSessions.close()
   }
 }
+
+const compareSemver = (left: string, right: string): number => {
+  const parse = (value: string): readonly number[] => value.split("-")[0]!.split(".").map(Number)
+  const [a, b] = [parse(left), parse(right)]
+  for (let index = 0; index < 3; index += 1) { const delta = (a[index] ?? 0) - (b[index] ?? 0); if (delta !== 0) return delta }
+  return 0
+}
+
+const readPackageManifest = async (directory: string): Promise<SubappPackageManifest> =>
+  JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8")) as SubappPackageManifest
 
 const resolvePackage = async (dataRoot: string, installation: SubappInstallation): Promise<string> => {
   const root = path.join(path.resolve(dataRoot), "subapps", "packages", installation.packageId, "versions", installation.packageVersion)
