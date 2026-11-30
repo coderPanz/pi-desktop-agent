@@ -3,10 +3,11 @@ import { readFile } from "node:fs/promises"
 import path from "node:path"
 
 import type { BrowserWindow } from "electron"
-import type { ModelRef } from "@earendil-works/pi-durable"
+import type { ModelRef, Registry, ToolRegistration } from "@earendil-works/pi-durable"
+import { createPiRegistry } from "@pi/core"
 import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
 
-import { ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
+import { createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
 import { SubappInstaller } from "./installer.ts"
 import { SubappPackageBuilder } from "./package-builder.ts"
@@ -16,6 +17,7 @@ import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
 import { SubappAiSessionManager } from "./ai-session-manager.ts"
 import { SubappAiRunGovernor } from "./ai-run-governor.ts"
 import { createIsolatedHarnessRunner, SubappAiService } from "./ai-service.ts"
+import { SubappExtensionRegistry } from "./extension-registry.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -26,8 +28,9 @@ export class SubappPlatform {
   readonly #installer: SubappInstaller
   readonly #sdk: SubappSdkBrokerDispatcher
   readonly aiSessions: SubappAiSessionManager
+  readonly #extensions: SubappExtensionRegistry
 
-  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager }) {
+  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry }) {
     this.installations = input.installations
     this.runtimes = input.runtimes
     this.#builder = input.builder
@@ -35,9 +38,10 @@ export class SubappPlatform {
     this.#installer = input.installer
     this.#sdk = input.sdk
     this.aiSessions = input.aiSessions
+    this.#extensions = input.extensions
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; registry?: Registry<ToolRegistration> }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
@@ -45,24 +49,28 @@ export class SubappPlatform {
     const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps") })
     const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
     const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }))
+    const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
     const runtimes = new SubappRuntimeManager({
       installations,
+      onStopped: installationId => extensions.uninstall(installationId),
       factory: new ElectronSubappRuntimeFactory({
         host: input.host,
         preload: input.preload,
         resolvePackage: async installation => await resolvePackage(input.dataRoot, installation),
         dispatcher: sdk,
+        onServiceCrash: (installationId, message) => { void runtimes.fail(installationId, message) },
       }),
     })
     const candidates = new SubappInstallCandidateStore()
     return new SubappPlatform({
       installations,
-      runtimes,
+      runtimes: runtimes,
       candidates,
       builder: new SubappPackageBuilder({ dataRoot: input.dataRoot, worker: input.buildWorker }),
       installer: new SubappInstaller({ candidates, installations }),
       sdk,
       aiSessions,
+      extensions,
     })
   }
 
@@ -77,9 +85,26 @@ export class SubappPlatform {
   }
 
   async confirmInstall(input: { candidateId: string; trustedSenderId: number; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {
+    const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
     const installation = await this.#installer.confirm(input)
     await this.runtimes.start(installation.installationId)
+    this.#extensions.install({ packageId: installation.packageId, installationId: installation.installationId, extension: candidate.manifest.extension, grant: installation.grant })
     return (await this.installations.get(installation.installationId)) ?? installation
+  }
+
+  /** Host / 用户撤销 grant 时立即停 Runtime 并卸载所有主对话 Tool Proxy；不允许在旧 Runtime 内热降权。 */
+  async revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {
+    const installation = await this.installations.get(installationId)
+    if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+    const revoked = new Set(capabilities)
+    const grant = {
+      ...installation.grant,
+      capabilities: installation.grant.capabilities.filter(capability => !revoked.has(capability)),
+      scopedCapabilities: installation.grant.scopedCapabilities.filter(capability => !revoked.has(capability.name)),
+    }
+    await this.installations.updateGrant(installationId, grant)
+    await this.runtimes.disable(installationId)
+    return (await this.installations.get(installationId)) ?? installation
   }
 
   /** 应用重启后只恢复此前 ready 的 installation；缺 package 或启动失败保持 failed，不回退到主进程执行。 */
@@ -94,6 +119,7 @@ export class SubappPlatform {
 
   async close(): Promise<void> {
     await this.runtimes.stopAll()
+    this.#extensions.close()
     await this.#sdk.close()
     await this.aiSessions.close()
   }

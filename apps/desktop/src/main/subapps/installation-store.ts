@@ -87,6 +87,16 @@ export class SubappInstallationStore {
     return next
   }
 
+  /** grant 只能由 Host 更新；运行时请求携带的 capability / scope 永不可信。 */
+  async updateGrant(installationId: string, grant: SubappGrant, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (grant.installationId !== installationId || grant.packageId !== current.packageId || grant.packageVersion !== current.packageVersion)
+      throw new SubappPackageError("更新 grant 与 installation package 引用不一致。")
+    const next = { ...current, grant, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), next)
+    return next
+  }
+
   async beginUpgrade(installationId: string, next: { packageVersion: string; packageHash: string }, now: number = Date.now()): Promise<StoredInstallation> {
     const current = await this.#required(installationId)
     if (!transitions[current.state].includes("upgrading")) throw new SubappPackageError("当前 installation 不允许升级。")

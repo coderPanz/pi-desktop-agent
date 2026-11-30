@@ -6,6 +6,16 @@ import type { SubappSdkOperation } from "@pi/shared-types"
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
   await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
 
+type ToolHandler = (args: unknown) => Promise<{ output: string; structuredOutput: unknown }> | { output: string; structuredOutput: unknown }
+const toolHandlers = new Map<string, ToolHandler>()
+ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; toolName: string; args: unknown }) => {
+  const handler = toolHandlers.get(request.toolName)
+  void Promise.resolve(handler?.(request.args)).then(
+    result => ipcRenderer.invoke("pi-subapp:tool-result", { requestId: request.requestId, response: result === undefined ? { ok: false, code: "failed", message: "Subapp 未注册该 Tool。" } : { ok: true, ...result } }),
+    error => ipcRenderer.invoke("pi-subapp:tool-result", { requestId: request.requestId, response: { ok: false, code: "failed", message: error instanceof Error ? error.message : "Subapp Tool 执行失败。" } }),
+  )
+})
+
 const api = Object.freeze({
   apiVersion: 1,
   storage: Object.freeze({
@@ -28,6 +38,7 @@ const api = Object.freeze({
   system: Object.freeze({ notify: async (title: string, body: string): Promise<void> => await invoke("system.notify", { title, body }) }),
   network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
   ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt }) }),
+  tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
 })
 
 contextBridge.exposeInMainWorld("piSubapp", api)

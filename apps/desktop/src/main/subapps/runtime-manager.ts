@@ -22,10 +22,12 @@ export class SubappRuntimeManager {
   readonly #factory: SubappRuntimeFactory
   readonly #active = new Map<string, SubappRuntimeHandle>()
   readonly #status = new Map<string, SubappRuntimeStatus>()
+  readonly #onStopped?: (installationId: string) => void
 
-  constructor(input: { installations: SubappInstallationStore; factory: SubappRuntimeFactory }) {
+  constructor(input: { installations: SubappInstallationStore; factory: SubappRuntimeFactory; onStopped?: (installationId: string) => void }) {
     this.#installations = input.installations
     this.#factory = input.factory
+    this.#onStopped = input.onStopped
   }
 
   status(installationId: string): SubappRuntimeStatus | undefined {
@@ -63,6 +65,20 @@ export class SubappRuntimeManager {
     }
   }
 
+  /** Runtime Adapter 检测到 Service 崩溃时调用；先移除可调用 proxy，再把 installation 收敛为 failed。 */
+  async fail(installationId: string, message: string): Promise<void> {
+    const runtime = this.#active.get(installationId)
+    if (runtime !== undefined) {
+      this.#active.delete(installationId)
+      await runtime.stop()
+    }
+    const installation = await this.#installations.get(installationId)
+    if (installation === undefined) return
+    if (installation.state !== "failed") await this.#installations.transition(installationId, "failed")
+    this.#status.set(installationId, { installationId, ui: "failed", service: "failed", updatedAt: Date.now(), error: { code: "runtime_crashed", message } })
+    this.#onStopped?.(installationId)
+  }
+
   async disable(installationId: string): Promise<void> {
     const runtime = this.#active.get(installationId)
     if (runtime !== undefined) {
@@ -73,6 +89,7 @@ export class SubappRuntimeManager {
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
     if (installation.state !== "disabled") await this.#installations.transition(installationId, "disabled")
     this.#status.set(installationId, { installationId, ui: "stopped", service: "stopped", updatedAt: Date.now() })
+    this.#onStopped?.(installationId)
   }
 
   async stopAll(): Promise<void> {
@@ -82,6 +99,7 @@ export class SubappRuntimeManager {
       const installation = await this.#installations.get(installationId)
       if (installation?.state === "ready") await this.#installations.transition(installationId, "disabled")
       this.#status.set(installationId, { installationId, ui: "stopped", service: "stopped", updatedAt: Date.now() })
+      this.#onStopped?.(installationId)
     }))
   }
 

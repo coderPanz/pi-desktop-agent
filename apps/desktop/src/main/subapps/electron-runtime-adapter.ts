@@ -2,8 +2,9 @@ import path from "node:path"
 import { readFile } from "node:fs/promises"
 
 import { ipcMain, protocol, WebContentsView } from "electron"
-import type { BrowserWindow } from "electron"
+import type { BrowserWindow, WebContents } from "electron"
 import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappToolRpc, SubappToolRpcResponse } from "./extension-proxy.ts"
 
 import type { SubappRuntimeFactory, SubappRuntimeHandle } from "./runtime-manager.ts"
 import { SubappPackageError } from "./package-store.ts"
@@ -13,6 +14,24 @@ const packageRoots = new Map<string, string>()
 let protocolInstalled = false
 let schemeRegistered = false
 const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
+const serviceSenders = new Map<string, WebContents>()
+const pendingToolCalls = new Map<string, { installationId: string; resolve: (response: SubappToolRpcResponse) => void }>()
+const toolTimeoutMs = 60_000
+
+/** Host Proxy 唯一可用的 Service RPC；Service Runtime 停止或未注册时失败关闭。 */
+export const createElectronSubappToolRpc = (): SubappToolRpc => ({
+  async invoke(request) {
+    const service = serviceSenders.get(request.installationId)
+    if (service === undefined || service.isDestroyed()) return { ok: false, code: "runtime_unavailable", message: "Subapp Service Runtime 未运行。" }
+    return await new Promise<SubappToolRpcResponse>(resolve => {
+      const timer = setTimeout(() => {
+        if (pendingToolCalls.delete(request.requestId)) resolve({ ok: false, code: "timeout", message: "Subapp Tool 调用超时。" })
+      }, toolTimeoutMs)
+      pendingToolCalls.set(request.requestId, { installationId: request.installationId, resolve: response => { clearTimeout(timer); resolve(response) } })
+      service.send("pi-subapp:tool-request", request)
+    })
+  },
+})
 
 export interface SubappSdkDispatcher {
   dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown>
@@ -32,6 +51,13 @@ export const registerSubappScheme = (): void => {
 export const installSubappProtocol = (): void => {
   if (protocolInstalled) return
   protocolInstalled = true
+  ipcMain.handle("pi-subapp:tool-result", async (event, input: unknown) => {
+    if (!isToolResult(input)) throw new SubappPackageError("无效 Subapp Tool 响应。")
+    const pending = pendingToolCalls.get(input.requestId)
+    if (pending === undefined || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Tool 响应。")
+    pendingToolCalls.delete(input.requestId)
+    pending.resolve(input.response)
+  })
   ipcMain.handle("pi-subapp:sdk", async (event, request: unknown) => {
     const dispatch = sdkSenders.get(event.sender.id)
     if (dispatch === undefined || !isSdkRequest(request)) throw new SubappPackageError("不受信任或无效的 Subapp SDK 请求。")
@@ -68,19 +94,25 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   readonly #preload: string
   readonly #resolvePackage: (installation: SubappInstallation) => Promise<string>
   readonly #dispatcher: SubappSdkDispatcher
+  readonly #onServiceCrash?: (installationId: string, message: string) => void
 
-  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher }) {
+  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#resolvePackage = input.resolvePackage
     this.#dispatcher = input.dispatcher
+    this.#onServiceCrash = input.onServiceCrash
   }
 
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
     const packageRoot = await this.#resolvePackage(installation)
-    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher })
+    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, onServiceCrash: this.#onServiceCrash })
   }
 }
+
+const isToolResult = (value: unknown): value is { requestId: string; response: SubappToolRpcResponse } =>
+  typeof value === "object" && value !== null && typeof (value as { requestId?: unknown }).requestId === "string"
+  && typeof (value as { response?: unknown }).response === "object" && (value as { response?: unknown }).response !== null
 
 const isSdkRequest = (value: unknown): value is SubappSdkRequest =>
   typeof value === "object" && value !== null
@@ -94,15 +126,18 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #installation: SubappInstallation
   readonly #packageRoot: string
   readonly #dispatcher: SubappSdkDispatcher
+  readonly #onServiceCrash?: (installationId: string, message: string) => void
   #ui: WebContentsView | undefined
   #service: WebContentsView | undefined
+  #stopping = false
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
     this.#packageRoot = input.packageRoot
     this.#dispatcher = input.dispatcher
+    this.#onServiceCrash = input.onServiceCrash
   }
 
   async start(): Promise<void> {
@@ -117,8 +152,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#service.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
       sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request }))
+      if (source === "service") serviceSenders.set(this.#installation.installationId, view.webContents)
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
       view.webContents.on("will-navigate", event => event.preventDefault())
+      if (source === "service") view.webContents.once("render-process-gone", (_event, details) => { if (!this.#stopping) this.#onServiceCrash?.(this.#installation.installationId, `Service Runtime 崩溃：${details.reason}`) })
     }
     await Promise.all([
       this.#ui.webContents.loadURL(`${scheme}://${this.#installation.installationId}/ui/index.html`),
@@ -127,8 +164,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   }
 
   async stop(): Promise<void> {
+    this.#stopping = true
     for (const view of [this.#ui, this.#service]) {
       if (view !== undefined) sdkSenders.delete(view.webContents.id)
+      if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) serviceSenders.delete(this.#installation.installationId)
       if (view !== undefined && !view.webContents.isDestroyed()) view.webContents.close()
     }
     this.#ui = undefined

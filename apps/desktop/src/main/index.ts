@@ -190,6 +190,7 @@ if (!gotLock) {
         buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
         workspaceRoot: runtime.paths.workspace,
         model: runtime.info.model,
+        registry: runtime.registry,
       })
       unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()

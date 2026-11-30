@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 
 import type { JsonValue } from "@earendil-works/chord"
+import type { SubappExtensionManifest as StaticExtensionManifest, SubappGrant } from "@pi/shared-types"
 import { defineExtension, defineTool } from "@earendil-works/pi-durable"
 import type { Extension, ToolRegistration } from "@earendil-works/pi-durable"
 import type { TSchema } from "typebox"
@@ -37,6 +38,7 @@ export interface SubappToolRpc {
 }
 
 const packageIdPattern = /^[a-z][a-z0-9-]{0,63}$/
+const installationIdPattern = /^[a-z0-9-]{1,128}$/
 const toolNamePattern = /^[a-z][a-z0-9_]{0,63}$/
 const maxTools = 16
 const maxResultBytes = 64 * 1024
@@ -59,6 +61,24 @@ const resultSize = (value: unknown): number => {
  * 仅由静态 manifest 创建 pi-durable extension。它从不 import 或执行 package 中的 JS callback；
  * 工具调用统一转发给 sandboxed Service Runtime，并把结构化结果返回 Harness。
  */
+/** 将已安装实例的静态 descriptor 与最终 grant 求交集后注册代理。未授权 Tool 根本不会出现在主 Agent registry。 */
+export const createInstalledSubappExtensionProxy = (input: {
+  packageId: string
+  installationId: string
+  extension: StaticExtensionManifest
+  grant: SubappGrant
+  rpc: SubappToolRpc
+}): Extension<ToolRegistration> | undefined => {
+  const granted = new Set(input.grant.capabilities)
+  const tools = input.extension.tools.filter(tool => tool.requiredCapabilities.every(capability => granted.has(capability)))
+  if (tools.length === 0) return undefined
+  return createSubappExtensionProxy({
+    packageId: input.packageId,
+    installationId: input.installationId,
+    tools: tools.map(tool => ({ name: tool.name, description: tool.description, parameters: Type.Any() })),
+  }, input.rpc)
+}
+
 export const createSubappExtensionProxy = (
   manifest: SubappExtensionManifest,
   rpc: SubappToolRpc,
@@ -97,7 +117,7 @@ export const createSubappExtensionProxy = (
 
 const validateManifest = (manifest: SubappExtensionManifest): void => {
   if (!packageIdPattern.test(manifest.packageId)) throw new Error("Subapp Extension Manifest packageId 无效。")
-  if (!packageIdPattern.test(manifest.installationId)) throw new Error("Subapp Extension Manifest installationId 无效。")
+  if (!installationIdPattern.test(manifest.installationId)) throw new Error("Subapp Extension Manifest installationId 无效。")
   if (manifest.tools.length === 0 || manifest.tools.length > maxTools)
     throw new Error("Subapp Extension Manifest 的 tool 数量不在允许范围。")
   const seen = new Set<string>()

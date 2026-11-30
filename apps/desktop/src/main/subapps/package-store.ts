@@ -4,6 +4,8 @@ import path from "node:path"
 
 import type { SubappInstallCandidate, SubappPackageManifest } from "@pi/shared-types"
 
+import { validateSubappExtensionManifest } from "./extension-manifest.ts"
+
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
 const maxPackageBytes = 20 * 1024 * 1024
@@ -94,6 +96,13 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
   if (manifest.name.trim() === "" || manifest.description.trim() === "") throw new SubappPackageError("package 必须包含名称和描述。")
   if (manifest.ui.entry !== "ui/index.html" || manifest.service.entry !== "service/index.js")
     throw new SubappPackageError("当前 package format 只允许固定的 UI / Service 入口。")
+  if (manifest.extension !== undefined) {
+    validateSubappExtensionManifest(manifest.extension)
+    const requested = new Set(manifest.capabilities.map(capability => capability.name))
+    for (const tool of manifest.extension.tools)
+      for (const capability of tool.requiredCapabilities)
+        if (!requested.has(capability)) throw new SubappPackageError(`Extension Tool 请求了未在 package manifest 声明的 capability：${capability}。`)
+  }
   const names = new Set<string>()
   for (const capability of manifest.capabilities) {
     if (capability.reason.trim() === "" || names.has(capability.name)) throw new SubappPackageError("capability 声明重复或缺少用途说明。")

@@ -21,6 +21,21 @@ export interface SubappCapabilityRequest {
   scopes?: readonly string[]
 }
 
+export interface SubappExtensionToolManifest {
+  name: string
+  description: string
+  /** 纯 JSON Schema 描述；Host 必须校验后转换，不执行 package callback。 */
+  parameters: Record<string, unknown>
+  requiredCapabilities: readonly SubappCapabilityName[]
+  timeoutMs?: number
+  maxResultBytes?: number
+}
+
+export interface SubappExtensionManifest {
+  formatVersion: 1
+  tools: readonly SubappExtensionToolManifest[]
+}
+
 export interface SubappPackageManifest {
   formatVersion: 1
   apiVersion: 1
@@ -31,6 +46,8 @@ export interface SubappPackageManifest {
   ui: { entry: "ui/index.html" }
   service: { entry: "service/index.js" }
   capabilities: readonly SubappCapabilityRequest[]
+  /** 静态 Tool 声明；Host 仅据此生成 proxy，绝不加载 package callback。 */
+  extension?: SubappExtensionManifest
 }
 
 /** 最终 grant 必须保存 scope；能力名称本身不足以表达 workspace root 或 network host 边界。 */

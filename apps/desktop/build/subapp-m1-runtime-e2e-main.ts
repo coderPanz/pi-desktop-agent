@@ -6,6 +6,8 @@ import os from "node:os"
 import path from "node:path"
 
 import { app, BrowserWindow, WebContentsView } from "electron"
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
+import { createPiRegistry } from "@pi/core"
 import type { SubappPackageManifest } from "@pi/shared-types"
 
 import { registerSubappScheme } from "../src/main/subapps/electron-runtime-adapter.ts"
@@ -13,10 +15,19 @@ import { SubappPlatform } from "../src/main/subapps/platform.ts"
 
 registerSubappScheme()
 
+const waitFor = async (predicate: () => Promise<boolean>, timeoutMs = 4_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error("等待 Subapp Runtime 状态超时。")
+}
+
 const manifest = (workspaceId: string): SubappPackageManifest => ({
   formatVersion: 1, apiVersion: 1, packageId: "runtime-e2e", packageVersion: "1.0.0",
   name: "Runtime E2E", description: "验证正式隔离 Runtime。",
-  ui: { entry: "ui/index.html" }, service: { entry: "service/index.js" }, capabilities: [{ name: "storage.kv", required: true, reason: "保存子应用配置。" }, { name: "storage.records", required: true, reason: "保存子应用记录。" }, { name: "storage.blobs", required: true, reason: "保存子应用二进制数据。" }, { name: "workspace.read", required: true, reason: "读取工作区说明。", scopes: [`workspace:${workspaceId}`, "docs"] }, { name: "network.fetch", required: true, reason: "读取受信任服务。", scopes: ["host:127.0.0.1", "method:GET"] }],
+  ui: { entry: "ui/index.html" }, service: { entry: "service/index.js" }, extension: { formatVersion: 1, tools: [{ name: "ping", description: "返回 Service Runtime 状态。", parameters: { type: "object" }, requiredCapabilities: [] }] }, capabilities: [{ name: "storage.kv", required: true, reason: "保存子应用配置。" }, { name: "storage.records", required: true, reason: "保存子应用记录。" }, { name: "storage.blobs", required: true, reason: "保存子应用二进制数据。" }, { name: "workspace.read", required: true, reason: "读取工作区说明。", scopes: [`workspace:${workspaceId}`, "docs"] }, { name: "network.fetch", required: true, reason: "读取受信任服务。", scopes: ["host:127.0.0.1", "method:GET"] }],
 })
 
 const run = async (): Promise<void> => {
@@ -38,7 +49,8 @@ const run = async (): Promise<void> => {
     await mkdir(path.join(source, "service"), { recursive: true })
     const ui = "<!doctype html><script>void (async () => { await window.piSubapp.storage.set('e2e', { ok: true }); await window.piSubapp.storage.records.put('runs', 'one', { ok: true }); const blob = await window.piSubapp.storage.blobs.put(new TextEncoder().encode('ok')); const blobValue = await window.piSubapp.storage.blobs.get(blob.id); const value = await window.piSubapp.storage.get('e2e'); const records = await window.piSubapp.storage.records.list('runs'); const note = await window.piSubapp.workspace.readText('docs/note.txt'); const network = await window.piSubapp.network.fetch('http://127.0.0.1:__PORT__/', 'GET'); document.title = `${typeof process}|${typeof require}|${typeof window.piSubapp}|${value.ok}|${records.length}|${new TextDecoder().decode(blobValue)}|${note}|${network.body}` })()</script>".replace("__PORT__", String(port))
     await writeFile(path.join(source, "ui/index.html"), ui)
-    await writeFile(path.join(source, "service/index.ts"), "globalThis.__serviceStarted = true")
+    await writeFile(path.join(source, "service/index.ts"), "window.piSubapp.tools.handle('ping', async () => ({ output: 'service-ok', structuredOutput: { service: 'ok' } }))")
+    const registry = createPiRegistry()
 
     await app.whenReady()
     host = new BrowserWindow({ show: false })
@@ -48,6 +60,7 @@ const run = async (): Promise<void> => {
       preload: path.resolve("apps/desktop/dist/preload/subapp.cjs"),
       buildWorker: path.resolve("apps/desktop/dist/build/subapp-build-worker.mjs"),
       workspaceRoot: workspace,
+      registry,
     })
     const candidate = await platform.buildInstallCandidate({ manifest: manifest(workspaceId), source, trustedSenderId: host.webContents.id })
     const installation = await platform.confirmInstall({ candidateId: candidate.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
@@ -57,8 +70,19 @@ const run = async (): Promise<void> => {
     assert.equal(views.length, 2)
     const title = await views[0]!.webContents.executeJavaScript("(async () => { await new Promise(resolve => setTimeout(resolve, 50)); return document.title })()")
     assert.equal(title, "undefined|undefined|object|true|1|ok|workspace-ok|network-ok")
-    await platform.runtimes.disable(installation.installationId)
-    assert.equal((await platform.installations.get(installation.installationId))?.state, "disabled")
+    const tool = registry.snapshot().tools().find(entry => entry.tool.name === "user.runtime-e2e.ping")?.tool
+    assert.notEqual(tool, undefined)
+    const response = await tool!.execute({}, {} as never, BACKGROUND_CONTEXT)
+    assert.deepEqual(response.structuredOutput, { ok: true, result: { service: "ok" } })
+    views[1]!.webContents.forcefullyCrashRenderer()
+    await waitFor(async () => (await platform!.installations.get(installation.installationId))?.state === "failed")
+    assert.equal(registry.snapshot().tools().some(entry => entry.tool.name === "user.runtime-e2e.ping"), false)
+
+    const second = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.1" }, source, trustedSenderId: host.webContents.id })
+    const secondInstallation = await platform.confirmInstall({ candidateId: second.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
+    await platform.revokeCapabilities(secondInstallation.installationId, ["network.fetch"])
+    assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
+    assert.equal(registry.snapshot().tools().some(entry => entry.tool.name === "user.runtime-e2e.ping"), false)
     console.log("✓ M1 Runtime E2E｜不可变 package → installation → sandboxed UI/Service Runtime → 禁用通过")
   } catch (error) {
     console.error("M1 Runtime E2E 失败", error)

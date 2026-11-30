@@ -81,6 +81,8 @@ export type {
   SubappCapabilityName,
   SubappCapabilityRequest,
   SubappCapabilityGrant,
+  SubappExtensionToolManifest,
+  SubappExtensionManifest,
   SubappPackageManifest,
   SubappGrant,
   SubappInstallationState,
