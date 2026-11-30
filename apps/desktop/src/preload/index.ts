@@ -6,7 +6,7 @@
 /** 1. `contextBridge`：安全桥，用来把 Electron 能力暴露给页面的 window 对象，隔离渲染层和 Node 环境，是官方推荐的安全方案，禁止直接把 `ipcRenderer` 整个挂到 window 上
 2. `ipcRenderer`：渲染进程侧的 IPC 通道，用来和主进程通信（发消息、监听主进程返回）
 */
-import { contextBridge, ipcRenderer } from "electron"
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron"
 
 // IPC_INVOKE_CHANNEL：“pi:invoke”
 import { IPC_INVOKE_CHANNEL, PUSH_CHANNELS } from "@pi/shared-types"
@@ -46,6 +46,11 @@ const subapps: SubappHostBridge = Object.freeze({
   listDiagnostics: async (kind, installationId) => await ipcRenderer.invoke("pi:subapps:list-diagnostics", kind, installationId),
   listJobs: async installationId => await ipcRenderer.invoke("pi:subapps:list-jobs", installationId),
   cancelJob: async jobId => await ipcRenderer.invoke("pi:subapps:cancel-job", jobId),
+  onInstallCandidate: listener => {
+    const handler = (_event: IpcRendererEvent, candidateId: unknown): void => { if (typeof candidateId === "string") listener(candidateId) }
+    ipcRenderer.on("pi:subapps:install-candidate", handler)
+    return () => ipcRenderer.removeListener("pi:subapps:install-candidate", handler)
+  },
 })
 
 const api: PiBridge & { debug: { ping(): string } } = {

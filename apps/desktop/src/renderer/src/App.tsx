@@ -40,6 +40,7 @@ export function App() {
   const [subappDiagnostics, setSubappDiagnostics] = useState<readonly SubappDiagnosticEvent[] | undefined>(undefined)
   const [subappJobs, setSubappJobs] = useState<readonly SubappJobSummary[] | undefined>(undefined)
   const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
+  useEffect(() => window.pi?.subapps.onInstallCandidate(candidateId => setInstallCandidateId(candidateId)), [])
   // 文件在卡片内被编辑后，用它触发「本轮改动」刷新
   const [changesRevision, setChangesRevision] = useState(0)
   // 当前活动会话的 id【界面： 左侧会话列表的“选中项”】相当于整个界面的数据源指针

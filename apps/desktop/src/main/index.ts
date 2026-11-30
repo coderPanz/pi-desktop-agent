@@ -24,6 +24,7 @@ import { registerSubappScheme } from "./subapps/electron-runtime-adapter.ts"
 import { registerSubappInstallIpc } from "./subapps/ipc.ts"
 import { SubappPlatform } from "./subapps/platform.ts"
 import { SubappPublisherRegistry } from "./subapps/publisher-registry.ts"
+import { createSubappAuthoringExtension } from "./subapps/authoring-tool.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
 const mainDir = path.dirname(fileURLToPath(import.meta.url))
@@ -198,6 +199,13 @@ if (!gotLock) {
         hostVersion: runtime.info.appVersion,
         packageTrust,
       })
+      // 主 Agent 只能生成 installation candidate；安装 / grant 永远保留在主窗口的用户确认流程。
+      runtime.registry.install(createSubappAuthoringExtension({
+        platform: subappPlatform,
+        workspaceRoot: runtime.paths.workspace,
+        trustedSenderId: () => mainWindow?.webContents.id ?? -1,
+        onCandidate: candidateId => mainWindow?.webContents.send("pi:subapps:install-candidate", candidateId),
+      }))
       unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
       await subappPlatform.restore()
     })
