@@ -1,7 +1,7 @@
 import path from "node:path"
 import { readFile } from "node:fs/promises"
 
-import { ipcMain, protocol, WebContentsView } from "electron"
+import { ipcMain, nativeTheme, protocol, session, WebContentsView } from "electron"
 import type { BrowserWindow, WebContents } from "electron"
 import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
 import type { SubappToolRpc, SubappToolRpcResponse } from "./extension-proxy.ts"
@@ -51,6 +51,9 @@ export const registerSubappScheme = (): void => {
 export const installSubappProtocol = (): void => {
   if (protocolInstalled) return
   protocolInstalled = true
+  // 本应用没有向任意页面授予 Chromium permission 的需求；Subapp 尤其不能读取 / 写入系统剪贴板。
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionCheckHandler(() => false)
   ipcMain.handle("pi-subapp:tool-result", async (event, input: unknown) => {
     if (!isToolResult(input)) throw new SubappPackageError("无效 Subapp Tool 响应。")
     const pending = pendingToolCalls.get(input.requestId)
@@ -95,18 +98,20 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   readonly #resolvePackage: (installation: SubappInstallation) => Promise<string>
   readonly #dispatcher: SubappSdkDispatcher
   readonly #onServiceCrash?: (installationId: string, message: string) => void
+  readonly #onUiClose?: (installationId: string) => void
 
-  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#resolvePackage = input.resolvePackage
     this.#dispatcher = input.dispatcher
     this.#onServiceCrash = input.onServiceCrash
+    this.#onUiClose = input.onUiClose
   }
 
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
     const packageRoot = await this.#resolvePackage(installation)
-    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, onServiceCrash: this.#onServiceCrash })
+    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
   }
 }
 
@@ -127,17 +132,20 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #packageRoot: string
   readonly #dispatcher: SubappSdkDispatcher
   readonly #onServiceCrash?: (installationId: string, message: string) => void
+  readonly #onUiClose?: (installationId: string) => void
   #ui: WebContentsView | undefined
   #service: WebContentsView | undefined
   #stopping = false
+  #stopThemeListener: (() => void) | undefined
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
     this.#packageRoot = input.packageRoot
     this.#dispatcher = input.dispatcher
     this.#onServiceCrash = input.onServiceCrash
+    this.#onUiClose = input.onUiClose
   }
 
   async start(): Promise<void> {
@@ -153,18 +161,39 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
       sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request }))
       if (source === "service") serviceSenders.set(this.#installation.installationId, view.webContents)
+      // 禁止 popup、外链导航和嵌套 webview；package 只能留在受控 pi-subapp origin。
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
       view.webContents.on("will-navigate", event => event.preventDefault())
+      view.webContents.on("will-frame-navigate", event => event.preventDefault())
+      view.webContents.on("will-attach-webview", event => event.preventDefault())
+      if (source === "ui") view.webContents.on("before-input-event", (event, input) => {
+        if (input.type !== "keyDown") return
+        if (input.key === "Escape") { event.preventDefault(); this.#onUiClose?.(this.#installation.installationId); return }
+        if ((input.control || input.meta) && ["c", "v", "x"].includes(input.key.toLowerCase())) event.preventDefault()
+      })
       if (source === "service") view.webContents.once("render-process-gone", (_event, details) => { if (!this.#stopping) this.#onServiceCrash?.(this.#installation.installationId, `Service Runtime 崩溃：${details.reason}`) })
     }
+    const publishTheme = (): void => this.#ui?.webContents.send("pi-subapp:theme", nativeTheme.shouldUseDarkColors ? "dark" : "light")
+    nativeTheme.on("updated", publishTheme)
+    this.#stopThemeListener = () => nativeTheme.removeListener("updated", publishTheme)
     await Promise.all([
       this.#ui.webContents.loadURL(`${scheme}://${this.#installation.installationId}/ui/index.html`),
       this.#service.webContents.loadURL(`${scheme}://${this.#installation.installationId}/service/index.html`),
     ])
+    publishTheme()
+  }
+
+  setUiVisible(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void {
+    if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) throw new SubappPackageError("Subapp UI Runtime 未运行。")
+    this.#ui.setBounds(visible && bounds !== undefined ? bounds : { x: 0, y: 0, width: 1, height: 1 })
+    this.#ui.webContents.setAudioMuted(!visible)
+    this.#ui.webContents.send("pi-subapp:lifecycle", { type: visible ? "shown" : "hidden" })
   }
 
   async stop(): Promise<void> {
     this.#stopping = true
+    this.#stopThemeListener?.()
+    this.#stopThemeListener = undefined
     for (const view of [this.#ui, this.#service]) {
       if (view !== undefined) sdkSenders.delete(view.webContents.id)
       if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) serviceSenders.delete(this.#installation.installationId)

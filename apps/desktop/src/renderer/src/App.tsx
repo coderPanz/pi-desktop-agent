@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import { failedInputText, hostUnavailable, submissionFailure } from "@pi/shared-types"
-import type { ConversationId, ViewSnapshot } from "@pi/shared-types"
+import type { ConversationId, SubappInstallation, ViewSnapshot } from "@pi/shared-types"
 
 import { ApprovalBar } from "./components/ApprovalBar.tsx"
 import { Composer } from "./components/Composer.tsx"
@@ -36,6 +36,7 @@ export function App() {
   // 模型配置（密钥不回显）；保存后只影响新建会话
   const modelSettings = useModelSettings(host.loaded)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [subappPicker, setSubappPicker] = useState<readonly SubappInstallation[] | undefined>(undefined)
   const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
   // 文件在卡片内被编辑后，用它触发「本轮改动」刷新
   const [changesRevision, setChangesRevision] = useState(0)
@@ -286,12 +287,20 @@ export function App() {
         scheduling={host.status?.scheduling}
         source={modelSettings.view?.source}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSubapps={() => { const subapps = window.pi?.subapps; if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }; void subapps.listInstallations().then(setSubappPicker).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用列表。")) }}
         modelHint={
           modelSettings.view?.modelId === undefined && host.info?.model === undefined
             ? "未配置模型：打开设置填写模型与密钥"
             : undefined
         }
       />
+
+      {subappPicker === undefined ? null : <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true">
+        <div className="w-full max-w-md rounded-xl border border-divider bg-surface p-5 shadow-xl">
+          <div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">子应用</h2><button className="text-secondary hover:text-primary" onClick={() => setSubappPicker(undefined)}>关闭</button></div>
+          <div className="space-y-2">{subappPicker.length === 0 ? <p className="text-secondary">尚未安装子应用。</p> : subappPicker.map(item => <button key={item.installationId} disabled={item.state !== "ready"} className="flex w-full items-center justify-between rounded-lg border border-divider p-3 text-left hover:bg-toolbar disabled:cursor-not-allowed disabled:opacity-50" onClick={() => { void window.pi?.subapps.openUi(item.installationId); setSubappPicker(undefined) }}><span className="font-medium">{item.packageId}</span><span className="text-xs text-secondary">{item.state}</span></button>)}</div>
+        </div>
+      </div>}
 
       {settingsOpen ? (
         <ModelSettingsDialog
@@ -502,6 +511,7 @@ function Header(props: {
   readonly source: "env" | "settings" | "none" | undefined
   readonly modelHint: string | undefined
   readonly onOpenSettings: () => void
+  readonly onOpenSubapps: () => void
 }) {
   return (
     <header className="pi-titlebar flex min-h-16 shrink-0 items-center gap-6 border-b border-divider bg-toolbar px-6 py-2 backdrop-blur-xl">
@@ -532,6 +542,14 @@ function Header(props: {
             </span>
           </span>
         )}
+        <button
+          className="flex items-center gap-1.5 rounded-lg border border-divider bg-surface/70 px-2.5 py-1.5 text-[12px] text-secondary hover:bg-surface hover:text-accent"
+          onClick={props.onOpenSubapps}
+          title="打开第一个运行中的子应用"
+        >
+          <Icon name="sparkles" className="size-3.5 text-tertiary" />
+          子应用
+        </button>
         <button
           className="flex items-center gap-1.5 rounded-lg border border-divider bg-surface/70 px-2.5 py-1.5 text-[12px] text-secondary hover:bg-surface hover:text-accent"
           onClick={props.onOpenSettings}

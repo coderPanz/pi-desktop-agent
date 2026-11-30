@@ -40,6 +40,9 @@ export type SubappHostBridge = {
   /** 安装确认使用固定 IPC；不暴露通用的 Subapp IPC channel。 */
   readonly getInstallReview: (candidateId: string) => Promise<SubappInstallReview>
   readonly confirmInstall: (request: SubappInstallConfirmation) => Promise<SubappInstallation>
+  readonly listInstallations: () => Promise<readonly SubappInstallation[]>
+  readonly openUi: (installationId: string) => Promise<void>
+  readonly closeUi: (installationId: string) => Promise<void>
 }
 
 export type PiBridge = {

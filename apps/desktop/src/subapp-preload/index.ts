@@ -16,6 +16,21 @@ ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; 
   )
 })
 
+// 拖放可携带本机 File 内容；没有显式 Host capability 的 Subapp 一律不能接收它。
+for (const type of ["dragenter", "dragover", "drop"] as const)
+  window.addEventListener(type, event => { event.preventDefault(); event.stopImmediatePropagation() }, true)
+
+const lifecycleListeners = new Set<(event: { type: "shown" | "hidden" }) => void>()
+const themeListeners = new Set<(theme: "light" | "dark") => void>()
+ipcRenderer.on("pi-subapp:lifecycle", (_event, value: unknown) => {
+  if (typeof value !== "object" || value === null || ((value as { type?: unknown }).type !== "shown" && (value as { type?: unknown }).type !== "hidden")) return
+  for (const listener of lifecycleListeners) listener(value as { type: "shown" | "hidden" })
+})
+ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
+  if (value !== "light" && value !== "dark") return
+  for (const listener of themeListeners) listener(value)
+})
+
 const api = Object.freeze({
   apiVersion: 1,
   storage: Object.freeze({
@@ -35,7 +50,11 @@ const api = Object.freeze({
     readText: async (path: string): Promise<string> => await invoke("workspace.read", { path }),
     list: async (path = "."): Promise<readonly string[]> => await invoke("workspace.list", { path }),
   }),
-  system: Object.freeze({ notify: async (title: string, body: string): Promise<void> => await invoke("system.notify", { title, body }) }),
+  system: Object.freeze({
+    notify: async (title: string, body: string): Promise<void> => await invoke("system.notify", { title, body }),
+    onLifecycle: (listener: (event: { type: "shown" | "hidden" }) => void): (() => void) => { lifecycleListeners.add(listener); return () => lifecycleListeners.delete(listener) },
+    onTheme: (listener: (theme: "light" | "dark") => void): (() => void) => { themeListeners.add(listener); return () => themeListeners.delete(listener) },
+  }),
   network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
   ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt }) }),
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),

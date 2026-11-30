@@ -29,8 +29,10 @@ export class SubappPlatform {
   readonly #sdk: SubappSdkBrokerDispatcher
   readonly aiSessions: SubappAiSessionManager
   readonly #extensions: SubappExtensionRegistry
+  readonly #host: BrowserWindow
 
-  private constructor(input: { installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry }) {
+  private constructor(input: { host: BrowserWindow; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry }) {
+    this.#host = input.host
     this.installations = input.installations
     this.runtimes = input.runtimes
     this.#builder = input.builder
@@ -59,10 +61,12 @@ export class SubappPlatform {
         resolvePackage: async installation => await resolvePackage(input.dataRoot, installation),
         dispatcher: sdk,
         onServiceCrash: (installationId, message) => { void runtimes.fail(installationId, message) },
+        onUiClose: installationId => runtimes.hideUi(installationId),
       }),
     })
     const candidates = new SubappInstallCandidateStore()
     return new SubappPlatform({
+      host: input.host,
       installations,
       runtimes: runtimes,
       candidates,
@@ -91,6 +95,14 @@ export class SubappPlatform {
     this.#extensions.install({ packageId: installation.packageId, installationId: installation.installationId, extension: candidate.manifest.extension, grant: installation.grant })
     return (await this.installations.get(installation.installationId)) ?? installation
   }
+
+  /** 只由 Host 计算并控制 Subapp UI 的位置；可信主窗口不能指定原始 bounds。 */
+  async listInstallations(): Promise<readonly SubappInstallation[]> { return await this.installations.list() }
+  openUi(installationId: string): void {
+    const { width, height } = this.#host.getContentBounds()
+    this.runtimes.showUi(installationId, { x: 0, y: 0, width, height })
+  }
+  closeUi(installationId: string): void { this.runtimes.hideUi(installationId) }
 
   /** Host / 用户撤销 grant 时立即停 Runtime 并卸载所有主对话 Tool Proxy；不允许在旧 Runtime 内热降权。 */
   async revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {

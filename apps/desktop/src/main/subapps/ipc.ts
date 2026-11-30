@@ -5,6 +5,9 @@ import type { SubappPlatform } from "./platform.ts"
 
 const reviewChannel = "pi:subapps:get-install-review"
 const channel = "pi:subapps:confirm-install"
+const listChannel = "pi:subapps:list-installations"
+const openUiChannel = "pi:subapps:open-ui"
+const closeUiChannel = "pi:subapps:close-ui"
 
 /** 主窗口安装确认专用 IPC；Subapp Runtime 永远没有这个 channel 的 bridge。 */
 export const registerSubappInstallIpc = (input: {
@@ -25,9 +28,24 @@ export const registerSubappInstallIpc = (input: {
       trustedSenderId: event.sender.id,
     })
   })
+  ipcMain.handle(listChannel, async event => {
+    if (!input.isTrustedSender(event)) throw new Error("不受信任的 Subapp 列表调用方。")
+    return await input.platform.listInstallations()
+  })
+  ipcMain.handle(openUiChannel, (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 打开请求。")
+    input.platform.openUi(installationId)
+  })
+  ipcMain.handle(closeUiChannel, (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 关闭请求。")
+    input.platform.closeUi(installationId)
+  })
   return () => {
     ipcMain.removeHandler(reviewChannel)
     ipcMain.removeHandler(channel)
+    ipcMain.removeHandler(listChannel)
+    ipcMain.removeHandler(openUiChannel)
+    ipcMain.removeHandler(closeUiChannel)
   }
 }
 

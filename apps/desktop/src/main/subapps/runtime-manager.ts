@@ -6,6 +6,8 @@ import { SubappPackageError } from "./package-store.ts"
 export interface SubappRuntimeHandle {
   start(): Promise<void>
   stop(): Promise<void>
+  /** UI Runtime 可显示任意 Web UI；Host 只控制可见性与边界，不读取 DOM 或页面状态。 */
+  setUiVisible?(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void
 }
 
 /** M1 Runtime Adapter 的正式边界；后续实现只能创建 sandboxed UI / Service WebContents。 */
@@ -77,6 +79,17 @@ export class SubappRuntimeManager {
     if (installation.state !== "failed") await this.#installations.transition(installationId, "failed")
     this.#status.set(installationId, { installationId, ui: "failed", service: "failed", updatedAt: Date.now(), error: { code: "runtime_crashed", message } })
     this.#onStopped?.(installationId)
+  }
+
+  showUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }): void {
+    const runtime = this.#active.get(installationId)
+    if (runtime === undefined) throw new SubappPackageError("Subapp Runtime 未运行。")
+    if (runtime.setUiVisible === undefined) throw new SubappPackageError("当前 Runtime 不支持 UI View。")
+    runtime.setUiVisible(true, bounds)
+  }
+
+  hideUi(installationId: string): void {
+    this.#active.get(installationId)?.setUiVisible?.(false)
   }
 
   async disable(installationId: string): Promise<void> {

@@ -37,6 +37,9 @@ const subscribe: BridgeSubscribe = (channel, listener) => {
 const subapps: SubappHostBridge = Object.freeze({
   getInstallReview: async candidateId => await ipcRenderer.invoke("pi:subapps:get-install-review", candidateId),
   confirmInstall: async request => await ipcRenderer.invoke("pi:subapps:confirm-install", request),
+  listInstallations: async () => await ipcRenderer.invoke("pi:subapps:list-installations"),
+  openUi: async installationId => await ipcRenderer.invoke("pi:subapps:open-ui", installationId),
+  closeUi: async installationId => await ipcRenderer.invoke("pi:subapps:close-ui", installationId),
 })
 
 const api: PiBridge & { debug: { ping(): string } } = {
