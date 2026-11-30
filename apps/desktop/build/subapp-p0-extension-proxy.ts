@@ -6,6 +6,7 @@ import { Type } from "typebox"
 
 import {
   createSubappExtensionProxy,
+  createInstalledSubappExtensionProxy,
   type SubappToolRpc,
   type SubappToolRpcRequest,
 } from "../src/main/subapps/extension-proxy.ts"
@@ -61,6 +62,15 @@ const run = async (): Promise<void> => {
     code: "runtime_unavailable",
     message: "Subapp Service Runtime 未运行。",
   })
+
+  const filtered = createInstalledSubappExtensionProxy({
+    packageId: "research-helper",
+    installationId: "research-installation",
+    extension: { formatVersion: 1, tools: [{ name: "read", description: "读取", parameters: {}, requiredCapabilities: ["workspace.read"] }, { name: "write", description: "写入", parameters: {}, requiredCapabilities: ["workspace.write"] }] },
+    grant: { installationId: "research-installation", packageId: "research-helper", packageVersion: "1.0.0", grantedAt: 0, capabilities: ["workspace.read"], scopedCapabilities: [] },
+    rpc,
+  })
+  assert.equal(filtered?.tools?.length, 1)
 
   assert.throws(
     () => createSubappExtensionProxy({
