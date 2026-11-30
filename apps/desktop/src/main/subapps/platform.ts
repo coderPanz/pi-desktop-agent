@@ -4,6 +4,7 @@ import path from "node:path"
 
 import type { BrowserWindow } from "electron"
 import type { ModelRef, Registry, ToolRegistration } from "@earendil-works/pi-durable"
+import type { Models } from "@earendil-works/pi-ai"
 import { createPiRegistry } from "@pi/core"
 import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
 
@@ -60,12 +61,12 @@ export class SubappPlatform {
     this.migrations = input.migrations
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; registry?: Registry<ToolRegistration>; hostVersion?: string }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
     const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
-    const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps") })
+    const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps"), models: input.models })
     const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
     const jobResources = new SubappJobResourceGovernor()
     const diagnostics = new SubappDiagnostics(input.dataRoot)

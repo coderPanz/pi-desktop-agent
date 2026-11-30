@@ -190,6 +190,7 @@ if (!gotLock) {
         buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
         workspaceRoot: runtime.paths.workspace,
         model: runtime.info.model,
+        models: runtime.subappModels,
         registry: runtime.registry,
         hostVersion: runtime.info.appVersion,
       })

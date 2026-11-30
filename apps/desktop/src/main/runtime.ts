@@ -83,6 +83,8 @@ export class DesktopRuntime {
   readonly info: HostInfo // 宿主信息
   /** 仅主进程使用的动态 Extension Registry；Subapp 永不直接获得该对象。 */
   readonly registry: ReturnType<typeof createPiRegistry>
+  /** 只读模型网关 resolver；Subapp 仅复用 provider 配置，不复用主 Harness。 */
+  readonly subappModels: () => Models
   readonly #publish: DesktopRuntimeOptions["publish"] // 推送出口： 用于运行时想把某个状态告诉界面时
   readonly #stopSink: () => void // 停止帧 sink ：用于停止向接受者推送会话帧
   #closing: Promise<void> | undefined // 应用退出，持续关闭
@@ -102,6 +104,7 @@ export class DesktopRuntime {
     stopSink: () => void // 停止帧 sink ：用于停止向接受者推送会话帧
     manager: SessionManager
     registry: ReturnType<typeof createPiRegistry>
+    subappModels: () => Models
   }) {
     this.paths = input.paths
     this.host = input.host
@@ -110,6 +113,7 @@ export class DesktopRuntime {
     this.router = input.router
     this.info = input.info
     this.registry = input.registry
+    this.subappModels = input.subappModels
     this.#publish = input.options.publish
     this.#stopSink = input.stopSink
     this.#manager = input.manager
@@ -291,6 +295,7 @@ export class DesktopRuntime {
       stopSink,
       manager,
       registry,
+      subappModels: resolveModels,
     })
   }
 
