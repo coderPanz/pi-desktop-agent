@@ -1,5 +1,6 @@
 import type { JsonValue } from "@earendil-works/chord"
 import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappJobResource } from "./job-resource-governor.ts"
 
 import { appendFile, mkdir, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
@@ -15,16 +16,18 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #storage = new Map<string, StorageBroker>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
-  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string }>
+  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string; chargedTokens: number }>
+  readonly #charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string }>) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
     this.#aiRun = aiRun
+    this.#charge = charge
   }
 
-  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown> {
+  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string }): Promise<unknown> {
     try {
       const result = await this.#dispatch(input)
       await this.#audit(input, "allowed")
@@ -35,7 +38,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
   }
 
-  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown> {
+  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string }): Promise<unknown> {
     const { installation, request } = input
     if (request.operation === "ai.run") {
       if (input.source !== "service") throw new SubappPackageError("AI run 仅允许 Subapp Service Runtime 请求。")
@@ -45,7 +48,9 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const prompt = request.payload["prompt"]
       if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
       if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
-      return await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt })
+      const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt })
+      if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: result.chargedTokens })
+      return { output: result.output }
     }
     if (request.operation === "network.fetch") {
       if (!installation.grant.capabilities.includes("network.fetch")) throw new SubappPackageError("用户未授予 network.fetch capability。")
@@ -64,6 +69,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (Number.isFinite(length) && length > 1_048_576) throw new SubappPackageError("网络响应超过 1 MiB 限制。")
       const bytes = new Uint8Array(await response.arrayBuffer())
       if (bytes.byteLength > 1_048_576) throw new SubappPackageError("网络响应超过 1 MiB 限制。")
+      if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "networkBytes", amount: bytes.byteLength })
       return { status: response.status, body: new TextDecoder().decode(bytes) }
     }
     if (request.operation === "workspace.read" || request.operation === "workspace.list") {
@@ -104,6 +110,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (request.operation === "storage.blobs.put") {
         const bytes = request.payload["bytes"]
         if (!(bytes instanceof Uint8Array)) throw new SubappPackageError("blob bytes 必须是 Uint8Array。")
+        if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "blobBytes", amount: bytes.byteLength })
         return await storage.putBlob({ installationId: installation.installationId }, "installation", bytes)
       }
       const id = request.payload["id"]

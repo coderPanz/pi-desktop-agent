@@ -40,7 +40,9 @@
     "m3:subapps:scoped-tools": "tsx apps/desktop/build/subapp-m3-scoped-tools.ts",
     "m3:subapps:ai-service": "tsx apps/desktop/build/subapp-m3-ai-service.ts",
     "m3:subapps:provider-e2e": "tsx apps/desktop/build/subapp-m3-provider-e2e.ts",
-    "m4:subapps:extension-manifest": "tsx apps/desktop/build/subapp-m4-extension-manifest.ts"
+    "m4:subapps:extension-manifest": "tsx apps/desktop/build/subapp-m4-extension-manifest.ts",
+    "m6:subapps:job-scheduler": "tsx apps/desktop/build/subapp-m6-job-scheduler.ts",
+    "m6:subapps:resource-governor": "tsx apps/desktop/build/subapp-m6-resource-governor.ts"
   },
   "devDependencies": {
     "@earendil-works/chord": "1.4.0",

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises"
 import { ipcMain, nativeTheme, protocol, session, WebContentsView } from "electron"
 import type { BrowserWindow, WebContents } from "electron"
 import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappJobExecutor } from "./job-scheduler.ts"
 import type { SubappToolRpc, SubappToolRpcResponse } from "./extension-proxy.ts"
 
 import type { SubappRuntimeFactory, SubappRuntimeHandle } from "./runtime-manager.ts"
@@ -16,9 +17,25 @@ let schemeRegistered = false
 const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
 const serviceSenders = new Map<string, WebContents>()
 const pendingToolCalls = new Map<string, { installationId: string; resolve: (response: SubappToolRpcResponse) => void }>()
+const activeJobByInstallation = new Map<string, string>()
+const pendingJobs = new Map<string, { installationId: string; resolve: () => void; reject: (error: Error) => void; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }>()
 const toolTimeoutMs = 60_000
 
 /** Host Proxy 唯一可用的 Service RPC；Service Runtime 停止或未注册时失败关闭。 */
+export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
+  async execute(job, signal, reportProgress) {
+    const service = serviceSenders.get(job.installationId)
+    if (service === undefined || service.isDestroyed()) throw new Error("Subapp Service Runtime 未运行。")
+    await new Promise<void>((resolve, reject) => {
+      const abort = (): void => { pendingJobs.delete(job.jobId); reject(new Error("Subapp Job 已取消。")) }
+      signal.addEventListener("abort", abort, { once: true })
+      pendingJobs.set(job.jobId, { installationId: job.installationId, reportProgress, resolve: () => { activeJobByInstallation.delete(job.installationId); signal.removeEventListener("abort", abort); resolve() }, reject: error => { activeJobByInstallation.delete(job.installationId); signal.removeEventListener("abort", abort); reject(error) } })
+      activeJobByInstallation.set(job.installationId, job.jobId)
+      service.send("pi-subapp:job-request", { jobId: job.jobId, input: job.input })
+    })
+  },
+})
+
 export const createElectronSubappToolRpc = (): SubappToolRpc => ({
   async invoke(request) {
     const service = serviceSenders.get(request.installationId)
@@ -34,7 +51,7 @@ export const createElectronSubappToolRpc = (): SubappToolRpc => ({
 })
 
 export interface SubappSdkDispatcher {
-  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }): Promise<unknown>
+  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string }): Promise<unknown>
 }
 
 /** 必须在 app.whenReady() 前调用；否则 Electron 不会把自定义 scheme 当成安全标准 origin。 */
@@ -54,6 +71,19 @@ export const installSubappProtocol = (): void => {
   // 本应用没有向任意页面授予 Chromium permission 的需求；Subapp 尤其不能读取 / 写入系统剪贴板。
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
+  ipcMain.handle("pi-subapp:job-progress", async (event, input: unknown) => {
+    if (!isJobProgress(input)) throw new SubappPackageError("无效 Subapp Job progress。")
+    const pending = pendingJobs.get(input.jobId)
+    if (pending === undefined || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job progress。")
+    await pending.reportProgress(input.progress)
+  })
+  ipcMain.handle("pi-subapp:job-result", async (event, input: unknown) => {
+    if (!isJobResult(input)) throw new SubappPackageError("无效 Subapp Job 响应。")
+    const pending = pendingJobs.get(input.jobId)
+    if (pending === undefined || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job 响应。")
+    pendingJobs.delete(input.jobId)
+    if (input.ok) pending.resolve(); else pending.reject(new Error(input.message ?? "Subapp Job 执行失败。"))
+  })
   ipcMain.handle("pi-subapp:tool-result", async (event, input: unknown) => {
     if (!isToolResult(input)) throw new SubappPackageError("无效 Subapp Tool 响应。")
     const pending = pendingToolCalls.get(input.requestId)
@@ -115,6 +145,12 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   }
 }
 
+const isJobProgress = (value: unknown): value is { jobId: string; progress: { current: number; total?: number; message?: string } } =>
+  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { progress?: unknown }).progress === "object" && (value as { progress?: unknown }).progress !== null
+
+const isJobResult = (value: unknown): value is { jobId: string; ok: boolean; message?: string } =>
+  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { ok?: unknown }).ok === "boolean"
+
 const isToolResult = (value: unknown): value is { requestId: string; response: SubappToolRpcResponse } =>
   typeof value === "object" && value !== null && typeof (value as { requestId?: unknown }).requestId === "string"
   && typeof (value as { response?: unknown }).response === "object" && (value as { response?: unknown }).response !== null
@@ -159,7 +195,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     this.#service.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
-      sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request }))
+      sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request, jobId: source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined }))
       if (source === "service") serviceSenders.set(this.#installation.installationId, view.webContents)
       // 禁止 popup、外链导航和嵌套 webview；package 只能留在受控 pi-subapp origin。
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
@@ -196,7 +232,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#stopThemeListener = undefined
     for (const view of [this.#ui, this.#service]) {
       if (view !== undefined) sdkSenders.delete(view.webContents.id)
-      if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) serviceSenders.delete(this.#installation.installationId)
+      if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) {
+        serviceSenders.delete(this.#installation.installationId)
+        for (const [jobId, pending] of pendingJobs) if (pending.installationId === this.#installation.installationId) { pendingJobs.delete(jobId); pending.reject(new Error("Subapp Service Runtime 已停止。")) }
+      }
       if (view !== undefined && !view.webContents.isDestroyed()) view.webContents.close()
     }
     this.#ui = undefined

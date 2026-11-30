@@ -20,7 +20,7 @@ const run = async (): Promise<void> => {
         },
       },
     })
-    assert.deepEqual(await service.run({ installationId: "alpha", sessionName: "default", profile: "coding-readonly", prompt: "hello", grantedCapabilities: ["workspace.read"] }), { output: "ok:hello" })
+    assert.deepEqual(await service.run({ installationId: "alpha", sessionName: "default", profile: "coding-readonly", prompt: "hello", grantedCapabilities: ["workspace.read"] }), { output: "ok:hello", chargedTokens: 3 })
     console.log("✓ M3 AI Service｜独立 session、governor lease 与 scoped tool snapshot 通过")
   } finally { await rm(root, { recursive: true, force: true }) }
 }

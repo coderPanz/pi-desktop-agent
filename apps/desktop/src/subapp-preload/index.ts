@@ -7,12 +7,22 @@ const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, 
   await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
 
 type ToolHandler = (args: unknown) => Promise<{ output: string; structuredOutput: unknown }> | { output: string; structuredOutput: unknown }
+type JobHandler = (input: Record<string, unknown>, job: { reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }) => Promise<void> | void
 const toolHandlers = new Map<string, ToolHandler>()
 ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; toolName: string; args: unknown }) => {
   const handler = toolHandlers.get(request.toolName)
   void Promise.resolve(handler?.(request.args)).then(
     result => ipcRenderer.invoke("pi-subapp:tool-result", { requestId: request.requestId, response: result === undefined ? { ok: false, code: "failed", message: "Subapp 未注册该 Tool。" } : { ok: true, ...result } }),
     error => ipcRenderer.invoke("pi-subapp:tool-result", { requestId: request.requestId, response: { ok: false, code: "failed", message: error instanceof Error ? error.message : "Subapp Tool 执行失败。" } }),
+  )
+})
+const jobHandlers = new Map<string, JobHandler>()
+ipcRenderer.on("pi-subapp:job-request", (_event, request: { jobId: string; input: Record<string, unknown> }) => {
+  const handler = jobHandlers.get("default")
+  const job = { reportProgress: async (progress: { current: number; total?: number; message?: string }): Promise<void> => await ipcRenderer.invoke("pi-subapp:job-progress", { jobId: request.jobId, progress }) }
+  void Promise.resolve(handler?.(request.input, job)).then(
+    () => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: handler !== undefined }),
+    error => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: false, message: error instanceof Error ? error.message : "Subapp Job 执行失败。" }),
   )
 })
 
@@ -58,6 +68,7 @@ const api = Object.freeze({
   network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
   ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt }) }),
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
+  jobs: Object.freeze({ handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) } }),
 })
 
 contextBridge.exposeInMainWorld("piSubapp", api)

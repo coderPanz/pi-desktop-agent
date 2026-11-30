@@ -22,14 +22,14 @@ export const createIsolatedHarnessRunner = (sessions: SubappAiSessionManager, mo
 export class SubappAiService {
   constructor(private readonly input: { sessions: SubappAiSessionManager; governor: SubappAiRunGovernor; runner: SubappAiRunner }) {}
 
-  async run(request: { installationId: string; sessionName: string; profile: SubappAiProfile; prompt: string; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<{ output: string }> {
+  async run(request: { installationId: string; sessionName: string; profile: SubappAiProfile; prompt: string; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<{ output: string; chargedTokens: number }> {
     if (request.prompt.length === 0 || request.prompt.length > 32 * 1024) throw new Error("Subapp AI prompt 无效或超过 32 KiB。")
     const session = await this.input.sessions.openSession({ installationId: request.installationId, name: request.sessionName, profile: request.profile, grantedCapabilities: request.grantedCapabilities })
     const lease = this.input.governor.acquire(request.installationId, request.sessionName)
     try {
       const result = await this.input.runner.run({ sessionId: session.sessionId, prompt: request.prompt, profile: request.profile, allowedTools: scopedCodingTools(request.profile, request.grantedCapabilities), signal: lease.signal })
       lease.close(result.chargedTokens)
-      return { output: result.output }
+      return { output: result.output, chargedTokens: result.chargedTokens }
     } catch (error) {
       lease.close(0)
       throw error

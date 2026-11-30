@@ -98,6 +98,23 @@ export interface SubappInstallCandidate {
 }
 
 /** Public SDK v1 的低风险操作；payload 不包含 installationId，可信身份由 WebContents 重算。 */
+export type SubappJobTrigger = "manual" | "schedule" | "event"
+export type SubappJobState = "queued" | "running" | "succeeded" | "failed" | "cancelled"
+
+export interface SubappJob {
+  jobId: string
+  installationId: string
+  trigger: SubappJobTrigger
+  state: SubappJobState
+  createdAt: number
+  updatedAt: number
+  input: Record<string, unknown>
+  /** 已启动次数；retry 由 Host Scheduler 记录，Subapp 不可伪造。 */
+  attempt: number
+  progress?: { current: number; total?: number; message?: string }
+  error?: { code: string; message: string }
+}
+
 export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run"
 
 export interface SubappSdkRequest {

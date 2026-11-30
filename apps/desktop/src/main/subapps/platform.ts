@@ -7,7 +7,7 @@ import type { ModelRef, Registry, ToolRegistration } from "@earendil-works/pi-du
 import { createPiRegistry } from "@pi/core"
 import type { SubappCapabilityName, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappPackageManifest } from "@pi/shared-types"
 
-import { createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
+import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
 import { SubappInstaller } from "./installer.ts"
 import { SubappPackageBuilder } from "./package-builder.ts"
@@ -18,6 +18,8 @@ import { SubappAiSessionManager } from "./ai-session-manager.ts"
 import { SubappAiRunGovernor } from "./ai-run-governor.ts"
 import { createIsolatedHarnessRunner, SubappAiService } from "./ai-service.ts"
 import { SubappExtensionRegistry } from "./extension-registry.ts"
+import { SubappJobScheduler } from "./job-scheduler.ts"
+import { SubappJobResourceGovernor } from "./job-resource-governor.ts"
 
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
@@ -30,8 +32,10 @@ export class SubappPlatform {
   readonly aiSessions: SubappAiSessionManager
   readonly #extensions: SubappExtensionRegistry
   readonly #host: BrowserWindow
+  readonly jobs: SubappJobScheduler
+  readonly jobResources: SubappJobResourceGovernor
 
-  private constructor(input: { host: BrowserWindow; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry }) {
+  private constructor(input: { host: BrowserWindow; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor }) {
     this.#host = input.host
     this.installations = input.installations
     this.runtimes = input.runtimes
@@ -41,6 +45,8 @@ export class SubappPlatform {
     this.#sdk = input.sdk
     this.aiSessions = input.aiSessions
     this.#extensions = input.extensions
+    this.jobs = input.jobs
+    this.jobResources = input.jobResources
   }
 
   static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; registry?: Registry<ToolRegistration> }): Promise<SubappPlatform> {
@@ -50,8 +56,10 @@ export class SubappPlatform {
     const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
     const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps") })
     const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
-    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }))
+    const jobResources = new SubappJobResourceGovernor()
+    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }), usage => jobResources.charge(usage))
     const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
+    const jobs = new SubappJobScheduler({ dataRoot: input.dataRoot, executor: createElectronSubappJobExecutor() })
     const runtimes = new SubappRuntimeManager({
       installations,
       onStopped: installationId => extensions.uninstall(installationId),
@@ -75,7 +83,15 @@ export class SubappPlatform {
       sdk,
       aiSessions,
       extensions,
+      jobs,
+      jobResources,
     })
+  }
+
+  async enqueueJob(installationId: string, input: Record<string, unknown> = {}) {
+    const installation = await this.installations.get(installationId)
+    if (installation?.state !== "ready") throw new SubappPackageError("仅 ready 的 Subapp 可以创建后台 Job。")
+    return await this.jobs.enqueue({ installationId, trigger: "manual", input })
   }
 
   async buildInstallCandidate(input: { manifest: SubappPackageManifest; source: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
@@ -121,6 +137,7 @@ export class SubappPlatform {
 
   /** 应用重启后只恢复此前 ready 的 installation；缺 package 或启动失败保持 failed，不回退到主进程执行。 */
   async restore(): Promise<void> {
+    await this.jobs.recover()
     const installations = await this.installations.list()
     for (const installation of installations) {
       if (installation.state !== "ready") continue

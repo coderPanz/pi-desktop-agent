@@ -112,9 +112,10 @@ export class SubappAiSessionManager {
       const settled = await submission.wait(BACKGROUND_CONTEXT)
       if (settled.status === "unanswered") throw new Error("Subapp AI 模型未产生回答；请检查独立模型配置与凭据。")
       const context = await opened.host.root.context(BACKGROUND_CONTEXT)
-      const last = [...context.messages].reverse().find(message => (message as { role?: string }).role === "assistant") as { content?: unknown } | undefined
+      const last = [...context.messages].reverse().find(message => (message as { role?: string }).role === "assistant") as { content?: unknown; usage?: { totalTokens?: unknown } } | undefined
       const output = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "")
-      return { output, chargedTokens: 0 }
+      const chargedTokens = typeof last?.usage?.totalTokens === "number" && Number.isSafeInteger(last.usage.totalTokens) && last.usage.totalTokens >= 0 ? last.usage.totalTokens : 0
+      return { output, chargedTokens }
     } finally { input.signal.removeEventListener("abort", abort) }
   }
 
