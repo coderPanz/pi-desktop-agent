@@ -37,6 +37,7 @@ export function App() {
   const modelSettings = useModelSettings(host.loaded)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [subappPicker, setSubappPicker] = useState<readonly SubappInstallation[] | undefined>(undefined)
+  const [workshopOpen, setWorkshopOpen] = useState(false)
   const [subappDiagnostics, setSubappDiagnostics] = useState<readonly SubappDiagnosticEvent[] | undefined>(undefined)
   const [subappJobs, setSubappJobs] = useState<readonly SubappJobSummary[] | undefined>(undefined)
   const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
@@ -49,6 +50,11 @@ export function App() {
   )
   // 操作失败的提示文案
   const [error, setError] = useState<string | undefined>(undefined)
+  const openSubappManager = (): void => {
+    const subapps = window.pi?.subapps
+    if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }
+    void subapps.listInstallations().then(setSubappPicker).catch(reason => setError(reason instanceof Error ? reason.message : "无法读取子应用列表。"))
+  }
   // 当前界面正在进行的动作，本质是一个互斥锁 + 状态标记
   const [busyAction, setBusyAction] = useState<string | undefined>(undefined)
   // 侧栏树里被折叠起来的会话（展开状态只活在界面内存，重启回到全展开）
@@ -290,13 +296,15 @@ export function App() {
         scheduling={host.status?.scheduling}
         source={modelSettings.view?.source}
         onOpenSettings={() => setSettingsOpen(true)}
-        onOpenSubapps={() => { const subapps = window.pi?.subapps; if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }; void subapps.listInstallations().then(setSubappPicker).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用列表。")) }}
+        onOpenSubapps={openSubappManager}
         modelHint={
           modelSettings.view?.modelId === undefined && host.info?.model === undefined
             ? "未配置模型：打开设置填写模型与密钥"
             : undefined
         }
       />
+
+      {workshopOpen ? <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true" aria-label="应用工坊"><div className="w-full max-w-2xl rounded-xl border border-divider bg-surface p-6 shadow-xl"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-medium text-accent">SUBAPP WORKSHOP</p><h2 className="mt-1 text-xl font-semibold">应用工坊</h2><p className="mt-2 max-w-xl text-sm leading-6 text-secondary">在对话中创建隔离运行的子应用，并在这里完成安装、权限审查、运行管理、任务和审计查看。</p></div><button className="text-secondary hover:text-primary" onClick={() => setWorkshopOpen(false)}>关闭</button></div><div className="mt-6 grid gap-3 sm:grid-cols-3"><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">对话创建</h3><p className="mt-2 text-sm leading-5 text-secondary">告诉 Agent 你想要的应用。它会在 workspace/subapps/ 生成源码，并发起安装确认。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); setError("在当前对话中描述需求；Agent 完成源码后会请求安装确认。") }}>如何开始</button></section><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">安装与权限</h3><p className="mt-2 text-sm leading-5 text-secondary">安装前审核发布者、签名和能力授权；已安装应用可启用、停用或撤销单项权限。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); openSubappManager() }}>管理应用</button></section><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">运行与诊断</h3><p className="mt-2 text-sm leading-5 text-secondary">查看后台任务、取消运行中的 Job，并审查 Host 投影后的脱敏 SDK 与 Job 审计。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); openSubappManager() }}>查看任务与审计</button></section></div></div></div> : null}
 
       {subappPicker === undefined ? null : <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true">
         <div className="w-full max-w-md rounded-xl border border-divider bg-surface p-5 shadow-xl">
@@ -380,6 +388,14 @@ export function App() {
           >
             <Icon name="plus" className={`size-3.5 ${createDisabled ? "text-tertiary" : "text-accent"}`} />
             新建会话
+          </button>
+          <button
+            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-control-border/70 bg-surface/65 px-3 py-2 text-left text-[12px] font-medium text-primary shadow-control hover:bg-surface hover:text-accent active:bg-subtle"
+            onClick={() => setWorkshopOpen(true)}
+            title="创建、安装和管理子应用"
+          >
+            <Icon name="sparkles" className="size-3.5 text-accent" />
+            应用工坊
           </button>
 
           <div className="mt-4 flex items-center justify-between px-2">
