@@ -4,16 +4,18 @@
 import { useEffect } from "react"
 
 import { EntryKind, entryText, liveGenerationText } from "@pi/shared-types"
-import type { ChangeSummaryView, ViewEntry, ViewSnapshot } from "@pi/shared-types"
+import type { ChangeSummaryView, SubappInstallation, ViewEntry, ViewSnapshot } from "@pi/shared-types"
 
 import { toolCallPath, toolResultCallId } from "../docs.ts"
 import type { QueuedItem, ToolSlot } from "../docs.ts"
 import { useStickToBottom } from "../hooks/useStickToBottom.ts"
+import { subappProgress } from "../lib/subappProgress.ts"
 import { AssistantAvatar } from "./AssistantAvatar.tsx"
 import { Icon } from "./Icon.tsx"
 import { ChangeSummaryCard } from "./ChangeSummaryCard.tsx"
 import { MessageRow } from "./MessageRow.tsx"
 import { StreamingMarkdown } from "./StreamingMarkdown.tsx"
+import { SubappCreationProgress } from "./SubappCreationProgress.tsx"
 import { ToolCard } from "./ToolCard.tsx"
 
 export type MessageListProps = {
@@ -21,6 +23,8 @@ export type MessageListProps = {
   readonly running: boolean
   readonly tools: readonly ToolSlot[]
   readonly queued: readonly QueuedItem[]
+  readonly installations: readonly SubappInstallation[] | undefined
+  readonly installCandidateId: string | null
   /** 打开工作区文件（主进程校验边界后交给系统）。 */
   readonly onOpenFile: (path: string) => void
   /** 复制路径到剪贴板。 */
@@ -41,8 +45,9 @@ export type MessageListProps = {
 }
 
 // 已提交历史 + 实时生成 + 实时工具状态 + 排队输入统一组织成对话区 UI 的组件
-export function MessageList({ snapshot, running, tools, queued, onOpenFile, onCopyPath, onEdited, onRevert, changes, touchedPaths }: MessageListProps) {
-  const entries = snapshot === undefined ? [] : visibleEntries(snapshot.entries)
+export function MessageList({ snapshot, running, tools, queued, installations, installCandidateId, onOpenFile, onCopyPath, onEdited, onRevert, changes, touchedPaths }: MessageListProps) {
+  const progress = subappProgress(snapshot, tools, running, installations, installCandidateId)
+  const entries = snapshot === undefined ? [] : visibleEntries(snapshot.entries).filter(entry => !progress.hiddenEntries.has(entry.id))
   const liveText = snapshot === undefined ? undefined : liveGenerationText(snapshot)
   const lastAssistant = snapshot === undefined ? undefined : lastAssistantText(snapshot.entries)
   const streaming = running && liveText !== undefined && liveText !== lastAssistant
@@ -64,8 +69,9 @@ export function MessageList({ snapshot, running, tools, queued, onOpenFile, onCo
   }, [entries.length, liveText?.length, nudge])
 
   return (
-    <div className="relative min-h-0 flex-1">
-      <div ref={scroller} onScroll={onScroll} aria-label="会话内容" className="h-full overflow-y-auto">
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      {progress.tasks.length === 0 ? null : <SubappCreationProgress key={snapshot?.conversation.id} tasks={progress.tasks} />}
+      <div ref={scroller} onScroll={onScroll} aria-label="会话内容" className="min-h-0 flex-1 overflow-y-auto">
         <div ref={content} className={`mx-auto w-full max-w-[var(--pi-content-max)] px-6 py-8 ${empty ? "flex min-h-full flex-col items-center justify-center" : "space-y-6"}`}>
           {empty ? (
             <div className="max-w-80 pb-8 text-center">
@@ -82,7 +88,7 @@ export function MessageList({ snapshot, running, tools, queued, onOpenFile, onCo
               <MessageRow key={entry.id} entry={entry} path={path} onOpenFile={onOpenFile} onCopyPath={onCopyPath} />
             )
           })}
-          {tools.map((slot) => (
+          {tools.filter(slot => !progress.hiddenCalls.has(slot.callId)).map((slot) => (
             <ToolCard
               key={slot.callId}
               slot={slot}

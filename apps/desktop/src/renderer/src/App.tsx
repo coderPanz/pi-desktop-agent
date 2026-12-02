@@ -669,6 +669,8 @@ export function App() {
             running={running}
             tools={tools}
             queued={queued}
+            installations={subappInstallations}
+            installCandidateId={installCandidateId}
             onOpenFile={(path) => {
               void run("打开文件", async () => { await invoke("file.open", { path }) })
             }}
