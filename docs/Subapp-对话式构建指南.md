@@ -76,3 +76,50 @@ Host 会执行隔离构建并创建 candidate。主窗口自动弹出安装确�
 - Subapp 只能请求 manifest 声明的 capability，用户在确认页决定最终 grant；
 - 生产包还需要 Host 信任的 Ed25519 发布者签名；
 - 不能从 `subapps/` 以外的路径构建安装候选。
+
+## 嵌入外部 HTTPS 页面
+
+如果子应用需要嵌入学工系统、管理后台等第三方页面，必须显式声明 `external.embed` 与允许的 origin。Host 只放行这些 origin，第三方页面仍不能访问 WorkPi 主窗口或 Subapp SDK。
+
+```json
+{
+  "embedOrigins": ["https://app.example.com"],
+  "embedRedirectOrigins": ["https://sso.example.com"],
+  "capabilities": [{
+    "name": "external.embed",
+    "required": true,
+    "reason": "在子应用内嵌示例系统；登录态保存在独立会话中。",
+    "scopes": ["origin:https://app.example.com", "redirect:https://sso.example.com"]
+  }]
+}
+```
+
+`embedOrigins` 是允许加载的 iframe 入口；`embedRedirectOrigins` 只能由 iframe 在登录等流程中跳转，不会成为新的应用入口。页面还需在自身 CSP 中列出相同 origin，例如：
+
+```html
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src https://app.example.com https://sso.example.com; object-src 'none'" />
+```
+
+第三方页面使用独立的持久 session，不会读取 WorkPi 主窗口的登录态；弹窗和文件下载默认拒绝。
+
+顶层 `externalUi` 不注入 Subapp preload，因此页面也无法调用 `window.piSubapp` 或获取 Host 能力。
+
+如果目标站点通过 `X-Frame-Options` 或 CSP `frame-ancestors` 禁止 iframe，而业务需要把它当作一个完整 Web 应用打开，可以增加顶层 `externalUi`：
+
+```json
+{
+  "embedOrigins": ["https://app.example.com"],
+  "embedRedirectOrigins": ["https://sso.example.com"],
+  "externalUi": { "url": "https://app.example.com/dashboard" }
+}
+```
+
+这种模式不经过 iframe，URL 直接成为 Subapp UI 的顶层页面，因此不受站点 frame 限制；它仍只允许声明的 origin、使用独立登录会话，并禁止打开任意新窗口和下载文件。
+
+已提供 TeacherDesk 示例：
+
+```text
+subapps/teacherdesk
+```
+
+重启主进程后，可在对话中让 Agent 执行 `prepare_subapp_install({ sourceDirectory: "subapps/teacherdesk" })`，再在主窗口确认 `external.embed` 权限并安装。第一次打开会在独立会话中进入 SSO 登录，登录态会保留到该子应用自己的持久 session。

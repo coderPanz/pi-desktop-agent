@@ -6,6 +6,8 @@ export type SubappCapabilityName =
   | "command.run"
   | "network.fetch"
   | "network.directFetch"
+  /** 允许在 Subapp iframe 中加载 manifest scope 声明的 HTTPS origin。 */
+  | "external.embed"
   | "storage.kv"
   | "storage.records"
   | "storage.blobs"
@@ -56,6 +58,12 @@ export interface SubappPackageManifest {
   description: string
   ui: { entry: "ui/index.html" }
   service: { entry: "service/index.js" }
+  /** Origin allowlist enforced by the Host before any external iframe navigation. */
+  embedOrigins?: readonly string[]
+  /** Origins an embedded frame may navigate to for authentication; they are not iframe entry points. */
+  embedRedirectOrigins?: readonly string[]
+  /** Open this URL as the trusted Subapp UI itself, without an iframe wrapper. */
+  externalUi?: { readonly url: string }
   capabilities: readonly SubappCapabilityRequest[]
   /** 静态 Tool 声明；Host 仅据此生成 proxy，绝不加载 package callback。 */
   extension?: SubappExtensionManifest

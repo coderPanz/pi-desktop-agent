@@ -10,6 +10,8 @@ import { SubappPackageTrustStore } from "./package-trust.ts"
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
 const maxPackageBytes = 20 * 1024 * 1024
+const secureOriginPattern = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/
+const localTestOriginPattern = /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]{1,5}$/
 
 export class SubappPackageError extends Error {
   constructor(message: string) {
@@ -122,6 +124,27 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
     if (capability.reason.trim() === "" || names.has(capability.name)) throw new SubappPackageError("capability 声明重复或缺少用途说明。")
     names.add(capability.name)
   }
+  const embedOrigins = manifest.embedOrigins ?? []
+  const redirectOrigins = manifest.embedRedirectOrigins ?? []
+  const externalUi = manifest.externalUi
+  // 本地 loopback 仅用于 Host 自己的隔离嵌入 E2E；真实 package 必须使用 HTTPS。
+  if (embedOrigins.some(origin => !secureOriginPattern.test(origin) && !(process.env.NODE_ENV === "test" && localTestOriginPattern.test(origin)))) throw new SubappPackageError("embedOrigins 只允许明确的 HTTPS origin。")
+  if (new Set(embedOrigins).size !== embedOrigins.length) throw new SubappPackageError("embedOrigins 不能重复。")
+  if (redirectOrigins.some(origin => !secureOriginPattern.test(origin))) throw new SubappPackageError("embedRedirectOrigins 只允许明确的 HTTPS origin。")
+  if (new Set(redirectOrigins).size !== redirectOrigins.length) throw new SubappPackageError("embedRedirectOrigins 不能重复。")
+  if (externalUi !== undefined) {
+    const externalOrigin = normalizedHttpsOrigin(externalUi.url)
+    const testOrigin = process.env.NODE_ENV === "test" && normalLocalTestUrl(externalUi.url)
+    if ((externalOrigin === undefined && !testOrigin) || (!testOrigin && !embedOrigins.includes(externalOrigin!))) throw new SubappPackageError("externalUi 必须是 embedOrigins 中声明的 HTTPS origin。")
+    if ((redirectOrigins.length === 0 && manifest.capabilities.some(capability => capability.name === "external.embed" && (capability.scopes ?? []).filter(scope => scope.startsWith("redirect:")).length > 0))) throw new SubappPackageError("externalUi 的 redirect scope 必须声明在 embedRedirectOrigins。")
+  }
+  const embed = manifest.capabilities.find(capability => capability.name === "external.embed")
+  if (embedOrigins.length > 0 && embed === undefined) throw new SubappPackageError("声明 embedOrigins 时必须请求 external.embed capability。")
+  if (embed !== undefined) {
+    const scopes = (embed.scopes ?? []).map(scope => scope.replace(/^origin:/, "").replace(/^redirect:/, ""))
+    if (embedOrigins.length === 0 || scopes.length !== embedOrigins.length + redirectOrigins.length || embedOrigins.some(origin => !scopes.includes(origin)) || redirectOrigins.some(origin => !scopes.includes(origin)))
+      throw new SubappPackageError("external.embed capability 的 origin scope 必须与 embedOrigins 完全一致。")
+  }
 }
 
 const assertBundle = async (directory: string): Promise<void> => {
@@ -144,6 +167,20 @@ const assertBundle = async (directory: string): Promise<void> => {
     const stat = await lstat(path.join(directory, relative)).catch(() => undefined)
     if (stat?.isFile() !== true) throw new SubappPackageError(`package bundle 缺少 ${relative}。`)
   }
+}
+
+const normalizedHttpsOrigin = (value: string): string | undefined => {
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" ? url.origin : undefined
+  } catch { return undefined }
+}
+
+const normalLocalTestUrl = (value: string): boolean => {
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost")
+  } catch { return false }
 }
 
 export const hashSubappPackage = async (manifest: SubappPackageManifest, directory: string): Promise<string> => {

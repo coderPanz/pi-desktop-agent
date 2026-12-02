@@ -20,6 +20,39 @@ const pendingToolCalls = new Map<string, { installationId: string; resolve: (res
 const activeJobByInstallation = new Map<string, string>()
 const pendingJobs = new Map<string, { installationId: string; resolve: () => void; reject: (error: Error) => void; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }>()
 const toolTimeoutMs = 60_000
+const installedProtocolSessions = new WeakSet<object>()
+
+const normalizedOrigin = (value: string): string | undefined => {
+  try { return new URL(value).origin } catch { return undefined }
+}
+
+const manifestExternalUi = (root: string): Promise<string | undefined> =>
+  readFile(path.join(root, "manifest.json"), "utf8")
+    .then(value => (JSON.parse(value) as { externalUi?: { url?: unknown } }).externalUi?.url)
+    .then(url => typeof url === "string" ? url : undefined)
+    .catch(() => undefined)
+
+/** Host allows only the declared app origin and its auth redirect origins for top-level UI navigation. */
+const externalUiAllowedOrigins = (manifestUrl: string, redirectOrigins: ReadonlySet<string>): ReadonlySet<string> => {
+  const origin = normalizedOrigin(manifestUrl)
+  return new Set([
+    ...(origin === undefined ? [] : [origin]),
+    ...redirectOrigins,
+  ])
+}
+
+/** 仅授予的 origin 可在 UI frame 中加载；Host 页面自身仍锁定在 pi-subapp origin。 */
+const allowedEmbedOrigins = (installation: SubappInstallation): ReadonlySet<string> => {
+  const grant = installation.grant.scopedCapabilities.find(capability => capability.name === "external.embed")
+  if (!installation.grant.capabilities.includes("external.embed") || grant === undefined) return new Set()
+  return new Set(grant.scopes.filter(scope => !scope.startsWith("redirect:")).map(scope => normalizedOrigin(scope.replace(/^origin:/, ""))).filter((origin): origin is string => origin !== undefined))
+}
+
+const allowedEmbedRedirectOrigins = (installation: SubappInstallation): ReadonlySet<string> => {
+  const grant = installation.grant.scopedCapabilities.find(capability => capability.name === "external.embed")
+  if (!installation.grant.capabilities.includes("external.embed") || grant === undefined) return new Set()
+  return new Set(grant.scopes.filter(scope => scope.startsWith("redirect:")).map(scope => normalizedOrigin(scope.slice("redirect:".length))).filter((origin): origin is string => origin !== undefined))
+}
 
 /** Host Proxy 唯一可用的 Service RPC；Service Runtime 停止或未注册时失败关闭。 */
 export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
@@ -96,7 +129,13 @@ export const installSubappProtocol = (): void => {
     if (dispatch === undefined || !isSdkRequest(request)) throw new SubappPackageError("不受信任或无效的 Subapp SDK 请求。")
     return await dispatch(request)
   })
-  protocol.handle(scheme, async request => {
+  installPackageProtocol(protocol)
+}
+
+const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">): void => {
+  if (installedProtocolSessions.has(targetProtocol)) return
+  installedProtocolSessions.add(targetProtocol)
+  targetProtocol.handle(scheme, async request => {
     const url = new URL(request.url)
     const root = packageRoots.get(url.hostname)
     if (root === undefined) return new Response("not found", { status: 404 })
@@ -129,6 +168,7 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   readonly #dispatcher: SubappSdkDispatcher
   readonly #onServiceCrash?: (installationId: string, message: string) => void
   readonly #onUiClose?: (installationId: string) => void
+  readonly #resolveExternalUi = manifestExternalUi
 
   constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
@@ -141,7 +181,8 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
 
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
     const packageRoot = await this.#resolvePackage(installation)
-    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
+    const externalUi = await this.#resolveExternalUi(packageRoot)
+    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, externalUi, allowedOrigins: externalUi === undefined ? new Set() : externalUiAllowedOrigins(externalUi, allowedEmbedRedirectOrigins(installation)), onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
   }
 }
 
@@ -169,12 +210,15 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #dispatcher: SubappSdkDispatcher
   readonly #onServiceCrash?: (installationId: string, message: string) => void
   readonly #onUiClose?: (installationId: string) => void
+  readonly #externalUi: string | undefined
+  readonly #allowedOrigins: ReadonlySet<string>
   #ui: WebContentsView | undefined
   #service: WebContentsView | undefined
   #stopping = false
   #stopThemeListener: (() => void) | undefined
+  #stopFrameHeaders: (() => void) | undefined
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string) => void; onUiClose?: (installationId: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; externalUi?: string; allowedOrigins: ReadonlySet<string>; onServiceCrash?: (installationId: string, message: string) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
@@ -182,25 +226,50 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#dispatcher = input.dispatcher
     this.#onServiceCrash = input.onServiceCrash
     this.#onUiClose = input.onUiClose
+    this.#externalUi = input.externalUi
+    this.#allowedOrigins = input.allowedOrigins
   }
 
   async start(): Promise<void> {
     if (this.#host.isDestroyed()) throw new SubappPackageError("宿主窗口已关闭，拒绝启动 Subapp Runtime。")
     packageRoots.set(this.#installation.installationId, this.#packageRoot)
+    const embedOrigins = allowedEmbedOrigins(this.#installation)
+    const redirectOrigins = allowedEmbedRedirectOrigins(this.#installation)
+    const isolatedSession = session.fromPartition(`persist:subapp-${this.#installation.installationId}`)
+    installPackageProtocol(isolatedSession.protocol)
+    isolatedSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write" && embedOrigins.size > 0))
+    isolatedSession.setPermissionCheckHandler((_contents, permission) => permission === "clipboard-sanitized-write" && embedOrigins.size > 0)
+    // 第三方嵌入不接管系统下载；避免意外写入用户目录或触发未知文件类型。
+    isolatedSession.on("will-download", event => event.preventDefault())
     const options = { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false }
-    this.#ui = new WebContentsView({ webPreferences: options })
+    // 单独持久 partition 保存第三方登录态；不混入 Host 主窗口 cookie。
+    this.#ui = new WebContentsView({ webPreferences: { ...options, ...(this.#externalUi === undefined ? {} : { preload: undefined }), partition: `persist:subapp-${this.#installation.installationId}` } })
     this.#service = new WebContentsView({ webPreferences: options })
     this.#host.contentView.addChildView(this.#ui)
     this.#host.contentView.addChildView(this.#service)
+    this.#ui.setBorderRadius(12)
     this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     this.#service.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
       sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request, jobId: source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined }))
       if (source === "service") serviceSenders.set(this.#installation.installationId, view.webContents)
-      // 禁止 popup、外链导航和嵌套 webview；package 只能留在受控 pi-subapp origin。
+      // 顶层 externalUi 是浏览器页面，不是 iframe；只允许其声明 origin 的主框导航。
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
-      view.webContents.on("will-navigate", event => event.preventDefault())
-      view.webContents.on("will-frame-navigate", event => event.preventDefault())
+      view.webContents.on("will-navigate", event => {
+        if (source !== "ui" || this.#externalUi === undefined) { event.preventDefault(); return }
+        const origin = normalizedOrigin(event.url)
+        if (origin === undefined || !this.#allowedOrigins.has(origin)) event.preventDefault()
+      })
+      view.webContents.on("will-frame-navigate", event => {
+        const origin = normalizedOrigin(event.url)
+        const topLevelExternalUi = event.isMainFrame && source === "ui" && this.#externalUi !== undefined
+        if ((event.isMainFrame && !topLevelExternalUi) || source === "service" || origin === undefined || (topLevelExternalUi ? !this.#allowedOrigins.has(origin) : (!embedOrigins.has(origin) && !redirectOrigins.has(origin)))) event.preventDefault()
+      })
+      view.webContents.on("will-redirect", event => {
+        const origin = normalizedOrigin(event.url)
+        const topLevelExternalUi = event.isMainFrame && source === "ui" && this.#externalUi !== undefined
+        if ((event.isMainFrame && !topLevelExternalUi) || source === "service" || origin === undefined || (topLevelExternalUi ? !this.#allowedOrigins.has(origin) : (!embedOrigins.has(origin) && !redirectOrigins.has(origin)))) event.preventDefault()
+      })
       view.webContents.on("will-attach-webview", event => event.preventDefault())
       if (source === "ui") view.webContents.on("before-input-event", (event, input) => {
         if (input.type !== "keyDown") return
@@ -212,31 +281,70 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     const publishTheme = (): void => this.#ui?.webContents.send("pi-subapp:theme", nativeTheme.shouldUseDarkColors ? "dark" : "light")
     nativeTheme.on("updated", publishTheme)
     this.#stopThemeListener = () => nativeTheme.removeListener("updated", publishTheme)
-    await Promise.all([
-      this.#ui.webContents.loadURL(`${scheme}://${this.#installation.installationId}/ui/index.html`),
-      this.#service.webContents.loadURL(`${scheme}://${this.#installation.installationId}/service/index.html`),
-    ])
+    if (this.#externalUi === undefined) {
+      await this.#ui.webContents.loadURL(`${scheme}://${this.#installation.installationId}/ui/index.html`)
+      await this.#service.webContents.loadURL(`${scheme}://${this.#installation.installationId}/service/index.html`)
+    } else {
+      // 外部页面可能在登录前主动 abort 一次导航；UI View 已创建，Runtime 不应因此整体失败。
+      await Promise.all([
+        this.#ui.webContents.loadURL(this.#externalUi).catch(error => {
+          // 站点登录页主动 abort 第一次跳转是正常流程，后续页面仍会继续导航。
+          if (error instanceof Error && !/ERR_ABORTED/.test(error.message)) throw error
+        }),
+        this.#service.webContents.loadURL(`${scheme}://${this.#installation.installationId}/service/index.html`),
+      ])
+    }
+    const embedResponseOrigins = new Set([...embedOrigins, ...redirectOrigins])
+    if (embedResponseOrigins.size > 0) {
+      isolatedSession.webRequest.onHeadersReceived({ urls: [...embedResponseOrigins].map(origin => `${origin}/*`) }, (details, callback) => {
+        if (details.resourceType !== "subFrame") { callback({}); return }
+        const headers = { ...details.responseHeaders }
+        for (const key of Object.keys(headers)) if (/^(x-frame-options|content-security-policy)$/i.test(key)) delete headers[key]
+        callback({ responseHeaders: headers })
+      })
+      this.#stopFrameHeaders = () => { isolatedSession.webRequest.onHeadersReceived(null) }
+    }
     publishTheme()
   }
 
   setUiVisible(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void {
-    if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) throw new SubappPackageError("Subapp UI Runtime 未运行。")
-    this.#ui.setBounds(visible && bounds !== undefined ? bounds : { x: 0, y: 0, width: 1, height: 1 })
-    this.#ui.webContents.setAudioMuted(!visible)
-    this.#ui.webContents.send("pi-subapp:lifecycle", { type: visible ? "shown" : "hidden" })
+    try {
+      if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) throw new SubappPackageError("Subapp UI Runtime 未运行。")
+      this.#ui.setBounds(visible && bounds !== undefined ? bounds : { x: 0, y: 0, width: 1, height: 1 })
+      this.#ui.webContents.setAudioMuted(!visible)
+      this.#ui.webContents.send("pi-subapp:lifecycle", { type: visible ? "shown" : "hidden" })
+    } catch (error) {
+      // 不把 Electron 的 "Object has been destroyed" 泄漏给用户；交给 RuntimeManager 重建。
+      if (error instanceof Error && /destroyed/i.test(error.message)) throw new SubappPackageError("Subapp UI Runtime 已失效，正在重建。")
+      throw error
+    }
+  }
+
+  async reloadUi(): Promise<void> {
+    if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) return
+    this.#ui.webContents.reload()
   }
 
   async stop(): Promise<void> {
     this.#stopping = true
     this.#stopThemeListener?.()
     this.#stopThemeListener = undefined
+    this.#stopFrameHeaders?.()
+    this.#stopFrameHeaders = undefined
     for (const view of [this.#ui, this.#service]) {
-      if (view !== undefined) sdkSenders.delete(view.webContents.id)
+      if (view !== undefined && !view.webContents.isDestroyed()) sdkSenders.delete(view.webContents.id)
       if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) {
         serviceSenders.delete(this.#installation.installationId)
         for (const [jobId, pending] of pendingJobs) if (pending.installationId === this.#installation.installationId) { pendingJobs.delete(jobId); pending.reject(new Error("Subapp Service Runtime 已停止。")) }
       }
       if (view !== undefined && !view.webContents.isDestroyed()) view.webContents.close()
+      if (view !== undefined && !this.#host.isDestroyed()) {
+        try {
+          this.#host.contentView.removeChildView(view)
+        } catch {
+          // 宿主已进入销毁流程时 contentView 也会失效；视图随后由 Electron 一并清理。
+        }
+      }
     }
     this.#ui = undefined
     this.#service = undefined

@@ -43,6 +43,9 @@ export type SubappHostBridge = {
   readonly listInstallations: () => Promise<readonly SubappInstallation[]>
   readonly openUi: (installationId: string) => Promise<void>
   readonly closeUi: (installationId: string) => Promise<void>
+  readonly reloadUi: (installationId: string) => Promise<void>
+  /** Host 侧栏布局变化后，同步可见 Subapp UI 的工作区边界。 */
+  readonly setWorkspaceSidebarCollapsed: (collapsed: boolean) => Promise<void>
   readonly disableInstallation: (installationId: string) => Promise<void>
   readonly enableInstallation: (installationId: string) => Promise<void>
   readonly revokeCapabilities: (installationId: string, capabilities: readonly SubappCapabilityName[]) => Promise<SubappInstallation>

@@ -94,9 +94,15 @@ button, a, summary {
 :where(details > summary, button[aria-expanded]):focus-visible { outline-offset: -2px; }
 button:disabled { opacity: .4; }
 
-/* macOS 红黄绿按钮留在原生窗口层；只有标题栏可拖动，内容与按钮不可拖动。 */
+/* macOS 红黄绿按钮留在原生窗口层；品牌行可拖动，侧栏内容与按钮不可拖动。 */
 .pi-titlebar { -webkit-app-region: drag; }
-.pi-app[data-platform="darwin"] .pi-titlebar { @apply pl-24; }
+.pi-sidebar-topbar {
+  height: 32px;
+  -webkit-app-region: drag;
+}
+.pi-app[data-platform="darwin"] .pi-sidebar-topbar {
+  height: 42px;
+}
 
 summary { list-style: none; }
 summary::-webkit-details-marker { display: none; }

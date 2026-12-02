@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react"
 
 import { failedInputText, hostUnavailable, submissionFailure } from "@pi/shared-types"
-import type { ConversationId, SubappDiagnosticEvent, SubappInstallation, SubappJobSummary, ViewSnapshot } from "@pi/shared-types"
+import type { ConversationId, SubappCapabilityName, SubappDiagnosticEvent, SubappInstallation, SubappJobSummary, ViewSnapshot } from "@pi/shared-types"
 
 import { ApprovalBar } from "./components/ApprovalBar.tsx"
+import { AssistantAvatar } from "./components/AssistantAvatar.tsx"
 import { Composer } from "./components/Composer.tsx"
 import { ConversationTree } from "./components/ConversationTree.tsx"
 import { Icon } from "./components/Icon.tsx"
@@ -36,12 +37,23 @@ export function App() {
   // 模型配置（密钥不回显）；保存后只影响新建会话
   const modelSettings = useModelSettings(host.loaded)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [subappPicker, setSubappPicker] = useState<readonly SubappInstallation[] | undefined>(undefined)
+  // 侧栏收起后保留窄栏，展开按钮始终可发现；偏好在本机持久化。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("pi.sidebar.collapsed") === "true")
+  // 应用工坊和会话共用右侧工作区；它是一个完整页面，不使用浮层覆盖当前界面。
+  const [subappInstallations, setSubappInstallations] = useState<readonly SubappInstallation[] | undefined>(undefined)
   const [workshopOpen, setWorkshopOpen] = useState(false)
+  // 应用工坊展开后会常驻应用列表；侧栏二级菜单只在用户主动收起时折叠。
+  const [subappsExpanded, setSubappsExpanded] = useState(true)
+  const [activeSubappId, setActiveSubappId] = useState<string>()
   const [subappDiagnostics, setSubappDiagnostics] = useState<readonly SubappDiagnosticEvent[] | undefined>(undefined)
   const [subappJobs, setSubappJobs] = useState<readonly SubappJobSummary[] | undefined>(undefined)
   const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
   useEffect(() => window.pi?.subapps.onInstallCandidate(candidateId => setInstallCandidateId(candidateId)), [])
+  useEffect(() => {
+    localStorage.setItem("pi.sidebar.collapsed", String(sidebarCollapsed))
+    // 原生 Subapp View 不在 DOM 内，需要主进程同步它的右侧工作区边界。
+    void window.pi?.subapps.setWorkspaceSidebarCollapsed(sidebarCollapsed).catch(() => {})
+  }, [sidebarCollapsed])
   // 文件在卡片内被编辑后，用它触发「本轮改动」刷新
   const [changesRevision, setChangesRevision] = useState(0)
   // 当前活动会话的 id【界面： 左侧会话列表的“选中项”】相当于整个界面的数据源指针
@@ -50,10 +62,86 @@ export function App() {
   )
   // 操作失败的提示文案
   const [error, setError] = useState<string | undefined>(undefined)
-  const openSubappManager = (): void => {
+  const refreshSubapps = (): void => {
     const subapps = window.pi?.subapps
     if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }
-    void subapps.listInstallations().then(setSubappPicker).catch(reason => setError(reason instanceof Error ? reason.message : "无法读取子应用列表。"))
+    void subapps.listInstallations().then(setSubappInstallations).catch(reason => setError(reason instanceof Error ? reason.message : "无法读取子应用列表。"))
+  }
+  // 首次加载和安装确认后自动刷新：列出已安装应用不要求用户先打开应用工坊。
+  useEffect(() => {
+    if (!host.loaded) return
+    refreshSubapps()
+    // 主进程会在窗口就绪前恢复 Runtime；补一次延迟刷新，让 ready 状态及时反映到侧栏。
+    const timer = window.setTimeout(refreshSubapps, 800)
+    return () => window.clearTimeout(timer)
+  }, [host.loaded])
+  const openWorkshop = (): void => {
+    setWorkshopOpen(true)
+    setSubappsExpanded(true)
+    setActiveSubappId(undefined)
+    refreshSubapps()
+  }
+  const openSubapp = (installation: SubappInstallation): void => {
+    if (installation.state === "disabled" || installation.state === "failed") {
+      // 重启后 Runtime 会被收敛为 disabled；从菜单点击应直接恢复，而不是让用户再找工坊。
+      void window.pi?.subapps.enableInstallation(installation.installationId)
+        .then(async () => {
+          await window.pi?.subapps.openUi(installation.installationId)
+          setWorkshopOpen(false)
+          setActiveSubappId(installation.installationId)
+          refreshSubapps()
+        })
+        .catch(error => {
+          setError(error instanceof Error ? error.message : "无法启动子应用。")
+          refreshSubapps()
+        })
+      return
+    }
+    if (installation.state !== "ready") {
+      setError(`应用 ${installation.packageId} 当前不可打开（${installation.state}）。`)
+      return
+    }
+    setWorkshopOpen(false)
+    setActiveSubappId(installation.installationId)
+    void window.pi?.subapps.openUi(installation.installationId).catch(error => {
+      setActiveSubappId(undefined)
+      setError(error instanceof Error ? error.message : "无法打开子应用。")
+    })
+  }
+  const closeSubapp = (installationId: string): void => {
+    void window.pi?.subapps.closeUi(installationId)
+      .then(() => setActiveSubappId(undefined))
+      .catch(error => setError(error instanceof Error ? error.message : "无法关闭子应用。"))
+  }
+  const reloadSubapp = (installationId: string): void => {
+    void window.pi?.subapps.reloadUi(installationId)
+      .catch(error => setError(error instanceof Error ? error.message : "无法刷新子应用。"))
+  }
+  const loadSubappJobs = (): void => {
+    void window.pi?.subapps.listJobs().then(setSubappJobs).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用 Job。"))
+  }
+  const loadSubappDiagnostics = (): void => {
+    void Promise.all([window.pi?.subapps.listDiagnostics("sdk") ?? [], window.pi?.subapps.listDiagnostics("jobs") ?? []]).then(parts => setSubappDiagnostics(parts.flat().sort((left, right) => right.at - left.at))).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用审计。"))
+  }
+  const toggleSubapp = (installation: SubappInstallation): void => {
+    const subapps = window.pi?.subapps
+    if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }
+    const action = installation.state === "disabled"
+      ? subapps.enableInstallation(installation.installationId)
+      : subapps.disableInstallation(installation.installationId)
+    void action.then(refreshSubapps).catch(error => setError(error instanceof Error ? error.message : "无法更新子应用状态。"))
+  }
+  const revokeSubappCapability = (installationId: string, capability: SubappCapabilityName): void => {
+    if (!window.confirm(`撤销 ${capability} 后将停止该子应用。是否继续？`)) return
+    const subapps = window.pi?.subapps
+    if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }
+    void subapps.revokeCapabilities(installationId, [capability]).then(refreshSubapps).catch(error => setError(error instanceof Error ? error.message : "无法撤销权限。"))
+  }
+  const cancelSubappJob = (jobId: string): void => {
+    if (!window.confirm("取消该后台任务？")) return
+    const subapps = window.pi?.subapps
+    if (subapps === undefined) { setError("主窗口 Subapp Bridge 不可用。"); return }
+    void subapps.cancelJob(jobId).then(loadSubappJobs).catch(error => setError(error instanceof Error ? error.message : "无法取消子应用 Job。"))
   }
   // 当前界面正在进行的动作，本质是一个互斥锁 + 状态标记
   const [busyAction, setBusyAction] = useState<string | undefined>(undefined)
@@ -177,6 +265,9 @@ export function App() {
   }
 
   const create = (): void => {
+    // 从工坊返回并新建/继续会话。
+    setWorkshopOpen(false)
+    setActiveSubappId(undefined)
     // 已经有一个还没说话的草稿：二次点击直接忽略（按钮不置灰，只是不再新建）
     if (draftOpen) return
     void run("新建", async () => {
@@ -191,6 +282,8 @@ export function App() {
    * 留着只会变成看不见的死记录，这里顺手物理删掉（空会话没有条目，删了无副作用；根会话不删）。
    */
   const select = (id: ConversationId): void => {
+    setWorkshopOpen(false)
+    setActiveSubappId(undefined)
     if (id === selected) return
     const draftId =
       current !== undefined &&
@@ -289,34 +382,6 @@ export function App() {
       data-platform={host.info?.platform}
       className="pi-app flex h-dvh min-h-0 flex-col overflow-hidden font-sans text-[13px] text-primary"
     >
-      <Header
-        platform={host.info?.platform}
-        node={host.info?.node}
-        model={modelSettings.view?.modelId ?? host.info?.model?.modelId}
-        scheduling={host.status?.scheduling}
-        source={modelSettings.view?.source}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onOpenSubapps={openSubappManager}
-        modelHint={
-          modelSettings.view?.modelId === undefined && host.info?.model === undefined
-            ? "未配置模型：打开设置填写模型与密钥"
-            : undefined
-        }
-      />
-
-      {workshopOpen ? <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true" aria-label="应用工坊"><div className="w-full max-w-2xl rounded-xl border border-divider bg-surface p-6 shadow-xl"><div className="flex items-start justify-between gap-4"><div><p className="text-xs font-medium text-accent">SUBAPP WORKSHOP</p><h2 className="mt-1 text-xl font-semibold">应用工坊</h2><p className="mt-2 max-w-xl text-sm leading-6 text-secondary">在对话中创建隔离运行的子应用，并在这里完成安装、权限审查、运行管理、任务和审计查看。</p></div><button className="text-secondary hover:text-primary" onClick={() => setWorkshopOpen(false)}>关闭</button></div><div className="mt-6 grid gap-3 sm:grid-cols-3"><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">对话创建</h3><p className="mt-2 text-sm leading-5 text-secondary">告诉 Agent 你想要的应用。它会在 workspace/subapps/ 生成源码，并发起安装确认。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); setError("在当前对话中描述需求；Agent 完成源码后会请求安装确认。") }}>如何开始</button></section><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">安装与权限</h3><p className="mt-2 text-sm leading-5 text-secondary">安装前审核发布者、签名和能力授权；已安装应用可启用、停用或撤销单项权限。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); openSubappManager() }}>管理应用</button></section><section className="rounded-lg border border-divider p-4"><h3 className="font-medium">运行与诊断</h3><p className="mt-2 text-sm leading-5 text-secondary">查看后台任务、取消运行中的 Job，并审查 Host 投影后的脱敏 SDK 与 Job 审计。</p><button className="mt-4 text-sm text-accent hover:underline" onClick={() => { setWorkshopOpen(false); openSubappManager() }}>查看任务与审计</button></section></div></div></div> : null}
-
-      {subappPicker === undefined ? null : <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true">
-        <div className="w-full max-w-md rounded-xl border border-divider bg-surface p-5 shadow-xl">
-          <div className="mb-4 flex items-center justify-between"><h2 className="font-semibold">子应用</h2><div className="flex gap-3"><button className="text-secondary hover:text-primary" onClick={() => { void window.pi?.subapps.listJobs().then(setSubappJobs).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用 Job。")) }}>任务</button><button className="text-secondary hover:text-primary" onClick={() => { void Promise.all([window.pi?.subapps.listDiagnostics("sdk") ?? [], window.pi?.subapps.listDiagnostics("jobs") ?? []]).then(parts => setSubappDiagnostics(parts.flat().sort((left, right) => right.at - left.at))).catch(error => setError(error instanceof Error ? error.message : "无法读取子应用审计。")) }}>审计</button><button className="text-secondary hover:text-primary" onClick={() => setSubappPicker(undefined)}>关闭</button></div></div>
-          <div className="space-y-2">{subappPicker.length === 0 ? <p className="text-secondary">尚未安装子应用。</p> : subappPicker.map(item => <div key={item.installationId} className="rounded-lg border border-divider p-3"><div className="flex items-center gap-2"><button disabled={item.state !== "ready"} title={`Package hash: ${item.packageHash}`} className="min-w-0 flex-1 text-left disabled:cursor-not-allowed disabled:opacity-50" onClick={() => { void window.pi?.subapps.openUi(item.installationId); setSubappPicker(undefined) }}><span className="block font-medium">{item.packageId} <span className="font-normal text-secondary">v{item.packageVersion}</span></span><span className="text-xs text-secondary">{item.state} · {new Date(item.updatedAt).toLocaleString()}</span></button><button className="text-xs text-secondary hover:text-primary disabled:opacity-50" disabled={item.state !== "ready" && item.state !== "disabled"} onClick={() => { const action = item.state === "disabled" ? window.pi?.subapps.enableInstallation(item.installationId) : window.pi?.subapps.disableInstallation(item.installationId); void action?.then(async () => setSubappPicker(await window.pi?.subapps.listInstallations() ?? [])).catch(error => setError(error instanceof Error ? error.message : "无法更新子应用状态。")) }}>{item.state === "disabled" ? "启用" : "停用"}</button></div><div className="mt-2 flex flex-wrap gap-1">{item.grant.capabilities.map(capability => <button key={capability} className="rounded bg-toolbar px-1.5 py-0.5 text-xs text-secondary hover:text-primary" title="撤销此权限" onClick={() => { if (!window.confirm(`撤销 ${capability} 后将停止该子应用。是否继续？`)) return; void window.pi?.subapps.revokeCapabilities(item.installationId, [capability]).then(async () => setSubappPicker((await window.pi?.subapps.listInstallations()) ?? [])).catch(error => setError(error instanceof Error ? error.message : "无法撤销权限。")) }}>{capability} ×</button>)}</div></div>)}</div>
-        </div>
-      </div>}
-
-      {subappJobs === undefined ? null : <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true" aria-label="子应用任务"><div className="max-h-[70vh] w-full max-w-xl overflow-auto rounded-xl border border-divider bg-surface p-5 shadow-xl"><div className="mb-3 flex justify-between"><h2 className="font-semibold">子应用任务</h2><button className="text-secondary hover:text-primary" onClick={() => setSubappJobs(undefined)}>关闭</button></div>{subappJobs.length === 0 ? <p className="text-secondary">暂无后台任务。</p> : <ul className="space-y-2 text-sm">{subappJobs.map(job => <li key={job.jobId} className="flex items-center gap-2 rounded border border-divider p-2"><div className="min-w-0 flex-1"><span className="font-medium">{job.installationId}</span><span className="ml-2 text-secondary">{job.state} · 尝试 {job.attempt}</span>{job.progress === undefined ? null : <span className="ml-2 text-secondary">进度 {job.progress.current}{job.progress.total === undefined ? "" : `/${job.progress.total}`}</span>}</div><button className="text-xs text-secondary hover:text-primary disabled:opacity-50" disabled={job.state !== "queued" && job.state !== "running"} onClick={() => { if (!window.confirm("取消该后台任务？")) return; void window.pi?.subapps.cancelJob(job.jobId).then(async () => setSubappJobs((await window.pi?.subapps.listJobs()) ?? [])).catch(error => setError(error instanceof Error ? error.message : "无法取消子应用 Job。")) }}>取消</button></li>)}</ul>}</div></div>}
-
-      {subappDiagnostics === undefined ? null : <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-5" role="dialog" aria-modal="true" aria-label="子应用审计"><div className="max-h-[70vh] w-full max-w-xl overflow-auto rounded-xl border border-divider bg-surface p-5 shadow-xl"><div className="mb-3 flex justify-between"><h2 className="font-semibold">子应用审计</h2><button className="text-secondary hover:text-primary" onClick={() => setSubappDiagnostics(undefined)}>关闭</button></div>{subappDiagnostics.length === 0 ? <p className="text-secondary">暂无可展示的脱敏审计事件。</p> : <ul className="space-y-2 text-sm">{subappDiagnostics.map((event, index) => <li key={`${event.at}-${event.installationId}-${index}`} className="rounded border border-divider p-2"><span className="font-medium">{event.installationId}</span><span className="ml-2 text-secondary">{new Date(event.at).toLocaleString()}</span><span className="ml-2 text-secondary">{event.operation ?? event.state ?? event.outcome ?? "event"}</span></li>)}</ul>}</div></div>}
-
       {settingsOpen ? (
         <ModelSettingsDialog
           view={modelSettings.view}
@@ -327,7 +392,7 @@ export function App() {
         />
       ) : null}
 
-      {installCandidateId === null ? null : <SubappInstallDialog candidateId={installCandidateId} onClose={() => {
+      {installCandidateId === null ? null : <SubappInstallDialog candidateId={installCandidateId} onInstalled={refreshSubapps} onClose={() => {
         const url = new URL(window.location.href)
         url.searchParams.delete("subappInstall")
         window.history.replaceState({}, "", url)
@@ -370,11 +435,67 @@ export function App() {
       )}
 
       <fieldset disabled={unavailable} className="contents" aria-label="会话与工具操作">
-      <div className="grid min-h-0 flex-1 grid-cols-[264px_minmax(0,1fr)]">
+      <div className={`pi-shell grid min-h-0 flex-1 ${sidebarCollapsed ? "grid-cols-[64px_minmax(0,1fr)]" : "grid-cols-[264px_minmax(0,1fr)]"}`}>
         <aside
           aria-label="会话侧栏"
-          className="flex min-h-0 flex-col border-r border-divider bg-sidebar px-3.5 pt-5 pb-4 backdrop-blur-xl"
+          className={sidebarCollapsed
+            ? "flex min-h-0 flex-col items-center border-r border-divider bg-sidebar pb-3 backdrop-blur-xl"
+            : "flex min-h-0 flex-col border-r border-divider bg-sidebar px-3.5 pb-4 backdrop-blur-xl"}
         >
+          {sidebarCollapsed ? (
+            <>
+              <div className="pi-sidebar-topbar flex shrink-0 items-center justify-center">
+                <SidebarCollapseButton collapsed onClick={() => setSidebarCollapsed(false)} />
+              </div>
+              <button
+                className="mt-2 flex size-9 items-center justify-center rounded-xl bg-surface text-accent shadow-control hover:bg-canvas"
+                aria-label="新建会话"
+                title="新建会话"
+                disabled={createDisabled}
+                onClick={create}
+              >
+                <Icon name="plus" className="size-4" />
+              </button>
+              <button
+                className={`mt-2 flex size-9 items-center justify-center rounded-xl ${workshopOpen ? "bg-selection text-accent" : "text-secondary hover:bg-hover hover:text-accent"}`}
+                aria-label="应用工坊"
+                title="应用工坊"
+                onClick={openWorkshop}
+              >
+                <Icon name="sparkles" className="size-4" />
+              </button>
+              <div className="mt-2 flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto py-1">
+                {subappInstallations?.map(installation => (
+                  <button
+                    key={installation.installationId}
+                    className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${activeSubappId === installation.installationId ? "bg-selection text-accent" : "text-tertiary hover:bg-hover hover:text-primary"}`}
+                    aria-label={installation.packageId}
+                    title={installation.packageId}
+                    onClick={() => openSubapp(installation)}
+                  >
+                    <span className="text-[11px] font-semibold">{installation.packageId.slice(0, 1).toUpperCase()}</span>
+                  </button>
+                ))}
+              </div>
+              <button
+                className="mt-2 flex size-9 shrink-0 items-center justify-center rounded-xl text-secondary hover:bg-hover hover:text-accent"
+                aria-label="设置"
+                title="设置"
+                onClick={() => setSettingsOpen(true)}
+              >
+                <Icon name="gear" className="size-4" />
+              </button>
+            </>
+          ) : (
+            <>
+              {/* 顶部拖动区同时承载侧栏切换按钮，品牌行保持独立。 */}
+              <div className="pi-sidebar-topbar flex shrink-0 items-center">
+                <SidebarCollapseButton collapsed={false} onClick={() => setSidebarCollapsed(true)} />
+              </div>
+              <div className="pi-titlebar flex h-11 shrink-0 items-center gap-2.5">
+                <AssistantAvatar className="size-8 shadow-control" />
+                <h1 className="truncate text-[14px] font-semibold tracking-tight">WorkPi</h1>
+              </div>
           {/* 侧栏第一行：新建会话。当前会话还没开始（没有标题）时它就是那个草稿，再点无效，但按钮保持正常样式。 */}
           <button
             className={`flex w-full items-center gap-2 rounded-lg border border-control-border/70 bg-surface/65 px-3 py-2 text-left text-[12px] font-medium shadow-control active:bg-subtle ${createDisabled ? "text-tertiary shadow-none" : "text-primary hover:bg-surface hover:text-accent"}`}
@@ -389,14 +510,40 @@ export function App() {
             <Icon name="plus" className={`size-3.5 ${createDisabled ? "text-tertiary" : "text-accent"}`} />
             新建会话
           </button>
-          <button
-            className="mt-2 flex w-full items-center gap-2 rounded-lg border border-control-border/70 bg-surface/65 px-3 py-2 text-left text-[12px] font-medium text-primary shadow-control hover:bg-surface hover:text-accent active:bg-subtle"
-            onClick={() => setWorkshopOpen(true)}
-            title="创建、安装和管理子应用"
-          >
-            <Icon name="sparkles" className="size-3.5 text-accent" />
-            应用工坊
-          </button>
+          <div className={`mt-3 rounded-xl border shadow-control ${workshopOpen ? "border-accent/35 bg-accent/[0.06]" : "border-control-border/70 bg-surface/65"}`}>
+            <div className="flex items-center">
+            <button
+              className={`flex min-w-0 flex-1 items-center gap-2 rounded-l-lg px-3 py-2 text-left text-[12px] font-medium ${workshopOpen ? "text-accent" : "text-primary hover:bg-surface hover:text-accent"}`}
+              aria-current={workshopOpen ? "page" : undefined}
+              onClick={openWorkshop}
+              title="打开应用工坊"
+            >
+              <Icon name="sparkles" className="size-3.5 text-accent" />
+              <span className="min-w-0 flex-1">应用工坊</span>
+              {subappInstallations === undefined || subappInstallations.length === 0 ? null : (
+                <span className="rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] tabular-nums text-accent">{subappInstallations.length}</span>
+              )}
+            </button>
+            <button
+                type="button"
+                aria-label={subappsExpanded ? "收起子应用" : "展开子应用"}
+                aria-expanded={subappsExpanded}
+                className="mr-1.5 flex size-7 shrink-0 items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-primary"
+                onClick={() => setSubappsExpanded(value => !value)}
+              >
+                <Icon name="chevron" className={`size-3 transition-transform ${subappsExpanded ? "rotate-90" : ""}`} />
+              </button>
+            </div>
+            {subappsExpanded ? <SubappSidebarMenu
+              installations={subappInstallations}
+              activeId={activeSubappId}
+              workshopActive={workshopOpen}
+              onOpenWorkshop={openWorkshop}
+              onOpenApp={openSubapp}
+              onCloseApp={closeSubapp}
+              onReloadApp={reloadSubapp}
+            /> : null}
+          </div>
 
           <div className="mt-4 flex items-center justify-between px-2">
             <h2 className="text-[12px] font-semibold text-secondary">最近</h2>
@@ -465,13 +612,15 @@ export function App() {
               ))}
             </div>
           </div>
-        </aside>
-
-        <section
-          aria-label="Agent 工作区"
-          className="flex min-h-0 min-w-0 flex-col bg-canvas"
-        >
-          <DebugBar
+          <button
+            className="mt-3 flex w-full shrink-0 items-center gap-2 rounded-lg border border-control-border/70 bg-surface/65 px-3 py-2 text-left text-[12px] font-medium text-secondary shadow-control hover:bg-surface hover:text-accent active:bg-subtle"
+            onClick={() => setSettingsOpen(true)}
+            title="模型与密钥设置"
+          >
+            <Icon name="gear" className="size-3.5 text-tertiary" />
+            设置
+          </button>
+          <ConversationStatus
             convId={conversation.convId}
             status={conversation.status}
             seq={conversation.seq}
@@ -481,6 +630,32 @@ export function App() {
             stale={conversation.stale}
             onResync={conversation.resync}
           />
+            </>
+          )}
+        </aside>
+
+        <section
+          aria-label="Agent 工作区"
+          className="flex min-h-0 min-w-0 flex-col bg-canvas"
+        >
+          {workshopOpen ? (
+            <SubappWorkshop
+              installations={subappInstallations}
+              jobs={subappJobs}
+              diagnostics={subappDiagnostics}
+              onReturnToConversation={() => setWorkshopOpen(false)}
+              onStartConversation={() => setWorkshopOpen(false)}
+              onRefresh={refreshSubapps}
+              onLoadJobs={loadSubappJobs}
+              onLoadDiagnostics={loadSubappDiagnostics}
+              onOpenInstallation={(installationId) => {
+                void window.pi?.subapps.openUi(installationId).catch(error => setError(error instanceof Error ? error.message : "无法打开子应用。"))
+              }}
+              onToggleInstallation={toggleSubapp}
+              onRevokeCapability={revokeSubappCapability}
+              onCancelJob={cancelSubappJob}
+            />
+          ) : <>
           <ApprovalBar
             pending={approvals.pending}
             onRespond={(id, approved) => {
@@ -519,6 +694,7 @@ export function App() {
             onSend={send}
             onAbort={abort}
           />
+          </>}
         </section>
       </div>
       </fieldset>
@@ -526,76 +702,20 @@ export function App() {
   )
 }
 
-function Header(props: {
-  readonly platform: string | undefined
-  readonly node: string | undefined
-  readonly model: string | undefined
-  readonly scheduling: string | undefined
-  readonly source: "env" | "settings" | "none" | undefined
-  readonly modelHint: string | undefined
-  readonly onOpenSettings: () => void
-  readonly onOpenSubapps: () => void
-}) {
+function SidebarCollapseButton(props: { readonly collapsed: boolean; readonly onClick: () => void }) {
   return (
-    <header className="pi-titlebar flex min-h-16 shrink-0 items-center gap-6 border-b border-divider bg-toolbar px-6 py-2 backdrop-blur-xl">
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-[10px] border border-divider bg-surface/85 text-accent shadow-control">
-          <Icon name="sparkles" className="size-4.5" />
-        </span>
-        <div className="min-w-0">
-          <h1 className="truncate text-[14px] font-semibold tracking-tight">
-            Pi Agent Desktop
-          </h1>
-          <p className="mt-0.5 truncate text-[11px] text-tertiary">
-            {props.platform === undefined
-              ? "启动中…"
-              : `${props.platform} · node ${String(props.node)}`}
-          </p>
-        </div>
-      </div>
-      <div className="flex min-w-0 shrink-0 items-center gap-3">
-        {props.model === undefined ? null : (
-          <span
-            className="flex items-center gap-1.5 rounded-lg border border-divider bg-surface/70 px-2.5 py-1.5 text-[12px] text-secondary"
-            title={`${props.model}${props.source === "env" ? "（环境变量）" : props.source === "settings" ? "（应用配置）" : ""}`}
-          >
-            <Icon name="model" className="size-3.5 text-tertiary" />
-            <span className="pi-model-label max-w-56 truncate">
-              {props.model}
-            </span>
-          </span>
-        )}
-        <button
-          className="flex items-center gap-1.5 rounded-lg border border-divider bg-surface/70 px-2.5 py-1.5 text-[12px] text-secondary hover:bg-surface hover:text-accent"
-          onClick={props.onOpenSubapps}
-          title="打开第一个运行中的子应用"
-        >
-          <Icon name="sparkles" className="size-3.5 text-tertiary" />
-          子应用
-        </button>
-        <button
-          className="flex items-center gap-1.5 rounded-lg border border-divider bg-surface/70 px-2.5 py-1.5 text-[12px] text-secondary hover:bg-surface hover:text-accent"
-          onClick={props.onOpenSettings}
-          title="模型与密钥设置"
-        >
-          <Icon name="gear" className="size-3.5 text-tertiary" />
-          模型
-        </button>
-        {props.scheduling === undefined ? null : (
-          <span className="flex items-center gap-1.5 text-[11px] text-secondary">
-            <span
-              className={`size-1.5 rounded-full ${props.scheduling === "running" ? "bg-success" : "bg-tertiary"}`}
-            />
-            调度 {props.scheduling}
-          </span>
-        )}
-      </div>
-      {props.modelHint === undefined ? null : (
-        <span className="max-w-56 text-[11px] text-warning">
-          {props.modelHint}
-        </span>
-      )}
-    </header>
+    <button
+      type="button"
+      aria-label={props.collapsed ? "展开侧栏" : "收起侧栏"}
+      aria-expanded={!props.collapsed}
+      title={props.collapsed ? "展开侧栏" : "收起侧栏"}
+      className={props.collapsed
+        ? "flex size-9 shrink-0 items-center justify-center rounded-xl text-secondary hover:bg-hover hover:text-primary"
+        : "flex size-7 shrink-0 items-center justify-center rounded-lg text-tertiary hover:bg-hover hover:text-primary"}
+      onClick={props.onClick}
+    >
+      <Icon name="panel-left" className="size-4" />
+    </button>
   )
 }
 
@@ -626,8 +746,8 @@ function Banner(props: {
   )
 }
 
-/** 保留所有验收信息，但以低干扰的工具条呈现，不占据对话的视觉中心。 */
-function DebugBar(props: {
+/** 会话副本状态：并入侧栏底部，不再占用主工作区顶部。 */
+function ConversationStatus(props: {
   readonly convId: ConversationId | undefined
   readonly status: string
   readonly seq: number
@@ -638,33 +758,248 @@ function DebugBar(props: {
   readonly onResync: () => void
 }) {
   return (
-    <div
-      aria-label="副本同步状态"
-      className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-divider px-5 py-2.5 font-mono text-[10px] text-tertiary"
-    >
-      <span className="font-medium text-secondary">
-        conv #{props.convId ?? "—"}
-      </span>
-      <span>status {props.status}</span>
-      <span>seq {props.seq}</span>
-      <span>entries {props.entries}</span>
-      <span>docs {props.docs}</span>
-      <span
-        className={
-          props.resyncs === 0 && props.stale === 0 ? "" : "text-warning"
-        }
-      >
-        重连 {props.resyncs} · 丢弃 {props.stale}
-      </span>
-      <button
-        className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-secondary hover:bg-hover hover:text-accent"
+    <div aria-label="副本同步状态" className="mt-3 shrink-0 border-t border-divider pt-3 text-[10px] text-tertiary">
+      <div className="flex items-center gap-2 px-2">
+        <span className="min-w-0 flex-1 truncate font-mono">
+          #{props.convId ?? "—"} · {props.status} · seq {props.seq}
+        </span>
+        <button
+        className="flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[10px] text-secondary hover:bg-hover hover:text-accent"
         onClick={props.onResync}
         title="重新同步会话副本"
       >
         <Icon name="refresh" className="size-3" />
         重连
       </button>
+      </div>
+      <p className={`mt-1 px-2 font-mono ${props.resyncs === 0 && props.stale === 0 ? "" : "text-warning"}`}>
+        entries {props.entries} · docs {props.docs} · 重连 {props.resyncs} · 丢弃 {props.stale}
+      </p>
     </div>
+  )
+}
+
+/** 应用工坊的二级菜单：每个已安装应用一行；停用/失败的应用保留可见状态，但不能启动。 */
+function SubappSidebarMenu(props: {
+  readonly installations: readonly SubappInstallation[] | undefined
+  readonly activeId: string | undefined
+  readonly workshopActive: boolean
+  readonly onOpenWorkshop: () => void
+  readonly onOpenApp: (installation: SubappInstallation) => void
+  readonly onCloseApp: (installationId: string) => void
+  readonly onReloadApp: (installationId: string) => void
+}) {
+  return (
+    <div className="border-t border-divider/80 px-1.5 py-1.5" role="tree" aria-label="已安装子应用">
+      {props.installations === undefined ? (
+        <p className="px-2.5 py-1.5 text-[11px] text-tertiary">正在读取应用…</p>
+      ) : props.installations.length === 0 ? (
+        <p className="px-2.5 py-1.5 text-[11px] leading-4 text-tertiary">还没有子应用</p>
+      ) : props.installations.map(installation => {
+        const ready = installation.state === "ready"
+        const startable = ready || installation.state === "disabled" || installation.state === "failed"
+        const active = props.activeId === installation.installationId
+        return (
+          <div key={installation.installationId} className="group/app flex items-center gap-1">
+            <button
+              type="button"
+              role="treeitem"
+              aria-current={active ? "page" : undefined}
+              aria-disabled={!startable}
+              disabled={!startable}
+              title={ready ? `打开 ${installation.packageId}` : startable ? `启动并打开 ${installation.packageId}` : `当前状态：${installation.state}`}
+              className={`flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 pr-1 pl-8 text-left text-[12px] ${active ? "bg-selection text-accent" : startable ? "text-secondary hover:bg-hover hover:text-primary" : "cursor-default text-tertiary opacity-70"}`}
+              onClick={() => props.onOpenApp(installation)}
+            >
+              <span className={`size-1.5 shrink-0 rounded-full ${ready ? (active ? "bg-accent" : "bg-success") : installation.state === "failed" ? "bg-danger" : "bg-tertiary"}`} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{installation.packageId}</span>
+                <span className="mt-0.5 block truncate text-[10px] text-tertiary">v{installation.packageVersion} · {subappStateLabel(installation.state)}</span>
+              </span>
+            </button>
+            {active ? (
+              <div className="mr-1 flex shrink-0 items-center">
+                <button
+                  type="button"
+                  aria-label={`刷新 ${installation.packageId}`}
+                  title="刷新子应用"
+                  className="flex size-7 items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-primary"
+                  onClick={() => props.onReloadApp(installation.installationId)}
+                >
+                  <Icon name="refresh" className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`关闭 ${installation.packageId}`}
+                  title="关闭子应用窗口"
+                  className="flex size-7 items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-danger"
+                  onClick={() => props.onCloseApp(installation.installationId)}
+                >
+                  <Icon name="close" className="size-3.5" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+        )
+      })}
+      <button
+        type="button"
+        className={`mt-1 flex w-full items-center gap-2 rounded-md py-1.5 pr-2 pl-8 text-left text-[11px] ${props.workshopActive ? "text-accent" : "text-tertiary hover:bg-hover hover:text-accent"}`}
+        onClick={props.onOpenWorkshop}
+      >
+        <Icon name="plus" className="size-3" />
+        管理子应用
+      </button>
+    </div>
+  )
+}
+
+function subappStateLabel(state: SubappInstallation["state"]): string {
+  return ({ ready: "运行中", disabled: "已停用", failed: "启动失败", starting: "启动中", upgrading: "升级中", installed: "已安装", confirmed: "已确认", candidate: "待确认", removing: "移除中" } as const)[state]
+}
+
+function SubappWorkshop(props: {
+  readonly installations: readonly SubappInstallation[] | undefined
+  readonly jobs: readonly SubappJobSummary[] | undefined
+  readonly diagnostics: readonly SubappDiagnosticEvent[] | undefined
+  readonly onReturnToConversation: () => void
+  readonly onStartConversation: () => void
+  readonly onRefresh: () => void
+  readonly onLoadJobs: () => void
+  readonly onLoadDiagnostics: () => void
+  readonly onOpenInstallation: (installationId: string) => void
+  readonly onToggleInstallation: (installation: SubappInstallation) => void
+  readonly onRevokeCapability: (installationId: string, capability: SubappCapabilityName) => void
+  readonly onCancelJob: (jobId: string) => void
+}) {
+  const installationCount = props.installations?.length ?? 0
+
+  return (
+    <>
+      <div className="flex shrink-0 items-center gap-3 border-b border-divider px-5 py-2.5 text-[11px] text-tertiary">
+        <Icon name="sparkles" className="size-3.5 text-accent" />
+        <span className="font-medium text-secondary">应用工坊</span>
+        <span>已安装 {installationCount}</span>
+        <span>任务 {props.jobs?.length ?? "—"}</span>
+        <span>审计 {props.diagnostics?.length ?? "—"}</span>
+        <button
+          className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-secondary hover:bg-hover hover:text-accent"
+          onClick={props.onRefresh}
+          title="刷新子应用列表"
+        >
+          <Icon name="refresh" className="size-3" />
+          刷新
+        </button>
+        <button
+          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-secondary hover:bg-hover hover:text-accent"
+          onClick={props.onReturnToConversation}
+        >
+          <Icon name="close" className="size-3" />
+          返回对话
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-8">
+        <div className="mx-auto w-full max-w-[var(--pi-content-max)]">
+          <section className="mx-auto max-w-2xl text-center">
+            <span className="mx-auto flex size-12 items-center justify-center rounded-2xl border border-divider bg-surface text-accent shadow-control">
+              <Icon name="sparkles" className="size-6" />
+            </span>
+            <h2 className="mt-4 text-xl font-semibold tracking-tight">应用工坊</h2>
+            <p className="mt-2 text-[13px] leading-6 text-secondary">
+              在对话中描述你的需求，Agent 会在本机工作区创建隔离运行的子应用；安装、权限和运行状态都在这里管理。
+            </p>
+            <button
+              className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-[12px] font-medium text-white shadow-control hover:bg-accent-hover active:bg-accent-active"
+              onClick={props.onStartConversation}
+            >
+              <Icon name="message" className="size-3.5" />
+              开始创建应用
+            </button>
+          </section>
+
+          <div className="mt-9 grid gap-4 xl:grid-cols-2">
+            <section className="rounded-xl border border-divider bg-surface/60 p-4 shadow-control">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-medium">已安装应用</h3>
+                  <p className="mt-1 text-[11px] text-tertiary">可启动、停用或撤销已授权的能力。</p>
+                </div>
+                <button className="text-[11px] text-accent hover:underline" onClick={props.onRefresh}>刷新</button>
+              </div>
+              <div className="mt-4 space-y-2">
+                {props.installations === undefined ? (
+                  <p className="py-2 text-[12px] text-secondary">正在读取已安装应用…</p>
+                ) : props.installations.length === 0 ? (
+                  <p className="py-2 text-[12px] text-secondary">尚未安装应用。先在对话中告诉 Agent 你想创建什么。</p>
+                ) : props.installations.map((installation) => (
+                  <div key={installation.installationId} className="rounded-lg border border-divider bg-canvas/60 p-3">
+                    <div className="flex items-start gap-3">
+                      <button
+                        className="min-w-0 flex-1 text-left disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={installation.state !== "ready"}
+                        title={`Package hash: ${installation.packageHash}`}
+                        onClick={() => props.onOpenInstallation(installation.installationId)}
+                      >
+                        <span className="block truncate font-medium">{installation.packageId} <span className="font-normal text-secondary">v{installation.packageVersion}</span></span>
+                        <span className="mt-1 block text-[11px] text-tertiary">{installation.state} · {new Date(installation.updatedAt).toLocaleString()}</span>
+                      </button>
+                      <button
+                        className="rounded border border-control-border px-2 py-1 text-[11px] text-secondary hover:bg-subtle hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={installation.state !== "ready" && installation.state !== "disabled"}
+                        onClick={() => props.onToggleInstallation(installation)}
+                      >
+                        {installation.state === "disabled" ? "启用" : "停用"}
+                      </button>
+                    </div>
+                    {installation.grant.capabilities.length === 0 ? null : (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {installation.grant.capabilities.map((capability) => (
+                          <button
+                            key={capability}
+                            className="rounded bg-toolbar px-1.5 py-0.5 text-[10px] text-secondary hover:text-primary"
+                            title="撤销此权限"
+                            onClick={() => props.onRevokeCapability(installation.installationId, capability)}
+                          >
+                            {capability} ×
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <div className="grid gap-4">
+              <section className="rounded-xl border border-divider bg-surface/60 p-4 shadow-control">
+                <div className="flex items-center justify-between gap-3">
+                  <div><h3 className="font-medium">后台任务</h3><p className="mt-1 text-[11px] text-tertiary">查看运行中的 Job，并按需取消。</p></div>
+                  <button className="text-[11px] text-accent hover:underline" onClick={props.onLoadJobs}>查看任务</button>
+                </div>
+                {props.jobs === undefined ? <p className="mt-4 text-[12px] text-secondary">尚未读取任务。</p> : props.jobs.length === 0 ? <p className="mt-4 text-[12px] text-secondary">暂无后台任务。</p> : (
+                  <ul className="mt-4 space-y-2">
+                    {props.jobs.map((job) => <li key={job.jobId} className="flex items-center gap-2 rounded-lg border border-divider bg-canvas/60 p-2 text-[11px]"><div className="min-w-0 flex-1"><span className="font-medium">{job.installationId}</span><span className="ml-2 text-secondary">{job.state} · 尝试 {job.attempt}</span>{job.progress === undefined ? null : <span className="ml-2 text-tertiary">进度 {job.progress.current}{job.progress.total === undefined ? "" : `/${job.progress.total}`}</span>}</div><button className="text-secondary hover:text-danger disabled:opacity-50" disabled={job.state !== "queued" && job.state !== "running"} onClick={() => props.onCancelJob(job.jobId)}>取消</button></li>)}
+                  </ul>
+                )}
+              </section>
+
+              <section className="rounded-xl border border-divider bg-surface/60 p-4 shadow-control">
+                <div className="flex items-center justify-between gap-3">
+                  <div><h3 className="font-medium">运行与审计</h3><p className="mt-1 text-[11px] text-tertiary">查看 Host 投影后的脱敏 SDK 和 Job 事件。</p></div>
+                  <button className="text-[11px] text-accent hover:underline" onClick={props.onLoadDiagnostics}>查看审计</button>
+                </div>
+                {props.diagnostics === undefined ? <p className="mt-4 text-[12px] text-secondary">尚未读取审计记录。</p> : props.diagnostics.length === 0 ? <p className="mt-4 text-[12px] text-secondary">暂无可展示的脱敏审计事件。</p> : (
+                  <ul className="mt-4 max-h-32 space-y-2 overflow-y-auto text-[11px]">
+                    {props.diagnostics.map((event, index) => <li key={`${event.at}-${event.installationId}-${index}`} className="rounded-lg border border-divider bg-canvas/60 p-2"><span className="font-medium">{event.installationId}</span><span className="ml-2 text-tertiary">{new Date(event.at).toLocaleString()}</span><span className="ml-2 text-secondary">{event.operation ?? event.state ?? event.outcome ?? "event"}</span></li>)}
+                  </ul>
+                )}
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
   )
 }
 

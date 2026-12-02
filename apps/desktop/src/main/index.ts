@@ -79,19 +79,20 @@ if (!gotLock) {
     - webPreferences 定该页面的权限
     - loadFile(...) → 让这个页面开始加载，此时才有渲染进程；ready-to-show 后 show() 才画到屏幕上
   */
-  const createWindow = async (): Promise<BrowserWindow> => {
+  const createWindow = async (prepare?: () => Promise<void>): Promise<BrowserWindow> => {
     const created = new BrowserWindow({
       width: 1100,
       height: 760,
       minWidth: 720,
       minHeight: 480,
       show: false, // 等 ready-to-show，避免白屏一闪
-      title: "Pi Agent Desktop",
+      title: "WorkPi",
       backgroundColor: process.platform === "darwin" ? "#00000000" : "#ffffff",
       ...(process.platform === "darwin"
         ? {
             titleBarStyle: "hiddenInset" as const,
-            trafficLightPosition: { x: 18, y: 24 },
+            // 与侧栏独立拖动区垂直居中，不覆盖 WorkPi 品牌行。
+            trafficLightPosition: { x: 18, y: 20 },
             vibrancy: "sidebar" as const,
             visualEffectState: "followWindow" as const,
           }
@@ -125,6 +126,8 @@ if (!gotLock) {
       console.error("[main] 渲染进程退出", details)
     })
 
+    // 页面加载前先把 Subapp IPC 和恢复流程准备好，避免 renderer 抢先请求未注册的 handler。
+    await prepare?.()
     if (devServerUrl !== undefined) await created.loadURL(devServerUrl)
     else await created.loadFile(path.join(mainDir, "../renderer/index.html"))
 
@@ -184,30 +187,34 @@ if (!gotLock) {
       unregisterIpc = registerIpc({ runtime, isTrustedSender })
       console.log("[main] 运行时就绪", { dataDir: runtime.info.dataDir })
 
-      mainWindow = await createWindow()
-      // 生产环境默认拒绝 unsigned package；受信任 key 仅从 Host data dir 读取。
-      const packageTrust = await new SubappPublisherRegistry(runtime.info.dataDir).activeTrust(app.isPackaged)
-      subappPlatform = await SubappPlatform.open({
-        dataRoot: runtime.info.dataDir,
-        host: mainWindow,
-        preload: path.join(mainDir, "../preload/subapp.cjs"),
-        buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
-        workspaceRoot: runtime.paths.workspace,
-        model: runtime.info.model,
-        models: runtime.subappModels,
-        registry: runtime.registry,
-        hostVersion: runtime.info.appVersion,
-        packageTrust,
+      await createWindow(async () => {
+        const activeRuntime = runtime!
+        const activeWindow = mainWindow!
+        // 生产环境默认拒绝 unsigned package；受信任 key 仅从 Host data dir 读取。
+        const packageTrust = await new SubappPublisherRegistry(activeRuntime.info.dataDir).activeTrust(app.isPackaged)
+        subappPlatform = await SubappPlatform.open({
+          dataRoot: activeRuntime.info.dataDir,
+          host: activeWindow,
+          preload: path.join(mainDir, "../preload/subapp.cjs"),
+          buildWorker: path.join(mainDir, "../build/subapp-build-worker.mjs"),
+          workspaceRoot: activeRuntime.paths.workspace,
+          model: activeRuntime.info.model,
+          models: activeRuntime.subappModels,
+          registry: activeRuntime.registry,
+          hostVersion: activeRuntime.info.appVersion,
+          packageTrust,
+        })
+        // 主 Agent 只能生成 installation candidate；安装 / grant 永远保留在主窗口的用户确认流程。
+        activeRuntime.registry.install(createSubappAuthoringExtension({
+          platform: subappPlatform,
+          workspaceRoot: activeRuntime.paths.workspace,
+          trustedSenderId: () => mainWindow?.webContents.id ?? -1,
+          onCandidate: candidateId => mainWindow?.webContents.send("pi:subapps:install-candidate", candidateId),
+        }))
+        // 先注册全部 handler，再恢复运行时；页面不会赶在 handler 注册完成前发请求。
+        unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
+        await subappPlatform.restore()
       })
-      // 主 Agent 只能生成 installation candidate；安装 / grant 永远保留在主窗口的用户确认流程。
-      runtime.registry.install(createSubappAuthoringExtension({
-        platform: subappPlatform,
-        workspaceRoot: runtime.paths.workspace,
-        trustedSenderId: () => mainWindow?.webContents.id ?? -1,
-        onCandidate: candidateId => mainWindow?.webContents.send("pi:subapps:install-candidate", candidateId),
-      }))
-      unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })
-      await subappPlatform.restore()
     })
     .catch((error: unknown) => {
       console.error("启动失败：", error)

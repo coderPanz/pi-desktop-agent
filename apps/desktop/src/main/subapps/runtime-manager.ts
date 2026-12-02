@@ -7,7 +7,8 @@ export interface SubappRuntimeHandle {
   start(): Promise<void>
   stop(): Promise<void>
   /** UI Runtime 可显示任意 Web UI；Host 只控制可见性与边界，不读取 DOM 或页面状态。 */
-  setUiVisible?(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void
+  setUiVisible?(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void | Promise<void>
+  reloadUi?(): Promise<void>
 }
 
 /** M1 Runtime Adapter 的正式边界；后续实现只能创建 sandboxed UI / Service WebContents。 */
@@ -81,15 +82,39 @@ export class SubappRuntimeManager {
     this.#onStopped?.(installationId)
   }
 
-  showUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }): void {
+  async showUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }): Promise<void> {
     const runtime = this.#active.get(installationId)
     if (runtime === undefined) throw new SubappPackageError("Subapp Runtime 未运行。")
     if (runtime.setUiVisible === undefined) throw new SubappPackageError("当前 Runtime 不支持 UI View。")
-    runtime.setUiVisible(true, bounds)
+    try {
+      await runtime.setUiVisible(true, bounds)
+    } catch {
+      // WebContentsView 可能已被 Chromium 销毁；旧 handle 不能继续复用，完整重建后重试一次。
+      this.#active.delete(installationId)
+      await runtime.stop().catch(() => {})
+      const installation = await this.#installations.get(installationId)
+      if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+      if (installation.state === "ready") await this.#installations.transition(installationId, "disabled")
+      await this.start(installationId)
+      const restarted = this.#active.get(installationId)
+      if (restarted?.setUiVisible === undefined) throw new SubappPackageError("重建后 Runtime 不支持 UI View。")
+      await restarted.setUiVisible(true, bounds)
+    }
+  }
+
+  async resizeUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }): Promise<void> {
+    const runtime = this.#active.get(installationId)
+    if (runtime === undefined || runtime.setUiVisible === undefined) return
+    await runtime.setUiVisible(true, bounds)
   }
 
   hideUi(installationId: string): void {
     this.#active.get(installationId)?.setUiVisible?.(false)
+  }
+
+  async reloadUi(installationId: string): Promise<void> {
+    const runtime = this.#active.get(installationId)
+    if (runtime !== undefined) await runtime.reloadUi?.()
   }
 
   async disable(installationId: string): Promise<void> {

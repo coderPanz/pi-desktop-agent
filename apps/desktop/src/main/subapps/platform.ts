@@ -26,6 +26,22 @@ import { SubappStorageMigrations } from "./storage-migrations.ts"
 import { assertSubappUpgradeCompatibility } from "./upgrade-compatibility.ts"
 import type { SubappPackageTrustStore } from "./package-trust.ts"
 
+/** 子应用只占据右侧 Agent 工作区；尺寸与 renderer 侧栏状态保持一致。 */
+const compactSidebarWidth = 64
+const expandedSidebarWidth = 264
+const subappWorkspaceBounds = (window: BrowserWindow, sidebarCollapsed: boolean): { x: number; y: number; width: number; height: number } => {
+  const { width, height } = window.getContentBounds()
+  const x = sidebarCollapsed ? compactSidebarWidth : expandedSidebarWidth
+  const y = 0
+  const inset = 8
+  return {
+    x: x + inset,
+    y: y + inset,
+    width: Math.max(1, width - x - inset * 2),
+    height: Math.max(1, height - y - inset * 2),
+  }
+}
+
 /** M1 主进程装配：package 引用校验 → installation lifecycle → sandboxed runtime。 */
 export class SubappPlatform {
   readonly installations: SubappInstallationStore
@@ -43,6 +59,9 @@ export class SubappPlatform {
   readonly jobResources: SubappJobResourceGovernor
   readonly diagnostics: SubappDiagnostics
   readonly migrations: SubappStorageMigrations
+  #visibleInstallationId: string | undefined
+  #sidebarCollapsed = false
+  #resizeListener: (() => void) | undefined
 
   private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
@@ -60,6 +79,13 @@ export class SubappPlatform {
     this.jobResources = input.jobResources
     this.diagnostics = input.diagnostics
     this.migrations = input.migrations
+    this.#resizeListener = () => {
+      if (this.#visibleInstallationId === undefined) return
+      void this.runtimes.resizeUi(this.#visibleInstallationId, subappWorkspaceBounds(this.#host, this.#sidebarCollapsed)).catch(error => {
+        console.error("[subapp] 调整工作区尺寸失败", error)
+      })
+    }
+    this.#host.on("resize", this.#resizeListener)
   }
 
   static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore }): Promise<SubappPlatform> {
@@ -75,6 +101,7 @@ export class SubappPlatform {
     const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }), usage => jobResources.charge(usage))
     const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
     const jobs = new SubappJobScheduler({ dataRoot: input.dataRoot, executor: createElectronSubappJobExecutor() })
+    const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
     const runtimes = new SubappRuntimeManager({
       installations,
       onStopped: installationId => extensions.uninstall(installationId),
@@ -83,12 +110,13 @@ export class SubappPlatform {
         preload: input.preload,
         resolvePackage: async installation => await resolvePackage(input.dataRoot, installation),
         dispatcher: sdk,
+        // 仅为本次授权 origin 移除 frame 限制；站点自己的 CSP / X-Frame-Options 仍会由 Chromium 执行。
         onServiceCrash: (installationId, message) => { void runtimes.fail(installationId, message) },
-        onUiClose: installationId => runtimes.hideUi(installationId),
+        onUiClose: installationId => onUiClose.current?.(installationId),
       }),
     })
     const candidates = new SubappInstallCandidateStore()
-    return new SubappPlatform({
+    const self = new SubappPlatform({
       host: input.host,
       hostVersion: input.hostVersion ?? "0.0.0",
       dataRoot: input.dataRoot,
@@ -105,6 +133,11 @@ export class SubappPlatform {
       diagnostics,
       migrations,
     })
+    onUiClose.current = installationId => {
+      runtimes.hideUi(installationId)
+      self.#visibleInstallationId = undefined
+    }
+    return self
   }
 
   /** Host candidate 驱动的升级：先兼容性门，再停旧 Runtime、推进 schema marker、重启新版本；任一步失败均 rollback package。 */
@@ -159,11 +192,24 @@ export class SubappPlatform {
 
   /** 只由 Host 计算并控制 Subapp UI 的位置；可信主窗口不能指定原始 bounds。 */
   async listInstallations(): Promise<readonly SubappInstallation[]> { return await this.installations.list() }
-  openUi(installationId: string): void {
-    const { width, height } = this.#host.getContentBounds()
-    this.runtimes.showUi(installationId, { x: 0, y: 0, width, height })
+  async openUi(installationId: string): Promise<void> {
+    this.#visibleInstallationId = installationId
+    await this.runtimes.showUi(installationId, subappWorkspaceBounds(this.#host, this.#sidebarCollapsed))
   }
-  closeUi(installationId: string): void { this.runtimes.hideUi(installationId) }
+  async reloadUi(installationId: string): Promise<void> {
+    if (this.#visibleInstallationId !== installationId) return
+    await this.runtimes.reloadUi(installationId)
+  }
+  closeUi(installationId: string): void {
+    if (this.#visibleInstallationId === installationId) this.#visibleInstallationId = undefined
+    this.runtimes.hideUi(installationId)
+  }
+
+  async setWorkspaceSidebarCollapsed(collapsed: boolean): Promise<void> {
+    this.#sidebarCollapsed = collapsed
+    if (this.#visibleInstallationId === undefined) return
+    await this.runtimes.resizeUi(this.#visibleInstallationId, subappWorkspaceBounds(this.#host, collapsed))
+  }
 
   /** 主窗口管理动作；停掉 UI / Service 并撤销运行时 Tool proxy，保留 installation 以便用户后续显式启用。 */
   async disableInstallation(installationId: string): Promise<void> {
@@ -225,16 +271,24 @@ export class SubappPlatform {
 
   /** 应用重启后只恢复此前 ready 的 installation；缺 package 或启动失败保持 failed，不回退到主进程执行。 */
   async restore(): Promise<void> {
-    await this.jobs.recover()
+    await this.jobs.recover().catch(error => console.error("[subapp] Job 恢复失败", error))
     const installations = await this.installations.list()
     for (const installation of installations) {
       if (installation.state !== "ready") continue
-      await this.installations.transition(installation.installationId, "disabled")
-      await this.runtimes.start(installation.installationId)
+      try {
+        await this.installations.transition(installation.installationId, "disabled")
+        await this.runtimes.start(installation.installationId)
+      } catch (error) {
+        // 一个 package 恢复失败不能拖垮整个 Host；该 installation 会由 RuntimeManager 收敛为 failed。
+        console.error(`[subapp] 恢复 ${installation.packageId} 失败`, error)
+      }
     }
   }
 
   async close(): Promise<void> {
+    if (this.#resizeListener !== undefined) this.#host.removeListener("resize", this.#resizeListener)
+    this.#resizeListener = undefined
+    this.#visibleInstallationId = undefined
     await this.runtimes.stopAll()
     this.#extensions.close()
     await this.#sdk.close()

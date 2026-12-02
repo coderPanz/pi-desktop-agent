@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; frame-src https://teacherdesk-test.wen-su.com https://sso.100tal.com; object-src 'none'" />
+    <title>TeacherDesk</title>
+    <style>
+      :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+      * { box-sizing: border-box; }
+      html, body, iframe { width: 100%; height: 100%; margin: 0; }
+      body { overflow: hidden; background: #f6f7f9; color: #24272d; }
+      header { height: 42px; display: flex; align-items: center; gap: 8px; padding: 0 14px; border-bottom: 1px solid #e5e7eb; background: #fff; font-size: 12px; }
+      strong { font-size: 13px; }
+      span { color: #737985; }
+      #frame { border: 0; display: block; height: calc(100% - 42px); background: #fff; }
+      #state { display: none; height: calc(100% - 42px); place-items: center; padding: 24px; text-align: center; font-size: 13px; line-height: 1.7; color: #616773; }
+      #state.visible { display: grid; }
+    </style>
+  </head>
+  <body>
+    <header><strong>TeacherDesk</strong><span>教师工作台 · 我的班级</span></header>
+    <iframe id="frame" title="TeacherDesk 我的班级" src="https://teacherdesk-test.wen-su.com/teacherdesktest#/myClass" referrerpolicy="strict-origin-when-cross-origin" allow="clipboard-read; clipboard-write"></iframe>
+    <main id="state">
+      <p>TeacherDesk 加载失败。请检查网络或目标站点是否允许嵌入。<br />如果刚更新了子应用，请关闭后从侧栏重新打开。</p>
+    </main>
+    <script>
+      // 仅在尚未启用 externalUi 的开发回退页面中使用；正式 package 直接加载顶层 externalUi。
+      const frame = document.getElementById("frame")
+      const state = document.getElementById("state")
+      const fallback = () => { if (frame !== null && state !== null) { frame.style.display = "none"; state.classList.add("visible") } }
+      frame?.addEventListener("error", fallback)
+    </script>
+  </body>
+</html>

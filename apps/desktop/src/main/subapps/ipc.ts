@@ -8,6 +8,8 @@ const channel = "pi:subapps:confirm-install"
 const listChannel = "pi:subapps:list-installations"
 const openUiChannel = "pi:subapps:open-ui"
 const closeUiChannel = "pi:subapps:close-ui"
+const reloadUiChannel = "pi:subapps:reload-ui"
+const setSidebarCollapsedChannel = "pi:subapps:set-sidebar-collapsed"
 const disableChannel = "pi:subapps:disable"
 const enableChannel = "pi:subapps:enable"
 const revokeCapabilitiesChannel = "pi:subapps:revoke-capabilities"
@@ -38,13 +40,21 @@ export const registerSubappInstallIpc = (input: {
     if (!input.isTrustedSender(event)) throw new Error("不受信任的 Subapp 列表调用方。")
     return await input.platform.listInstallations()
   })
-  ipcMain.handle(openUiChannel, (event, installationId: unknown) => {
+  ipcMain.handle(openUiChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 打开请求。")
-    input.platform.openUi(installationId)
+    await input.platform.openUi(installationId)
   })
   ipcMain.handle(closeUiChannel, (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 关闭请求。")
     input.platform.closeUi(installationId)
+  })
+  ipcMain.handle(reloadUiChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 刷新请求。")
+    await input.platform.reloadUi(installationId)
+  })
+  ipcMain.handle(setSidebarCollapsedChannel, (event, collapsed: unknown) => {
+    if (!input.isTrustedSender(event) || typeof collapsed !== "boolean") throw new Error("无效的 Host 侧栏布局请求。")
+    return input.platform.setWorkspaceSidebarCollapsed(collapsed)
   })
   ipcMain.handle(disableChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 停用请求。")
@@ -76,6 +86,8 @@ export const registerSubappInstallIpc = (input: {
     ipcMain.removeHandler(listChannel)
     ipcMain.removeHandler(openUiChannel)
     ipcMain.removeHandler(closeUiChannel)
+    ipcMain.removeHandler(reloadUiChannel)
+    ipcMain.removeHandler(setSidebarCollapsedChannel)
     ipcMain.removeHandler(disableChannel)
     ipcMain.removeHandler(enableChannel)
     ipcMain.removeHandler(revokeCapabilitiesChannel)
