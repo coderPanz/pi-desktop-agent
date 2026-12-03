@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises"
+import { constants } from "node:fs"
+import { lstat, open, realpath } from "node:fs/promises"
 import path from "node:path"
 
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable"
@@ -8,7 +9,7 @@ import type { SubappPackageManifest } from "@pi/shared-types"
 import type { SubappPlatform } from "./platform.ts"
 
 const schema = Type.Object({
-  sourceDirectory: Type.String({ description: "Subapp 源码目录，相对当前 workspace，且必须位于 subapps/ 下。目录须包含 manifest.json、ui/index.html、service/index.js。" }),
+  sourceDirectory: Type.String({ description: "Subapp 源码目录，相对当前 workspace，且必须位于 subapps/ 下。须包含 manifest.json；本地界面需要 ui/index.html，声明工具需要 service/index.ts。" }),
 })
 
 const progressSchema = Type.Object({
@@ -33,8 +34,9 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
     replay: "unsafe",
     async execute(args) {
       const source = resolveSource(input.workspaceRoot, args.sourceDirectory)
+      await assertSourceBoundary(input.workspaceRoot, source)
       const manifestPath = path.join(source, "manifest.json")
-      const manifest = await readFile(manifestPath, "utf8").then(value => JSON.parse(value) as SubappPackageManifest).catch(() => undefined)
+      const manifest = await readManifest(manifestPath).catch(() => undefined)
       if (manifest === undefined) return { isError: true, output: [{ type: "text" as const, text: "无法读取 subapp manifest.json。请确认文件存在且为有效 JSON。" }] }
       try {
         const candidate = await input.platform.buildInstallCandidate({ manifest, source, trustedSenderId: input.trustedSenderId() })
@@ -66,4 +68,36 @@ const resolveSource = (workspaceRoot: string, requested: string): string => {
   const relative = path.relative(root, source)
   if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !relative.startsWith(`subapps${path.sep}`)) throw new Error("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
   return source
+}
+
+const readManifest = async (filename: string): Promise<SubappPackageManifest> => {
+  const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024) throw new Error("Subapp manifest 无效。")
+    const contents = Buffer.alloc(stat.size + 1)
+    let offset = 0
+    while (offset < contents.length) {
+      const { bytesRead } = await file.read(contents, offset, contents.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset !== stat.size) throw new Error("Subapp manifest 在读取时发生变化。")
+    return JSON.parse(contents.subarray(0, offset).toString("utf8")) as SubappPackageManifest
+  } finally { await file.close() }
+}
+
+const assertSourceBoundary = async (workspaceRoot: string, source: string): Promise<void> => {
+  const root = path.resolve(workspaceRoot)
+  const workspace = await realpath(root)
+  const parts = path.relative(root, source).split(path.sep)
+  let current = root
+  for (const part of parts) {
+    current = path.join(current, part)
+    const entry = await lstat(current)
+    if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error("Subapp 源码路径只能包含普通目录，不能使用符号链接。")
+  }
+  const allowed = path.join(workspace, "subapps")
+  const actual = await realpath(source)
+  if (!actual.startsWith(`${allowed}${path.sep}`)) throw new Error("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
 }

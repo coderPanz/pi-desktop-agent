@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import type { SubappPackageManifest } from "@pi/shared-types"
@@ -20,6 +20,8 @@ const run = async (): Promise<void> => {
     assert.match((result.output ?? []).flatMap(content => content.type === "text" ? [content.text] : []).join("\n"), /candidate-1/)
     assert.equal(opened, "candidate-1"); assert.equal(builtSource, source)
     await assert.rejects(async () => await tool.execute({ sourceDirectory: "../escape" }, undefined as never, undefined as never), /subapps/)
+    await symlink(source, path.join(workspace, "subapps", "linked"))
+    await assert.rejects(async () => await tool.execute({ sourceDirectory: "subapps/linked" }, undefined as never, undefined as never), /符号链接/)
     console.log("✓ M10 Authoring Tool｜workspace scope、Host candidate 与主窗口确认事件通过")
   } finally { await rm(workspace, { recursive: true, force: true }) }
 }

@@ -11,7 +11,7 @@ import type { SubappRuntimeFactory, SubappRuntimeHandle } from "./runtime-manage
 import { SubappPackageError } from "./package-store.ts"
 
 const scheme = "pi-subapp"
-const packageRoots = new Map<string, string>()
+const packageRoots = new Map<string, { directory: string; policy: string }>()
 let protocolInstalled = false
 let schemeRegistered = false
 const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
@@ -54,17 +54,45 @@ const allowedEmbedRedirectOrigins = (installation: SubappInstallation): Readonly
   return new Set(grant.scopes.filter(scope => scope.startsWith("redirect:")).map(scope => normalizedOrigin(scope.slice("redirect:".length))).filter((origin): origin is string => origin !== undefined))
 }
 
+/** 本地页面的网络规则由 Host 添加到响应头，应用自身的 meta 标签不能放宽它。 */
+const localContentPolicy = (installation: SubappInstallation): string => {
+  const frames = [...allowedEmbedOrigins(installation), ...allowedEmbedRedirectOrigins(installation)]
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "media-src 'self' blob:",
+    "connect-src 'none'",
+    `frame-src ${frames.length === 0 ? "'none'" : frames.join(" ")}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+  ].join("; ")
+}
+
 /** Host Proxy 唯一可用的 Service RPC；Service Runtime 停止或未注册时失败关闭。 */
 export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
   async execute(job, signal, reportProgress) {
     const service = serviceSenders.get(job.installationId)
     if (service === undefined || service.isDestroyed()) throw new Error("Subapp Service Runtime 未运行。")
+    if (signal.aborted) throw new Error("Subapp Job 已取消。")
     await new Promise<void>((resolve, reject) => {
-      const abort = (): void => { pendingJobs.delete(job.jobId); reject(new Error("Subapp Job 已取消。")) }
+      const abort = (): void => {
+        const pending = pendingJobs.get(job.jobId)
+        pendingJobs.delete(job.jobId)
+        pending?.reject(new Error("Subapp Job 已取消。"))
+      }
       signal.addEventListener("abort", abort, { once: true })
       pendingJobs.set(job.jobId, { installationId: job.installationId, reportProgress, resolve: () => { activeJobByInstallation.delete(job.installationId); signal.removeEventListener("abort", abort); resolve() }, reject: error => { activeJobByInstallation.delete(job.installationId); signal.removeEventListener("abort", abort); reject(error) } })
       activeJobByInstallation.set(job.installationId, job.jobId)
-      service.send("pi-subapp:job-request", { jobId: job.jobId, input: job.input })
+      try { service.send("pi-subapp:job-request", { jobId: job.jobId, input: job.input }) }
+      catch (error) {
+        const pending = pendingJobs.get(job.jobId)
+        pendingJobs.delete(job.jobId)
+        pending?.reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   },
 })
@@ -137,20 +165,20 @@ const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">)
   installedProtocolSessions.add(targetProtocol)
   targetProtocol.handle(scheme, async request => {
     const url = new URL(request.url)
-    const root = packageRoots.get(url.hostname)
-    if (root === undefined) return new Response("not found", { status: 404 })
+    const packageInfo = packageRoots.get(url.hostname)
+    if (packageInfo === undefined) return new Response("not found", { status: 404 })
     const relative = decodeURIComponent(url.pathname).replace(/^\/+/, "")
     if (relative === "service/index.html") {
       return new Response("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'\"><script src=\"./index.js\"></script>", {
         headers: { "content-type": "text/html; charset=utf-8" },
       })
     }
-    const target = path.resolve(root, relative)
-    if (!target.startsWith(`${root}${path.sep}`)) return new Response("forbidden", { status: 403 })
+    const target = path.resolve(packageInfo.directory, relative)
+    if (!target.startsWith(`${packageInfo.directory}${path.sep}`)) return new Response("forbidden", { status: 403 })
     try {
       const bytes = await readFile(target)
       const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript; charset=utf-8" : "application/octet-stream"
-      return new Response(bytes, { headers: { "content-type": type } })
+      return new Response(bytes, { headers: { "content-type": type, "content-security-policy": packageInfo.policy } })
     } catch {
       return new Response("not found", { status: 404 })
     }
@@ -215,6 +243,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   #ui: WebContentsView | undefined
   #service: WebContentsView | undefined
   #stopping = false
+  readonly #inflightSdk = new Set<Promise<unknown>>()
   #stopThemeListener: (() => void) | undefined
   #stopFrameHeaders: (() => void) | undefined
 
@@ -232,7 +261,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
 
   async start(): Promise<void> {
     if (this.#host.isDestroyed()) throw new SubappPackageError("宿主窗口已关闭，拒绝启动 Subapp Runtime。")
-    packageRoots.set(this.#installation.installationId, this.#packageRoot)
+    packageRoots.set(this.#installation.installationId, { directory: this.#packageRoot, policy: localContentPolicy(this.#installation) })
     const embedOrigins = allowedEmbedOrigins(this.#installation)
     const redirectOrigins = allowedEmbedRedirectOrigins(this.#installation)
     const isolatedSession = session.fromPartition(`persist:subapp-${this.#installation.installationId}`)
@@ -251,7 +280,12 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     this.#service.setBounds({ x: 0, y: 0, width: 1, height: 1 })
     for (const [source, view] of [["ui", this.#ui], ["service", this.#service]] as const) {
-      sdkSenders.set(view.webContents.id, async request => await this.#dispatcher.dispatch({ installation: this.#installation, source, request, jobId: source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined }))
+      sdkSenders.set(view.webContents.id, async request => {
+        if (this.#stopping) throw new SubappPackageError("Subapp Runtime 正在停止。")
+        const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, jobId: source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined })
+        this.#inflightSdk.add(pending)
+        try { return await pending } finally { this.#inflightSdk.delete(pending) }
+      })
       if (source === "service") serviceSenders.set(this.#installation.installationId, view.webContents)
       // 顶层 externalUi 是浏览器页面，不是 iframe；只允许其声明 origin 的主框导航。
       view.webContents.setWindowOpenHandler(() => ({ action: "deny" }))
@@ -299,7 +333,15 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       isolatedSession.webRequest.onHeadersReceived({ urls: [...embedResponseOrigins].map(origin => `${origin}/*`) }, (details, callback) => {
         if (details.resourceType !== "subFrame") { callback({}); return }
         const headers = { ...details.responseHeaders }
-        for (const key of Object.keys(headers)) if (/^(x-frame-options|content-security-policy)$/i.test(key)) delete headers[key]
+        for (const key of Object.keys(headers)) {
+          if (/^x-frame-options$/i.test(key)) delete headers[key]
+          else if (/^content-security-policy$/i.test(key)) {
+            // 只去掉嵌入限制，保留脚本、网络和其他 CSP 防护。
+            const policies = headers[key]?.map(value => value.split(";").filter(directive => !/^\s*frame-ancestors(?:\s|$)/i.test(directive)).join(";").trim()).filter(Boolean)
+            if (policies === undefined || policies.length === 0) delete headers[key]
+            else headers[key] = policies
+          }
+        }
         callback({ responseHeaders: headers })
       })
       this.#stopFrameHeaders = () => { isolatedSession.webRequest.onHeadersReceived(null) }
@@ -336,6 +378,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       if (view !== undefined && serviceSenders.get(this.#installation.installationId)?.id === view.webContents.id) {
         serviceSenders.delete(this.#installation.installationId)
         for (const [jobId, pending] of pendingJobs) if (pending.installationId === this.#installation.installationId) { pendingJobs.delete(jobId); pending.reject(new Error("Subapp Service Runtime 已停止。")) }
+        for (const [requestId, pending] of pendingToolCalls) if (pending.installationId === this.#installation.installationId) { pendingToolCalls.delete(requestId); pending.resolve({ ok: false, code: "runtime_unavailable", message: "Subapp Service Runtime 已停止。" }) }
       }
       if (view !== undefined && !view.webContents.isDestroyed()) view.webContents.close()
       if (view !== undefined && !this.#host.isDestroyed()) {
@@ -349,5 +392,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#ui = undefined
     this.#service = undefined
     packageRoots.delete(this.#installation.installationId)
+    // 已发出的 Broker 操作可能仍有副作用；在撤权、升级或卸载返回前等待其收敛。
+    await Promise.allSettled([...this.#inflightSdk])
   }
 }

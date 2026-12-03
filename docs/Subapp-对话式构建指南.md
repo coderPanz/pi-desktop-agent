@@ -17,8 +17,8 @@ subapps/hello-subapp/
 ├── manifest.json
 ├── ui/
 │   └── index.html
-└── service/
-    └── index.js
+└── service/           # 可选；声明工具时必需
+    └── index.ts
 ```
 
 ## 最小 manifest
@@ -54,7 +54,7 @@ subapps/hello-subapp/
 
 ## 最小 Service
 
-Service 也运行在 sandbox 中。没有后台 Job 时可保留空模块：
+Service 也运行在 sandbox 中。没有 Service 逻辑时可以不提供源码，构建器会生成空的 Service；声明工具时必须提供 `service/index.ts`。Manifest 里的 `service/index.js` 是构建后的入口。
 
 ```js
 // 需要后台任务时才调用 window.piSubapp.jobs.handle(...)。
@@ -115,6 +115,8 @@ Host 会执行隔离构建并创建 candidate。主窗口自动弹出安装确�
 ```
 
 这种模式不经过 iframe，URL 直接成为 Subapp UI 的顶层页面，因此不受站点 frame 限制；它仍只允许声明的 origin、使用独立登录会话，并禁止打开任意新窗口和下载文件。
+
+如果外部页面不需要自定义本地界面和 Service，源码目录只需 `manifest.json`；构建器会生成兼容现有安装包格式的空入口。使用 React、Vue 等框架时，需要先将 UI 构建为静态文件放进 `ui/`，宿主不会编译 UI 源码。
 
 已提供 TeacherDesk 示例：
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { link, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -14,6 +14,13 @@ const run = async (): Promise<void> => {
     await mkdir(path.join(source, "ui"), { recursive: true }); await mkdir(path.join(source, "service"), { recursive: true })
     await writeFile(path.join(source, "ui/index.html"), "<main>isolated builder</main>")
     await writeFile(path.join(source, "service/index.ts"), "globalThis.serviceReady = true")
+    await writeFile(path.join(root, "outside"), "outside")
+    await symlink(path.join(root, "outside"), path.join(source, "ui/link"))
+    await assert.rejects(async () => await new SubappPackageBuilder({ dataRoot: root }).buildAndPublish(manifest, source), /符号链接/)
+    await rm(path.join(source, "ui/link"))
+    await link(path.join(root, "outside"), path.join(source, "ui/hardlink"))
+    await assert.rejects(async () => await new SubappPackageBuilder({ dataRoot: root }).buildAndPublish(manifest, source), /硬链接/)
+    await rm(path.join(source, "ui/hardlink"))
     const published = await new SubappPackageBuilder({ dataRoot: root }).buildAndPublish(manifest, source)
     assert.match(published.packageHash, /^[a-f0-9]{64}$/)
     console.log("✓ M1 Package Builder｜禁网 Seatbelt worker 构建并发布不可变 bundle 通过")

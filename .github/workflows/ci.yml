@@ -46,6 +46,9 @@ jobs:
       - name: Smoke
         run: pnpm smoke
 
+      - name: Subapp checks
+        run: pnpm m1:subapps:installation-store && pnpm m1:subapps:runtime-manager && pnpm m6:subapps:job-scheduler
+
   desktop:
     name: build desktop shell
     runs-on: ubuntu-latest

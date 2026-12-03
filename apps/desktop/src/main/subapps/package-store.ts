@@ -12,6 +12,7 @@ const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
 const maxPackageBytes = 20 * 1024 * 1024
 const secureOriginPattern = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/
 const localTestOriginPattern = /^http:\/\/(?:127\.0\.0\.1|localhost):[0-9]{1,5}$/
+const metadataFiles = new Set(["manifest.json", ".package-hash", ".package-hash-version", ".package-signature.json"])
 
 export class SubappPackageError extends Error {
   constructor(message: string) {
@@ -33,23 +34,25 @@ export class SubappPackageStore {
     this.#trust = options.trust ?? new SubappPackageTrustStore()
   }
 
-  async publish(manifest: SubappPackageManifest, sourceDirectory: string, signatureOrSigner?: SubappPackageSignature | ((packageHash: string) => SubappPackageSignature)): Promise<{ packageHash: string; directory: string; trust: { status: "unsigned" | "trusted"; publisherKeyId?: string } }> {
+  async publish(manifest: SubappPackageManifest, sourceDirectory: string, signatureOrSigner?: SubappPackageSignature | ((packageHash: string) => SubappPackageSignature)): Promise<{ packageHash: string; directory: string; trust: SubappInstallCandidate["trust"] }> {
     validateManifest(manifest)
     const source = path.resolve(sourceDirectory)
     await assertBundle(source)
+    for (const name of await readdir(source)) if (metadataFiles.has(name)) throw new SubappPackageError("package bundle 包含保留的元数据文件。")
     const packageHash = await hashSubappPackage(manifest, source)
     const signature = typeof signatureOrSigner === "function" ? signatureOrSigner(packageHash) : signatureOrSigner
-    this.#trust.verify(packageHash, signature)
+    const status = this.#trust.verify(packageHash, signature)
     const directory = path.join(this.#root, manifest.packageId, "versions", manifest.packageVersion)
     const existing = await readExistingHash(directory)
     if (existing !== undefined) {
       if (existing !== packageHash) throw new SubappPackageError("相同 packageVersion 已存在不同内容，拒绝覆盖不可变 package。")
+      const verified = await verifySubappPackage(directory, { packageId: manifest.packageId, packageVersion: manifest.packageVersion, packageHash }, this.#trust)
       // 不允许把已发布的 unsigned artifact 事后标成 signed；签名也是 immutable provenance 的一部分。
       if (signature !== undefined) {
         const recorded = await readFile(path.join(directory, ".package-signature.json"), "utf8").then(value => JSON.parse(value) as SubappPackageSignature).catch(() => undefined)
         if (recorded === undefined || JSON.stringify(recorded) !== JSON.stringify(signature)) throw new SubappPackageError("已存在 package 的签名 provenance 不一致，拒绝覆盖。")
       }
-      return { packageHash, directory, trust: signature === undefined ? { status: "unsigned" } : { status: "trusted", publisherKeyId: signature.keyId } }
+      return { packageHash, directory, trust: verified.trust }
     }
 
     const staging = `${directory}.staging-${randomUUID()}`
@@ -58,14 +61,54 @@ export class SubappPackageStore {
       await cp(source, staging, { recursive: true, dereference: false, errorOnExist: true })
       await writeFile(path.join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8")
       await writeFile(path.join(staging, ".package-hash"), `${packageHash}\n`, "utf8")
+      await writeFile(path.join(staging, ".package-hash-version"), "2\n", "utf8")
       if (signature !== undefined) await writeFile(path.join(staging, ".package-signature.json"), `${JSON.stringify(signature)}\n`, "utf8")
+      await verifySubappPackage(staging, { packageId: manifest.packageId, packageVersion: manifest.packageVersion, packageHash }, this.#trust)
       await rename(staging, directory)
     } catch (error) {
       await rm(staging, { recursive: true, force: true })
       throw error
     }
-    return { packageHash, directory, trust: signature === undefined ? { status: "unsigned" } : { status: "trusted", publisherKeyId: signature.keyId } }
+    return { packageHash, directory, trust: signature === undefined ? { status } : { status, publisherKeyId: signature.keyId } }
   }
+}
+
+/** 安装及启动时按当前信任策略重算内容，而不是信任可被修改的 hash 文件。 */
+export const verifySubappPackage = async (
+  directory: string,
+  expected: { packageId: string; packageVersion: string; packageHash: string },
+  trust: SubappPackageTrustStore,
+): Promise<{ manifest: SubappPackageManifest; trust: SubappInstallCandidate["trust"] }> => {
+  if (!idPattern.test(expected.packageId) || !versionPattern.test(expected.packageVersion) || !/^[a-f0-9]{64}$/.test(expected.packageHash))
+    throw new SubappPackageError("installation package 引用无效。")
+  await assertBundle(directory)
+  let manifest: SubappPackageManifest
+  let signature: SubappPackageSignature | undefined
+  let hashVersion: string | undefined
+  try {
+    manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8")) as SubappPackageManifest
+    const content = await readFile(path.join(directory, ".package-signature.json"), "utf8").catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+      throw error
+    })
+    signature = content === undefined ? undefined : JSON.parse(content) as SubappPackageSignature
+    hashVersion = await readFile(path.join(directory, ".package-hash-version"), "utf8").then(value => value.trim()).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+      throw error
+    })
+  } catch { throw new SubappPackageError("package 元数据缺失或无效。") }
+  validateManifest(manifest)
+  if (manifest.packageId !== expected.packageId || manifest.packageVersion !== expected.packageVersion || await readExistingHash(directory) !== expected.packageHash)
+    throw new SubappPackageError("installation 引用的 package 版本或 hash 不匹配。")
+  if (hashVersion !== undefined && hashVersion !== "2") throw new SubappPackageError("不支持的 package hash 版本。")
+  // 旧格式没有长度边界，签名无法唯一绑定文件布局，不能作为受信任签名恢复。
+  if (hashVersion === undefined && signature !== undefined) throw new SubappPackageError("旧版 package 签名摘要不安全；请重新构建并安装新版本。")
+  if (await hashSubappPackage(manifest, directory, { published: true, legacy: hashVersion === undefined }) !== expected.packageHash)
+    throw new SubappPackageError("package 内容 hash 不匹配。")
+  if (signature !== undefined && (typeof signature !== "object" || signature === null || typeof signature.keyId !== "string" || typeof signature.signature !== "string"))
+    throw new SubappPackageError("package 签名元数据无效。")
+  const status = trust.verify(expected.packageHash, signature)
+  return { manifest, trust: signature === undefined ? { status } : { status, publisherKeyId: signature.keyId } }
 }
 
 /** 内存候选 token：renderer 只能显示确认，不能替换 package 或跨 sender 消费。 */
@@ -149,6 +192,8 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
 
 const assertBundle = async (directory: string): Promise<void> => {
   const required = ["ui/index.html", "service/index.js"]
+  const root = await lstat(directory)
+  if (!root.isDirectory() || root.isSymbolicLink()) throw new SubappPackageError("package bundle 根目录无效。")
   let bytes = 0
   const walk = async (current: string): Promise<void> => {
     for (const entry of await readdir(current, { withFileTypes: true })) {
@@ -183,12 +228,23 @@ const normalLocalTestUrl = (value: string): boolean => {
   } catch { return false }
 }
 
-export const hashSubappPackage = async (manifest: SubappPackageManifest, directory: string): Promise<string> => {
+export const hashSubappPackage = async (manifest: SubappPackageManifest, directory: string, options: { published?: boolean; legacy?: boolean } = {}): Promise<string> => {
   const hash = createHash("sha256")
-  hash.update(JSON.stringify(manifest))
+  const update = (value: string | Buffer): void => {
+    const bytes = typeof value === "string" ? Buffer.from(value) : value
+    if (!options.legacy) {
+      const length = Buffer.alloc(8)
+      length.writeBigUInt64BE(BigInt(bytes.byteLength))
+      hash.update(length)
+    }
+    hash.update(bytes)
+  }
+  if (!options.legacy) hash.update("pi-subapp-package-hash-v2\0")
+  update(JSON.stringify(manifest))
   const files: string[] = []
   const walk = async (current: string): Promise<void> => {
     for (const entry of await readdir(current, { withFileTypes: true })) {
+      if (options.published && current === directory && metadataFiles.has(entry.name)) continue
       const target = path.join(current, entry.name)
       if (entry.isDirectory()) await walk(target)
       else if (entry.isFile()) files.push(path.relative(directory, target))
@@ -196,8 +252,8 @@ export const hashSubappPackage = async (manifest: SubappPackageManifest, directo
   }
   await walk(directory)
   for (const relative of files.sort()) {
-    hash.update(relative)
-    hash.update(await readFile(path.join(directory, relative)))
+    update(relative)
+    update(await readFile(path.join(directory, relative)))
   }
   return hash.digest("hex")
 }

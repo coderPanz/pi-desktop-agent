@@ -9,7 +9,7 @@ import { SubappPackageError } from "./package-store.ts"
 const installationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 
 export interface StoredInstallation extends SubappInstallation {
-  rollback?: { packageVersion: string; packageHash: string }
+  rollback?: { packageVersion: string; packageHash: string; grant?: SubappGrant }
 }
 
 const transitions: Readonly<Record<SubappInstallationState, readonly SubappInstallationState[]>> = {
@@ -18,7 +18,7 @@ const transitions: Readonly<Record<SubappInstallationState, readonly SubappInsta
   installed: ["starting", "disabled", "removing"],
   starting: ["ready", "failed", "disabled"],
   ready: ["disabled", "failed", "upgrading", "removing"],
-  disabled: ["starting", "upgrading", "removing"],
+  disabled: ["starting", "failed", "upgrading", "removing"],
   failed: ["starting", "disabled", "removing"],
   upgrading: ["ready", "failed", "disabled"],
   removing: [],
@@ -104,7 +104,7 @@ export class SubappInstallationStore {
       ...current,
       packageVersion: next.packageVersion,
       packageHash: next.packageHash,
-      rollback: { packageVersion: current.packageVersion, packageHash: current.packageHash },
+      rollback: { packageVersion: current.packageVersion, packageHash: current.packageHash, grant: current.grant },
       grant: { ...current.grant, packageVersion: next.packageVersion },
       state: "upgrading",
       updatedAt: now,
@@ -115,14 +115,14 @@ export class SubappInstallationStore {
 
   async rollback(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
     const current = await this.#required(installationId)
-    if (current.rollback === undefined || (current.state !== "upgrading" && current.state !== "failed"))
+    if (current.rollback === undefined || (current.state !== "upgrading" && current.state !== "failed" && current.state !== "disabled"))
       throw new SubappPackageError("当前 installation 没有可用的回滚版本。")
     const restored: StoredInstallation = {
       ...current,
       packageVersion: current.rollback.packageVersion,
       packageHash: current.rollback.packageHash,
       rollback: undefined,
-      grant: { ...current.grant, packageVersion: current.rollback.packageVersion },
+      grant: current.rollback.grant ?? { ...current.grant, packageVersion: current.rollback.packageVersion },
       state: "ready",
       updatedAt: now,
     }
@@ -131,6 +131,7 @@ export class SubappInstallationStore {
   }
 
   async removeMetadata(installationId: string): Promise<void> {
+    assertInstallationId(installationId)
     await rm(path.dirname(this.#metadataFile(installationId)), { recursive: true, force: true })
   }
 

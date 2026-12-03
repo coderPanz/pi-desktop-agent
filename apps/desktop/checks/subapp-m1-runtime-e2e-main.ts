@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import os from "node:os"
 import path from "node:path"
 
-import { app, BrowserWindow, WebContentsView } from "electron"
+import { app, BrowserWindow, session, WebContentsView } from "electron"
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
 import { createPiRegistry } from "@pi/core"
 import type { SubappPackageManifest } from "@pi/shared-types"
@@ -35,7 +35,8 @@ const run = async (): Promise<void> => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-m1-runtime-e2e-"))
   let host: BrowserWindow | undefined
   let platform: SubappPlatform | undefined
-  const server = createServer((_request, response) => { response.end("network-ok") })
+  let networkRequests = 0
+  const server = createServer((_request, response) => { networkRequests += 1; response.end("network-ok") })
   let exitCode = 0
   try {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
@@ -72,6 +73,18 @@ const run = async (): Promise<void> => {
     assert.equal(["light", "dark"].includes(await views[0]!.webContents.executeJavaScript("window.__theme")), true)
     const title = await views[0]!.webContents.executeJavaScript("(async () => { await new Promise(resolve => setTimeout(resolve, 50)); return document.title })()")
     assert.equal(title, "undefined|undefined|object|true|1|ok|workspace-ok|network-ok")
+    const requestsBefore = networkRequests
+    const outbound = await views[0]!.webContents.executeJavaScript(`(async () => {
+      const url = 'http://127.0.0.1:${port}/blocked';
+      const blocked = element => new Promise(resolve => { element.onload = () => resolve(false); element.onerror = () => resolve(true); document.head.appendChild(element); setTimeout(() => resolve(false), 1000) });
+      const image = new Image(); image.src = url;
+      const script = document.createElement('script'); script.src = url;
+      const style = document.createElement('link'); style.rel = 'stylesheet'; style.href = url;
+      const socket = new Promise(resolve => { const ws = new WebSocket('ws://127.0.0.1:${port}/blocked'); ws.onopen = () => { ws.close(); resolve(false) }; ws.onerror = () => resolve(true); setTimeout(() => resolve(false), 1000) });
+      return await Promise.all([fetch(url).then(() => false, () => true), blocked(image), blocked(script), blocked(style), socket]);
+    })()`)
+    assert.deepEqual(outbound, [true, true, true, true, true])
+    assert.equal(networkRequests, requestsBefore)
     await platform.openUi(installation.installationId)
     const content = host.getContentBounds()
     assert.deepEqual(views[0]!.getBounds(), { x: 272, y: 8, width: Math.max(1, content.width - 280), height: Math.max(1, content.height - 16) })
@@ -105,10 +118,14 @@ const run = async (): Promise<void> => {
 
     const second = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.1" }, source, trustedSenderId: host.webContents.id })
     const secondInstallation = await platform.confirmInstall({ candidateId: second.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
-    const upgrade = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.2", storageSchemaVersion: 1 }, source, trustedSenderId: host.webContents.id })
+    const migration = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.2", storageSchemaVersion: 1 }, source, trustedSenderId: host.webContents.id })
+    await assert.rejects(async () => await platform!.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: migration.candidateId, trustedSenderId: host!.webContents.id }), /数据迁移/)
+    const upgrade = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.3" }, source, trustedSenderId: host.webContents.id })
     const upgraded = await platform.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: upgrade.candidateId, trustedSenderId: host.webContents.id })
-    assert.equal(upgraded.packageVersion, "1.0.2")
+    assert.equal(upgraded.packageVersion, "1.0.3")
     assert.equal(upgraded.state, "ready")
+    const expanded = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.4", capabilities: [...manifest(workspaceId).capabilities, { name: "system.notify", required: false, reason: "通知用户。" }] }, source, trustedSenderId: host.webContents.id })
+    await assert.rejects(async () => await platform!.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: expanded.candidateId, trustedSenderId: host!.webContents.id }), /重新确认/)
     await platform.revokeCapabilities(secondInstallation.installationId, ["network.fetch"])
     assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
     await platform.enableInstallation(secondInstallation.installationId)
@@ -116,7 +133,24 @@ const run = async (): Promise<void> => {
     await platform.disableInstallation(secondInstallation.installationId)
     assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
     assert.equal(registry.snapshot().tools().some(entry => entry.tool.name === "user.runtime-e2e.ping"), false)
-    console.log("✓ M1 Runtime E2E｜不可变 package → installation → sandboxed UI/Service Runtime → 禁用通过")
+    const firstSession = session.fromPartition(`persist:subapp-${installation.installationId}`)
+    const secondSession = session.fromPartition(`persist:subapp-${secondInstallation.installationId}`)
+    await firstSession.cookies.set({ url: "https://example.com", name: "login", value: "first" })
+    await secondSession.cookies.set({ url: "https://example.com", name: "login", value: "second" })
+    await platform.uninstallInstallation(installation.installationId)
+    assert.equal(await platform.installations.get(installation.installationId), undefined)
+    await assert.rejects(access(path.join(root, "subapps", "installations", installation.installationId)))
+    assert.equal(await platform.jobs.get(job.jobId), undefined)
+    assert.equal((await firstSession.cookies.get({ name: "login" })).length, 0)
+    assert.equal((await secondSession.cookies.get({ name: "login" }))[0]?.value, "second")
+    assert.equal((await platform.installations.get(secondInstallation.installationId))?.state, "disabled")
+    await platform.enableInstallation(secondInstallation.installationId)
+    await platform.openUi(secondInstallation.installationId)
+    await platform.uninstallInstallation(secondInstallation.installationId)
+    assert.equal(await platform.installations.get(secondInstallation.installationId), undefined)
+    assert.equal(host.contentView.children.filter((view): view is WebContentsView => view instanceof WebContentsView).length, 0)
+    await assert.rejects(async () => await platform!.uninstallInstallation("../escape"), /格式无效/)
+    console.log("✓ M1 Runtime E2E｜安装、运行、隔离和卸载通过")
   } catch (error) {
     console.error("M1 Runtime E2E 失败", error)
     exitCode = 1

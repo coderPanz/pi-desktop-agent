@@ -14,7 +14,7 @@ const run = async (): Promise<void> => {
     const manifest = JSON.parse(await readFile(path.join(source, "manifest.json"), "utf8")) as SubappPackageManifest
     const published = await new SubappPackageBuilder({ dataRoot: root, worker: path.resolve("apps/desktop/dist/build/subapp-build-worker.mjs") }).buildAndPublish(manifest, source)
     assert.equal(manifest.packageId, "teacherdesk")
-    assert.deepEqual(manifest.embedOrigins, ["https://teacherdesk-test.wen-su.com"])
+    assert.deepEqual(manifest.embedOrigins, ["https://teacherdesk-test.wen-su.com", "https://yach-work.zhiyinlou.com"])
     assert.equal(await readFile(path.join(published.directory, "ui/index.html"), "utf8").then(value => value.includes("https://teacherdesk-test.wen-su.com/teacherdesktest#/myClass")), true)
     console.log("✓ TeacherDesk Subapp｜清单、受限 origin 与静态 UI 构建通过")
   } finally {

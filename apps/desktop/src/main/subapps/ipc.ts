@@ -1,4 +1,4 @@
-import { ipcMain, type IpcMainInvokeEvent } from "electron"
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
 import type { SubappCapabilityName, SubappInstallConfirmation } from "@pi/shared-types"
 
 import type { SubappPlatform } from "./platform.ts"
@@ -8,10 +8,12 @@ const channel = "pi:subapps:confirm-install"
 const listChannel = "pi:subapps:list-installations"
 const openUiChannel = "pi:subapps:open-ui"
 const closeUiChannel = "pi:subapps:close-ui"
+const closeActiveUiChannel = "pi:subapps:close-active-ui"
 const reloadUiChannel = "pi:subapps:reload-ui"
 const setSidebarCollapsedChannel = "pi:subapps:set-sidebar-collapsed"
 const disableChannel = "pi:subapps:disable"
 const enableChannel = "pi:subapps:enable"
+const uninstallChannel = "pi:subapps:uninstall"
 const revokeCapabilitiesChannel = "pi:subapps:revoke-capabilities"
 const diagnosticsChannel = "pi:subapps:list-diagnostics"
 const listJobsChannel = "pi:subapps:list-jobs"
@@ -48,6 +50,10 @@ export const registerSubappInstallIpc = (input: {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 关闭请求。")
     input.platform.closeUi(installationId)
   })
+  ipcMain.handle(closeActiveUiChannel, event => {
+    if (!input.isTrustedSender(event)) throw new Error("无效的 Subapp UI 关闭请求。")
+    input.platform.closeActiveUi()
+  })
   ipcMain.handle(reloadUiChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 刷新请求。")
     await input.platform.reloadUi(installationId)
@@ -63,6 +69,26 @@ export const registerSubappInstallIpc = (input: {
   ipcMain.handle(enableChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 启用请求。")
     await input.platform.enableInstallation(installationId)
+  })
+  ipcMain.handle(uninstallChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 卸载请求。")
+    const installation = await input.platform.installations.get(installationId)
+    if (installation === undefined) throw new Error("应用不存在。")
+    const host = BrowserWindow.fromWebContents(event.sender)
+    if (host === null) throw new Error("无法找到应用主窗口。")
+    const result = await dialog.showMessageBox(host, {
+      type: "warning",
+      title: "卸载应用",
+      message: `确定卸载 ${installation.packageId} v${installation.packageVersion}？`,
+      detail: "卸载将永久删除此应用的本地数据、后台任务和登录状态，无法恢复。",
+      buttons: ["取消", "确认卸载"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    })
+    if (result.response !== 1) return false
+    await input.platform.uninstallInstallation(installationId)
+    return true
   })
   ipcMain.handle(revokeCapabilitiesChannel, async (event, installationId: unknown, capabilities: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string" || !Array.isArray(capabilities) || !capabilities.every(value => typeof value === "string")) throw new Error("无效的 Subapp 权限撤销请求。")
@@ -86,10 +112,12 @@ export const registerSubappInstallIpc = (input: {
     ipcMain.removeHandler(listChannel)
     ipcMain.removeHandler(openUiChannel)
     ipcMain.removeHandler(closeUiChannel)
+    ipcMain.removeHandler(closeActiveUiChannel)
     ipcMain.removeHandler(reloadUiChannel)
     ipcMain.removeHandler(setSidebarCollapsedChannel)
     ipcMain.removeHandler(disableChannel)
     ipcMain.removeHandler(enableChannel)
+    ipcMain.removeHandler(uninstallChannel)
     ipcMain.removeHandler(revokeCapabilitiesChannel)
     ipcMain.removeHandler(diagnosticsChannel)
     ipcMain.removeHandler(listJobsChannel)

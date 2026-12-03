@@ -14,7 +14,7 @@ export class SubappPublisherRegistry {
 
   async list(): Promise<readonly SubappPublisherRecord[]> { return (await this.#read()).publishers }
   async activeTrust(requireSignature = true): Promise<SubappPackageTrustStore> {
-    const publishers = (await this.list()).filter(record => record.revokedAt === undefined).map(({ keyId, publicKeyPem }) => ({ keyId, publicKeyPem }))
+    const publishers = (await this.list()).filter(record => record.revokedAt === undefined).map(({ keyId, publicKeyPem, origin }) => ({ keyId, publicKeyPem, origin }))
     return new SubappPackageTrustStore({ publishers, requireSignature })
   }
   async add(publisher: SubappTrustedPublisher): Promise<void> {

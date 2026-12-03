@@ -24,6 +24,7 @@ import { registerSubappScheme } from "./subapps/electron-runtime-adapter.ts"
 import { registerSubappInstallIpc } from "./subapps/ipc.ts"
 import { SubappPlatform } from "./subapps/platform.ts"
 import { SubappPublisherRegistry } from "./subapps/publisher-registry.ts"
+import { SubappLocalSigning } from "./subapps/local-signing.ts"
 import { createSubappAuthoringExtension } from "./subapps/authoring-tool.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
@@ -191,7 +192,9 @@ if (!gotLock) {
         const activeRuntime = runtime!
         const activeWindow = mainWindow!
         // 生产环境默认拒绝 unsigned package；受信任 key 仅从 Host data dir 读取。
-        const packageTrust = await new SubappPublisherRegistry(activeRuntime.info.dataDir).activeTrust(app.isPackaged)
+        const publishers = new SubappPublisherRegistry(activeRuntime.info.dataDir)
+        const packageTrust = await publishers.activeTrust(app.isPackaged)
+        const localSigning = app.isPackaged ? new SubappLocalSigning(activeRuntime.info.dataDir, publishers) : undefined
         subappPlatform = await SubappPlatform.open({
           dataRoot: activeRuntime.info.dataDir,
           host: activeWindow,
@@ -203,6 +206,11 @@ if (!gotLock) {
           registry: activeRuntime.registry,
           hostVersion: activeRuntime.info.appVersion,
           packageTrust,
+          loadPackageTrust: async () => await publishers.activeTrust(app.isPackaged),
+          prepareLocalBuild: localSigning === undefined ? undefined : async () => {
+            const signer = await localSigning.signer()
+            return { sign: hash => signer.sign(hash), trust: await publishers.activeTrust(true) }
+          },
         })
         // 主 Agent 只能生成 installation candidate；安装 / grant 永远保留在主窗口的用户确认流程。
         activeRuntime.registry.install(createSubappAuthoringExtension({

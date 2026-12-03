@@ -107,7 +107,7 @@ export interface SubappInstallation {
   grant: SubappGrant
 }
 
-export type SubappPackageTrustStatus = "unsigned" | "trusted"
+export type SubappPackageTrustStatus = "unsigned" | "trusted" | "local"
 
 export interface SubappInstallCandidate {
   candidateId: string

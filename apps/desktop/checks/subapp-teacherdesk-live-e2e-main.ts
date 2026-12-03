@@ -13,7 +13,7 @@ import { SubappPlatform } from "../src/main/subapps/platform.ts"
 registerSubappScheme()
 
 const run = async (): Promise<void> => {
-  const timeout = setTimeout(() => { console.error("TeacherDesk Live E2E 超时"); app.exit(1) }, 30_000)
+  const timeout = setTimeout(() => { console.error("TeacherDesk Live E2E 超时"); app.exit(1) }, 45_000)
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-teacherdesk-live-"))
   let host: BrowserWindow | undefined
   let platform: SubappPlatform | undefined
@@ -42,6 +42,27 @@ const run = async (): Promise<void> => {
     assert.equal(Array.isArray(cookies), true)
     assert.equal(await ui.webContents.executeJavaScript("typeof window.piSubapp"), "undefined")
     console.log(`✓ TeacherDesk Live E2E｜顶层浏览器页面已加载：${new URL(currentUrl).origin}`)
+    // 登录页的扫码组件是独立跨域 iframe，必须验证它真正完成导航，不能只检查外层页面。
+    const qrDeadline = Date.now() + 20_000
+    let qrFrameLoaded = false
+    let qrGraphicLoaded = false
+    while (Date.now() < qrDeadline) {
+      const qrFrame = ui.webContents.mainFrame.framesInSubtree.find(frame => {
+        try { return new URL(frame.url).origin === "https://yach-work.zhiyinlou.com" }
+        catch { return false }
+      })
+      qrFrameLoaded = qrFrame !== undefined
+      if (qrFrame !== undefined) {
+        try {
+          qrGraphicLoaded = await qrFrame.executeJavaScript("Boolean(document.querySelector('canvas, img[src^=\"data:image\"]'))") as boolean
+        } catch { /* 导航仍在进行。 */ }
+      }
+      if (qrGraphicLoaded) break
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    assert.equal(qrFrameLoaded, true, "SSO 扫码 iframe 未加载")
+    assert.equal(qrGraphicLoaded, true, "SSO 扫码图像未显示")
+    console.log("✓ TeacherDesk Live E2E｜SSO 扫码图像已加载")
   } catch (error) {
     console.error("TeacherDesk Live E2E 失败", error)
     exitCode = 1

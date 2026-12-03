@@ -18,7 +18,7 @@ export interface SubappRuntimeFactory {
 
 /**
  * 管理 installation 生命周期，不允许 renderer 直接持有 Runtime 或自行修改 installation state。
- * 当前只依赖 Runtime Adapter；Electron UI / Service WebContents 会在下一节点填入该 Adapter。
+ * 只依赖 Runtime Adapter，Electron 细节留在适配器中。
  */
 export class SubappRuntimeManager {
   readonly #installations: SubappInstallationStore
@@ -46,8 +46,9 @@ export class SubappRuntimeManager {
 
     await this.#installations.transition(installationId, "starting")
     this.#status.set(installationId, { installationId, ui: "starting", service: "starting", updatedAt: Date.now() })
+    let runtime: SubappRuntimeHandle | undefined
     try {
-      const runtime = await this.#factory.create(installation)
+      runtime = await this.#factory.create(installation)
       await runtime.start()
       this.#active.set(installationId, runtime)
       await this.#installations.transition(installationId, "ready")
@@ -55,6 +56,8 @@ export class SubappRuntimeManager {
       this.#status.set(installationId, ready)
       return ready
     } catch (error) {
+      this.#active.delete(installationId)
+      await runtime?.stop().catch(() => {})
       await this.#installations.transition(installationId, "failed")
       const failed: SubappRuntimeStatus = {
         installationId,
@@ -134,8 +137,7 @@ export class SubappRuntimeManager {
     await Promise.all([...this.#active.entries()].map(async ([installationId, runtime]) => {
       this.#active.delete(installationId)
       await runtime.stop()
-      const installation = await this.#installations.get(installationId)
-      if (installation?.state === "ready") await this.#installations.transition(installationId, "disabled")
+      // 正常退出只停止进程，不代表用户停用；保留 ready 供下次启动恢复。
       this.#status.set(installationId, { installationId, ui: "stopped", service: "stopped", updatedAt: Date.now() })
       this.#onStopped?.(installationId)
     }))

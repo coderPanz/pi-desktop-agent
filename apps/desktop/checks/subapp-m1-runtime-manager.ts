@@ -46,7 +46,7 @@ const run = async (): Promise<void> => {
     await manager.stopAll()
     assert.equal(starts, 3)
     assert.equal(stops, 3)
-    assert.equal((await installations.get(installationId))?.state, "disabled")
+    assert.equal((await installations.get(installationId))?.state, "ready")
     console.log("✓ M1 Runtime Manager｜启动、失效 UI 重建、禁用与状态收敛通过")
   } finally {
     await rm(root, { recursive: true, force: true })

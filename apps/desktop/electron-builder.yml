@@ -1,6 +1,5 @@
 # 打包配置
-# main / preload / renderer 都由 esbuild 与 Vite 打包，运行时不需要 node_modules，
-# 所以显式排除它——避免把 pnpm 的符号链接结构塞进 asar
+# 主进程需要生产依赖；Subapp 构建 worker 还需要 esbuild 及其原生可执行文件。
 appId: com.piagent.desktop
 productName: Pi Agent Desktop
 
@@ -16,8 +15,12 @@ files:
   - node_modules/**/*
 
 asar: true
+# Subapp 构建 worker 在运行时调用 esbuild 的原生可执行文件。
+asarUnpack:
+  - "node_modules/@esbuild/**/*"
+  - "node_modules/esbuild/**/*"
 
-# 产物只含 dist，运行时不需要 node_modules，跳过依赖重建显著加快打包
+# 使用当前平台已安装的依赖，跳过重建以加快打包。
 npmRebuild: false
 
 mac:
