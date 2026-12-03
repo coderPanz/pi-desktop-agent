@@ -150,15 +150,29 @@ async function runDev(): Promise<void> {
   console.log(`[dev] renderer: ${url}`)
   let app = spawnApp(url)
 
-  // 重启 Electron。
+  // 合并连续构建，并等待旧进程完全退出后再启动，避免两个实例争用数据。
+  let restartTimer: ReturnType<typeof setTimeout> | undefined
   let restarting = false
+  let restartPending = false
+  let shuttingDown = false
   const restart = () => {
-    if (restarting) return
-    restarting = true
-    setTimeout(() => {
-      restarting = false
-      app.kill()
-      app = spawnApp(url)
+    if (shuttingDown) return
+    restartPending = true
+    if (restartTimer !== undefined) clearTimeout(restartTimer)
+    restartTimer = setTimeout(() => {
+      restartTimer = undefined
+      if (restarting || shuttingDown) return
+      restarting = true
+      restartPending = false
+      const previous = app
+      const done = () => {
+        restarting = false
+        if (shuttingDown) return
+        app = spawnApp(url)
+        if (restartPending) restart()
+      }
+      if (previous.exitCode !== null || previous.signalCode !== null) done()
+      else { previous.once("exit", done); previous.kill() }
     }, 150)
   }
 
@@ -186,6 +200,9 @@ async function runDev(): Promise<void> {
 
   // 统一收尾：释放两个 watch 上下文和 dev server，再杀掉 Electron，最后退出
   const shutdown = async () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    if (restartTimer !== undefined) clearTimeout(restartTimer)
     await mainCtx.dispose()
     await preloadCtx.dispose()
     await server.close()
