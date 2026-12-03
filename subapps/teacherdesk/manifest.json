@@ -2,20 +2,20 @@
   "formatVersion": 1,
   "apiVersion": 1,
   "packageId": "teacherdesk",
-  "packageVersion": "1.0.2",
+  "packageVersion": "1.0.3",
   "name": "TeacherDesk",
   "description": "在 WorkPi 内打开教师工作台的我的班级页面。外部站点使用独立登录会话。",
   "ui": { "entry": "ui/index.html" },
   "service": { "entry": "service/index.js" },
-  "embedOrigins": ["https://teacherdesk-test.wen-su.com"],
+  "embedOrigins": ["https://teacherdesk-test.wen-su.com", "https://yach-work.zhiyinlou.com"],
   "embedRedirectOrigins": ["https://sso.100tal.com"],
   "externalUi": { "url": "https://teacherdesk-test.wen-su.com/teacherdesktest#/myClass" },
   "capabilities": [
     {
       "name": "external.embed",
       "required": true,
-      "reason": "仅在子应用内直接打开 TeacherDesk 测试环境；不会获得 WorkPi 主窗口的登录态或子应用 SDK。",
-      "scopes": ["origin:https://teacherdesk-test.wen-su.com", "redirect:https://sso.100tal.com"]
+      "reason": "打开 TeacherDesk 测试环境并加载知音楼扫码登录组件；使用独立登录态，不提供子应用 SDK。",
+      "scopes": ["origin:https://teacherdesk-test.wen-su.com", "origin:https://yach-work.zhiyinlou.com", "redirect:https://sso.100tal.com"]
     }
   ]
 }
