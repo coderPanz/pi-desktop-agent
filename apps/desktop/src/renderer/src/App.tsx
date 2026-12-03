@@ -164,7 +164,7 @@ export function App() {
         />
       ) : null}
 
-      {subapps.installCandidateId === null ? null : <SubappInstallDialog candidateId={subapps.installCandidateId} onInstalled={subapps.refresh} onClose={subapps.closeInstallDialog} />}
+      {subapps.installCandidateId === null ? null : <SubappInstallDialog key={subapps.installCandidateId} candidateId={subapps.installCandidateId} onInstalled={subapps.refresh} onClose={() => subapps.closeInstallDialog(subapps.installCandidateId!)} />}
 
       <HostFailureBanner status={host.status} restarting={busyAction === "重启"} onRestart={() => {
         void run("重启", host.restart)
@@ -368,6 +368,9 @@ export function App() {
               installations={subapps.installations}
               jobs={subapps.jobs}
               diagnostics={subapps.diagnostics}
+              canRotateSigning={subapps.canRotateSigning}
+              rotatingSigning={subapps.rotatingSigning}
+              signingNotice={subapps.signingNotice}
               onReturnToConversation={subapps.returnToConversation}
               onStartConversation={subapps.returnToConversation}
               onRefresh={subapps.refresh}
@@ -377,6 +380,7 @@ export function App() {
               onToggleInstallation={subapps.toggleApp}
               onRevokeCapability={subapps.revokeCapability}
               onCancelJob={subapps.cancelJob}
+              onRotateSigning={subapps.rotateSigning}
             />
           ) : <>
           <div className="pi-titlebar flex h-14 shrink-0 items-center gap-2 border-b border-divider px-6">

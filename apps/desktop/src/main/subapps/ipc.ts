@@ -1,10 +1,13 @@
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
-import type { SubappCapabilityName, SubappInstallConfirmation } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappInstallConfirmation, SubappUpgradeConfirmation } from "@pi/shared-types"
 
 import type { SubappPlatform } from "./platform.ts"
 
 const reviewChannel = "pi:subapps:get-install-review"
 const channel = "pi:subapps:confirm-install"
+const upgradeChannel = "pi:subapps:confirm-upgrade"
+const canRotateChannel = "pi:subapps:can-rotate-local-signing"
+const rotateChannel = "pi:subapps:rotate-local-signing"
 const listChannel = "pi:subapps:list-installations"
 const openUiChannel = "pi:subapps:open-ui"
 const closeUiChannel = "pi:subapps:close-ui"
@@ -24,6 +27,7 @@ export const registerSubappInstallIpc = (input: {
   platform: SubappPlatform
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean
 }): (() => void) => {
+  let rotating = false
   ipcMain.handle(reviewChannel, (event, candidateId: unknown) => {
     if (!input.isTrustedSender(event)) throw new Error("不受信任的安装候选读取调用方。")
     if (typeof candidateId !== "string") throw new Error("安装候选 ID 无效。")
@@ -37,6 +41,32 @@ export const registerSubappInstallIpc = (input: {
       grantedCapabilities: request.grantedCapabilities,
       trustedSenderId: event.sender.id,
     })
+  })
+  ipcMain.handle(upgradeChannel, async (event, request: unknown) => {
+    if (!input.isTrustedSender(event)) throw new Error("不受信任的升级确认调用方。")
+    if (!isUpgradeConfirmation(request)) throw new Error("升级确认参数无效。")
+    return await input.platform.confirmUpgrade({ ...request, trustedSenderId: event.sender.id })
+  })
+  ipcMain.handle(canRotateChannel, event => {
+    if (!input.isTrustedSender(event)) throw new Error("不受信任的签名密钥查询调用方。")
+    return input.platform.canRotateLocalSigning()
+  })
+  ipcMain.handle(rotateChannel, async event => {
+    if (!input.isTrustedSender(event)) throw new Error("不受信任的签名密钥轮换调用方。")
+    if (!input.platform.canRotateLocalSigning() || rotating) throw new Error("签名密钥轮换不可用或正在进行。")
+    const host = BrowserWindow.fromWebContents(event.sender)
+    if (host === null) throw new Error("无法找到应用主窗口。")
+    rotating = true
+    try {
+      const result = await dialog.showMessageBox(host, {
+        type: "warning", title: "轮换本机签名密钥", message: "为之后构建的应用使用新的本机签名密钥？",
+        detail: "已有应用仍使用原签名并可继续验证，旧公钥仍受信任；这不会撤销已泄露的密钥。相同版本的现有应用包不可覆盖，重新构建时需要增加版本号。",
+        buttons: ["取消", "轮换密钥"], defaultId: 0, cancelId: 0, noLink: true,
+      })
+      if (result.response !== 1) return false
+      await input.platform.rotateLocalSigning()
+      return true
+    } finally { rotating = false }
   })
   ipcMain.handle(listChannel, async event => {
     if (!input.isTrustedSender(event)) throw new Error("不受信任的 Subapp 列表调用方。")
@@ -68,7 +98,26 @@ export const registerSubappInstallIpc = (input: {
   })
   ipcMain.handle(enableChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 启用请求。")
-    await input.platform.enableInstallation(installationId)
+    const installation = await input.platform.installations.get(installationId)
+    if (installation === undefined) throw new Error("应用不存在。")
+    if (installation.recovery !== undefined) {
+      if (!installation.recovery.retryAllowed) throw new Error(installation.recovery.message)
+      const host = BrowserWindow.fromWebContents(event.sender)
+      if (host === null) throw new Error("无法找到应用主窗口。")
+      const result = await dialog.showMessageBox(host, {
+        type: "warning",
+        title: "重试中断的应用升级",
+        message: `重试 ${installation.packageId} v${installation.packageVersion}？`,
+        detail: installation.recovery.message,
+        buttons: ["取消", "重试当前版本"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      })
+      if (result.response !== 1) return false
+      await input.platform.enableInstallation(installationId, { packageVersion: installation.packageVersion, packageHash: installation.packageHash, updatedAt: installation.updatedAt })
+    } else await input.platform.enableInstallation(installationId)
+    return true
   })
   ipcMain.handle(uninstallChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp 卸载请求。")
@@ -109,6 +158,9 @@ export const registerSubappInstallIpc = (input: {
   return () => {
     ipcMain.removeHandler(reviewChannel)
     ipcMain.removeHandler(channel)
+    ipcMain.removeHandler(upgradeChannel)
+    ipcMain.removeHandler(canRotateChannel)
+    ipcMain.removeHandler(rotateChannel)
     ipcMain.removeHandler(listChannel)
     ipcMain.removeHandler(openUiChannel)
     ipcMain.removeHandler(closeUiChannel)
@@ -130,3 +182,8 @@ const isConfirmation = (value: unknown): value is SubappInstallConfirmation =>
   && typeof (value as { candidateId?: unknown }).candidateId === "string"
   && Array.isArray((value as { grantedCapabilities?: unknown }).grantedCapabilities)
   && (value as { grantedCapabilities: unknown[] }).grantedCapabilities.every(capability => typeof capability === "string")
+
+const isUpgradeConfirmation = (value: unknown): value is SubappUpgradeConfirmation =>
+  isConfirmation(value)
+  && typeof (value as Partial<SubappUpgradeConfirmation>).installationId === "string"
+  && typeof (value as Partial<SubappUpgradeConfirmation>).reviewToken === "string"

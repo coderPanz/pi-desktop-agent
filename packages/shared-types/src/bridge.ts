@@ -12,7 +12,7 @@
  */
 import type { IpcChannel, IpcRequest, IpcResult } from "./ipc.ts"
 import type { PushChannel, PushMap } from "./push.ts"
-import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallConfirmation, SubappInstallReview, SubappInstallation, SubappJobSummary } from "./subapps.ts"
+import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallConfirmation, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappUpgradeConfirmation } from "./subapps.ts"
 
 /**
  * 一条命令：成功带值，失败带码。
@@ -40,6 +40,9 @@ export type SubappHostBridge = {
   /** 安装确认使用固定 IPC；不暴露通用的 Subapp IPC channel。 */
   readonly getInstallReview: (candidateId: string) => Promise<SubappInstallReview>
   readonly confirmInstall: (request: SubappInstallConfirmation) => Promise<SubappInstallation>
+  readonly confirmUpgrade: (request: SubappUpgradeConfirmation) => Promise<SubappInstallation>
+  readonly canRotateLocalSigning: () => Promise<boolean>
+  readonly rotateLocalSigning: () => Promise<boolean>
   readonly listInstallations: () => Promise<readonly SubappInstallation[]>
   readonly openUi: (installationId: string) => Promise<void>
   readonly closeUi: (installationId: string) => Promise<void>
@@ -48,7 +51,7 @@ export type SubappHostBridge = {
   /** Host 侧栏布局变化后，同步可见 Subapp UI 的工作区边界。 */
   readonly setWorkspaceSidebarCollapsed: (collapsed: boolean) => Promise<void>
   readonly disableInstallation: (installationId: string) => Promise<void>
-  readonly enableInstallation: (installationId: string) => Promise<void>
+  readonly enableInstallation: (installationId: string) => Promise<boolean>
   readonly uninstallInstallation: (installationId: string) => Promise<boolean>
   readonly revokeCapabilities: (installationId: string, capabilities: readonly SubappCapabilityName[]) => Promise<SubappInstallation>
   readonly listDiagnostics: (kind: SubappDiagnosticKind, installationId?: string) => Promise<readonly SubappDiagnosticEvent[]>

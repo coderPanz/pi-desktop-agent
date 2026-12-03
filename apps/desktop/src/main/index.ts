@@ -216,13 +216,18 @@ if (!gotLock) {
             const signer = await localSigning.signer()
             return { sign: hash => signer.sign(hash), trust: await publishers.activeTrust(true) }
           },
+          rotateLocalSigning: localSigning === undefined ? undefined : async () => await localSigning.rotate(),
         })
         // 主 Agent 只能生成 installation candidate；安装 / grant 永远保留在主窗口的用户确认流程。
         activeRuntime.registry.install(createSubappAuthoringExtension({
           platform: subappPlatform,
           workspaceRoot: activeRuntime.paths.workspace,
           trustedSenderId: () => mainWindow?.webContents.id ?? -1,
-          onCandidate: candidateId => mainWindow?.webContents.send("pi:subapps:install-candidate", candidateId),
+          onCandidate: candidateId => {
+            // 原生子应用视图会覆盖 DOM 弹窗；先收起它再展示权限审核。
+            subappPlatform?.closeActiveUi()
+            mainWindow?.webContents.send("pi:subapps:install-candidate", candidateId)
+          },
         }))
         // 先注册全部 handler，再恢复运行时；页面不会赶在 handler 注册完成前发请求。
         unregisterSubappIpc = registerSubappInstallIpc({ platform: subappPlatform, isTrustedSender })

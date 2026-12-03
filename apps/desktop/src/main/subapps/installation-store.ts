@@ -10,12 +10,13 @@ const installationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 
 export interface StoredInstallation extends SubappInstallation {
   rollback?: { packageVersion: string; packageHash: string; grant?: SubappGrant }
+  upgrade?: { phase: "stopping" | "prepared" | "starting" | "recovery"; wasReady: boolean; schemaVersion: number; storageMarkerVersion: number }
 }
 
 const transitions: Readonly<Record<SubappInstallationState, readonly SubappInstallationState[]>> = {
   candidate: ["confirmed"],
   confirmed: ["installed"],
-  installed: ["starting", "disabled", "removing"],
+  installed: ["starting", "failed", "disabled", "removing"],
   starting: ["ready", "failed", "disabled"],
   ready: ["disabled", "failed", "upgrading", "removing"],
   disabled: ["starting", "failed", "upgrading", "removing"],
@@ -97,15 +98,31 @@ export class SubappInstallationStore {
     return next
   }
 
-  async beginUpgrade(installationId: string, next: { packageVersion: string; packageHash: string }, now: number = Date.now()): Promise<StoredInstallation> {
+  /** 在停止旧 Runtime 之前记录意图，重启后可以恢复原来的运行状态。 */
+  async prepareUpgrade(installationId: string, schemaVersion: number, storageMarkerVersion: number, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if ((current.state !== "ready" && current.state !== "disabled") || current.upgrade !== undefined || !Number.isInteger(schemaVersion) || schemaVersion < 0
+      || !Number.isInteger(storageMarkerVersion) || storageMarkerVersion < 0 || storageMarkerVersion > schemaVersion)
+      throw new SubappPackageError("当前 installation 不允许开始升级。")
+    const prepared: StoredInstallation = { ...current, upgrade: { phase: "stopping", wasReady: current.state === "ready", schemaVersion, storageMarkerVersion }, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), prepared)
+    return prepared
+  }
+
+  async beginUpgrade(installationId: string, next: { packageVersion: string; packageHash: string; grant?: SubappGrant }, now: number = Date.now()): Promise<StoredInstallation> {
     const current = await this.#required(installationId)
     if (!transitions[current.state].includes("upgrading")) throw new SubappPackageError("当前 installation 不允许升级。")
+    if (current.upgrade !== undefined && current.upgrade.phase !== "stopping") throw new SubappPackageError("Subapp 升级状态无效。")
+    const grant = next.grant ?? { ...current.grant, packageVersion: next.packageVersion }
+    if (grant.installationId !== installationId || grant.packageId !== current.packageId || grant.packageVersion !== next.packageVersion)
+      throw new SubappPackageError("升级 grant 与目标 package 不一致。")
     const upgraded: StoredInstallation = {
       ...current,
       packageVersion: next.packageVersion,
       packageHash: next.packageHash,
       rollback: { packageVersion: current.packageVersion, packageHash: current.packageHash, grant: current.grant },
-      grant: { ...current.grant, packageVersion: next.packageVersion },
+      grant,
+      ...(current.upgrade === undefined ? {} : { upgrade: { ...current.upgrade, phase: "prepared" } }),
       state: "upgrading",
       updatedAt: now,
     }
@@ -113,7 +130,7 @@ export class SubappInstallationStore {
     return upgraded
   }
 
-  async rollback(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
+  async rollback(installationId: string, now: number = Date.now(), state: "ready" | "disabled" = "ready"): Promise<StoredInstallation> {
     const current = await this.#required(installationId)
     if (current.rollback === undefined || (current.state !== "upgrading" && current.state !== "failed" && current.state !== "disabled"))
       throw new SubappPackageError("当前 installation 没有可用的回滚版本。")
@@ -122,12 +139,67 @@ export class SubappInstallationStore {
       packageVersion: current.rollback.packageVersion,
       packageHash: current.rollback.packageHash,
       rollback: undefined,
+      upgrade: undefined,
+      recovery: undefined,
       grant: current.rollback.grant ?? { ...current.grant, packageVersion: current.rollback.packageVersion },
-      state: "ready",
+      state,
       updatedAt: now,
     }
     await writeAtomic(this.#metadataFile(installationId), restored)
     return restored
+  }
+
+  /** 仅适用于新 package 尚未切换的 stopping 阶段。 */
+  async cancelPreparedUpgrade(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (current.upgrade?.phase !== "stopping") throw new SubappPackageError("当前升级不能直接取消。")
+    const restored: StoredInstallation = { ...current, state: "disabled", upgrade: undefined, recovery: undefined, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), restored)
+    return restored
+  }
+
+  /** 必须在启动新代码之前持久化；此后不能假定旧代码可读取当前数据。 */
+  async startUpgrade(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (current.upgrade === undefined || !["prepared", "recovery"].includes(current.upgrade.phase) || (current.state !== "disabled" && current.state !== "failed"))
+      throw new SubappPackageError("当前升级不能启动。")
+    if (current.upgrade.phase === "recovery" && current.recovery?.retryAllowed !== true) throw new SubappPackageError("当前升级需要先修复数据或安装包。")
+    const starting: StoredInstallation = { ...current, upgrade: { ...current.upgrade, phase: "starting" }, recovery: undefined, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), starting)
+    return starting
+  }
+
+  async finishUpgrade(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (current.upgrade?.phase !== "starting" || current.state !== "ready") throw new SubappPackageError("当前升级尚未成功启动。")
+    const completed: StoredInstallation = { ...current, upgrade: undefined, rollback: undefined, recovery: undefined, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), completed)
+    return completed
+  }
+
+  async requireUpgradeRecovery(installationId: string, retryAllowed: boolean, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (current.upgrade === undefined || current.state !== "failed") throw new SubappPackageError("当前 installation 不能进入升级恢复状态。")
+    const message = retryAllowed
+      ? "升级中断，新版本可能已修改数据。数据没有回滚；可检查数据后重试当前版本。"
+      : "升级中断，无法确认安装包或数据兼容性。请先恢复或修复应用数据。"
+    const failed: StoredInstallation = { ...current, upgrade: { ...current.upgrade, phase: "recovery" }, recovery: { kind: "upgrade", message, retryAllowed }, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), failed)
+    return failed
+  }
+
+  /** 旧版本没有记录执行阶段，不能判断新代码是否已经修改数据。 */
+  async requireLegacyUpgradeRecovery(installationId: string, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    if (current.state !== "upgrading" || current.upgrade !== undefined) throw new SubappPackageError("当前 installation 不是旧版升级状态。")
+    const failed: StoredInstallation = {
+      ...current,
+      state: "failed",
+      recovery: { kind: "upgrade", retryAllowed: false, message: "旧版升级中断，无法确定新版本是否已修改数据。请先备份并检查应用数据与安装包。" },
+      updatedAt: now,
+    }
+    await writeAtomic(this.#metadataFile(installationId), failed)
+    return failed
   }
 
   async removeMetadata(installationId: string): Promise<void> {

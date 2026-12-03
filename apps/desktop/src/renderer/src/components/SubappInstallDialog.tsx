@@ -1,27 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef } from "react"
 import { createPortal } from "react-dom"
 
-import type { SubappCapabilityName, SubappInstallReview } from "@pi/shared-types"
-
+import { useSubappInstallReview } from "../hooks/useSubappInstallReview.ts"
 import { Icon } from "./Icon.tsx"
 
 type Props = { candidateId: string; onClose: () => void; onInstalled?: () => void }
 
 export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props) {
-  const [review, setReview] = useState<SubappInstallReview>()
-  const [grants, setGrants] = useState<ReadonlySet<SubappCapabilityName>>(new Set())
-  const [error, setError] = useState<string>()
-  const [busy, setBusy] = useState(false)
-  const bridge = window.pi?.subapps
+  const { review, target, targetId, grants, error, busy, selectTarget, toggleGrant, confirm, reload } = useSubappInstallReview(candidateId)
   const cancelButton = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    if (bridge === undefined) { setError("安装确认桥不可用。"); return }
-    void bridge.getInstallReview(candidateId).then(value => {
-      setReview(value)
-      setGrants(new Set(value.manifest.capabilities.filter(item => item.required).map(item => item.name)))
-    }).catch(reason => setError(reason instanceof Error ? reason.message : String(reason)))
-  }, [bridge, candidateId])
 
   useEffect(() => {
     cancelButton.current?.focus()
@@ -32,17 +19,11 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
     return () => document.removeEventListener("keydown", onKeyDown)
   }, [busy, onClose])
 
-  const expires = useMemo(() => review === undefined ? "" : new Date(review.expiresAt).toLocaleString(), [review])
-  const confirm = async (): Promise<void> => {
-    setBusy(true); setError(undefined)
-    try {
-      if (bridge === undefined) throw new Error("安装确认桥不可用。")
-      await bridge.confirmInstall({ candidateId, grantedCapabilities: [...grants] })
-      onInstalled?.()
-      onClose()
-    }
-    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)) }
-    finally { setBusy(false) }
+  const expires = review === undefined ? "" : new Date(review.expiresAt).toLocaleString()
+  const submit = async (): Promise<void> => {
+    const succeeded = await confirm()
+    onInstalled?.()
+    if (succeeded) onClose()
   }
 
   return createPortal(
@@ -66,7 +47,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
             <Icon name="shield" className="size-[18px]" />
           </span>
           <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-medium tracking-wide text-accent">安装子应用</p>
+            <p className="text-[11px] font-medium tracking-wide text-accent">{target === undefined ? "安装子应用" : "升级子应用"}</p>
             <h2 id="subapp-install-title" className="mt-1 truncate text-[17px] font-semibold tracking-tight">
               {review?.manifest.name ?? "读取安装信息…"}
             </h2>
@@ -112,6 +93,33 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 )}
               </dl>
 
+              {review.upgradeTargets.length === 0 ? null : (
+                <fieldset className="mt-4 rounded-lg border border-control-border px-3 py-2 text-[12px] text-primary" disabled={busy}>
+                  <legend className="px-1 text-secondary">安装方式</legend>
+                  <label className="flex cursor-pointer items-center gap-2 py-1">
+                    <input type="radio" name="subapp-install-target" checked={targetId === ""} onChange={() => selectTarget("")} />
+                    安装为新应用
+                  </label>
+                    {review.upgradeTargets.map(item => (
+                      <label key={item.installation.installationId} className="flex cursor-pointer items-center gap-2 py-1">
+                        <input type="radio" name="subapp-install-target" checked={targetId === item.installation.installationId} onChange={() => selectTarget(item.installation.installationId)} />
+                        升级 v{item.installation.packageVersion}（{item.installation.installationId.slice(0, 8)}）
+                      </label>
+                    ))}
+                </fieldset>
+              )}
+              {target === undefined ? null : (
+                <div className="mt-4 rounded-xl border border-divider bg-subtle/60 px-4 py-3 text-[11px] leading-5 text-secondary">
+                  <p className="font-semibold text-primary">当前已授予的权限</p>
+                  {target.installation.grant.capabilities.length === 0 ? <p>无</p> : target.installation.grant.capabilities.map(name => (
+                    <p key={name} className="break-all font-mono">{name}{(() => {
+                      const scopes = target.installation.grant.scopedCapabilities.find(item => item.name === name)?.scopes ?? []
+                      return scopes.length === 0 ? "" : `：${scopes.join("、")}`
+                    })()}</p>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-5 flex items-end justify-between gap-3">
                 <div>
                   <h3 className="text-[13px] font-semibold">请求的能力</h3>
@@ -121,7 +129,10 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
               </div>
 
               <div className="mt-3 space-y-2">
-                {review.manifest.capabilities.map(capability => (
+                {review.manifest.capabilities.map(capability => {
+                  const previous = target?.installation.grant.scopedCapabilities.find(item => item.name === capability.name)?.scopes ?? []
+                  const added = target !== undefined && (!target.installation.grant.capabilities.includes(capability.name) || (capability.scopes ?? []).some(scope => !previous.includes(scope)))
+                  return (
                   <label
                     key={capability.name}
                     className="flex cursor-pointer items-start gap-3 rounded-xl border border-control-border bg-canvas px-3.5 py-3 has-[:disabled]:cursor-default"
@@ -131,12 +142,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                       className="mt-0.5 size-4 shrink-0 accent-[var(--pi-accent)]"
                       checked={grants.has(capability.name)}
                       disabled={capability.required || busy}
-                      onChange={() => setGrants(current => {
-                        const next = new Set(current)
-                        if (next.has(capability.name)) next.delete(capability.name)
-                        else next.add(capability.name)
-                        return next
-                      })}
+                      onChange={() => toggleGrant(capability.name)}
                     />
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-2">
@@ -144,16 +150,17 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                         <span className={`rounded px-1.5 py-0.5 text-[10px] ${capability.required ? "bg-accent/8 text-accent" : "bg-subtle text-tertiary"}`}>
                           {capability.required ? "必需" : "可选"}
                         </span>
+                        {added ? <span className="rounded bg-danger-soft px-1.5 py-0.5 text-[10px] text-danger">新增或扩大</span> : null}
                       </span>
                       <small className="mt-1 block text-[11px] leading-5 text-secondary">{capability.reason}</small>
-                      {capability.name === "external.embed" && capability.scopes !== undefined ? (
-                        <code className="mt-1 block break-all rounded bg-subtle px-2 py-1 text-[10px] leading-4 text-tertiary">
-                          {capability.scopes.map(scope => scope.replace(/^origin:/, "")).join("\n")}
+                      {capability.scopes !== undefined && capability.scopes.length > 0 ? (
+                        <code className="mt-1 block whitespace-pre-wrap break-all rounded bg-subtle px-2 py-1 text-[10px] leading-4 text-tertiary">
+                          {capability.scopes.join("\n")}
                         </code>
                       ) : null}
                     </span>
                   </label>
-                ))}
+                )})}
               </div>
             </>
           )}
@@ -161,6 +168,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
           {error === undefined ? null : (
             <p role="alert" className="mt-4 rounded-xl border border-danger/15 bg-danger-soft px-3.5 py-2.5 text-[12px] leading-5 text-danger">
               {error}
+              <button type="button" className="ml-2 underline" disabled={busy} onClick={reload}>重新读取审核信息</button>
             </p>
           )}
         </div>
@@ -178,10 +186,10 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
           <button
             type="button"
             className="rounded-lg bg-accent px-4 py-2 text-[12px] font-medium text-white hover:bg-accent-hover active:bg-accent-active disabled:opacity-50"
-            disabled={review === undefined || busy || error !== undefined}
-            onClick={() => void confirm()}
+            disabled={review === undefined || busy}
+            onClick={() => void submit()}
           >
-            {busy ? "正在安装…" : "确认安装"}
+            {busy ? (target === undefined ? "正在安装…" : "正在升级…") : (target === undefined ? "确认安装" : "确认升级并授权")}
           </button>
         </footer>
       </section>

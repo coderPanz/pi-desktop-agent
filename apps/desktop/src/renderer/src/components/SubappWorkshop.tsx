@@ -6,6 +6,9 @@ export function SubappWorkshop(props: {
   readonly installations: readonly SubappInstallation[] | undefined
   readonly jobs: readonly SubappJobSummary[] | undefined
   readonly diagnostics: readonly SubappDiagnosticEvent[] | undefined
+  readonly canRotateSigning: boolean
+  readonly rotatingSigning: boolean
+  readonly signingNotice: string | undefined
   readonly onReturnToConversation: () => void
   readonly onStartConversation: () => void
   readonly onRefresh: () => void
@@ -15,6 +18,7 @@ export function SubappWorkshop(props: {
   readonly onToggleInstallation: (installation: SubappInstallation) => void
   readonly onRevokeCapability: (installationId: string, capability: SubappCapabilityName) => void
   readonly onCancelJob: (jobId: string) => void
+  readonly onRotateSigning: () => void
 }) {
   const installationCount = props.installations?.length ?? 0
 
@@ -90,12 +94,13 @@ export function SubappWorkshop(props: {
                       </button>
                       <button
                         className="rounded border border-control-border px-2 py-1 text-[11px] text-secondary hover:bg-subtle hover:text-primary disabled:cursor-not-allowed disabled:opacity-50"
-                        disabled={installation.state !== "ready" && installation.state !== "disabled"}
+                        disabled={(installation.state !== "ready" && installation.state !== "disabled" && installation.state !== "failed") || installation.recovery?.retryAllowed === false}
                         onClick={() => props.onToggleInstallation(installation)}
                       >
-                        {installation.state === "disabled" ? "启用" : "停用"}
+                        {installation.recovery !== undefined ? "重试升级" : installation.state === "disabled" || installation.state === "failed" ? "启用" : "停用"}
                       </button>
                     </div>
+                    {installation.recovery === undefined ? null : <p className="mt-2 text-[11px] leading-5 text-danger">{installation.recovery.message}</p>}
                     {installation.grant.capabilities.length === 0 ? null : (
                       <div className="mt-2 flex flex-wrap gap-1">
                         {installation.grant.capabilities.map((capability) => (
@@ -116,6 +121,15 @@ export function SubappWorkshop(props: {
             </section>
 
             <div className="grid gap-4">
+              {!props.canRotateSigning ? null : (
+                <section className="rounded-2xl border border-divider bg-surface p-5 shadow-control">
+                  <div className="flex items-center justify-between gap-3">
+                    <div><h3 className="font-medium">本机签名</h3><p className="mt-1 text-[11px] text-tertiary">更换未来构建使用的签名密钥。</p></div>
+                    <button className="text-[11px] text-accent hover:underline disabled:opacity-50" disabled={props.rotatingSigning} onClick={props.onRotateSigning}>{props.rotatingSigning ? "正在轮换…" : "轮换密钥"}</button>
+                  </div>
+                  {props.signingNotice === undefined ? null : <p role="status" className="mt-3 text-[11px] text-secondary">{props.signingNotice}</p>}
+                </section>
+              )}
               <section className="rounded-2xl border border-divider bg-surface p-5 shadow-control">
                 <div className="flex items-center justify-between gap-3">
                   <div><h3 className="font-medium">后台任务</h3><p className="mt-1 text-[11px] text-tertiary">查看和管理应用的后台任务。</p></div>

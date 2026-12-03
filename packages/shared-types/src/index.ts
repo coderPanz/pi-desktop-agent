@@ -100,5 +100,7 @@ export type {
   SubappSdkRequest,
   SubappInstallReview,
   SubappInstallConfirmation,
+  SubappUpgradeTarget,
+  SubappUpgradeConfirmation,
   SubappRuntimeStatus,
 } from "./subapps.ts"

@@ -5,6 +5,7 @@ import type { SubappCapabilityName, SubappDiagnosticEvent, SubappInstallation, S
 export function useSubapps(hostLoaded: boolean, onError: (message: string) => void) {
   const uiGeneration = useRef(0)
   const refreshGeneration = useRef(0)
+  const candidateRef = useRef(new URLSearchParams(window.location.search).get("subappInstall"))
   const [installations, setInstallations] = useState<readonly SubappInstallation[]>()
   const [workshopOpen, setWorkshopOpen] = useState(false)
   const [expanded, setExpanded] = useState(true)
@@ -12,7 +13,10 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
   const [uninstallingId, setUninstallingId] = useState<string>()
   const [diagnostics, setDiagnostics] = useState<readonly SubappDiagnosticEvent[]>()
   const [jobs, setJobs] = useState<readonly SubappJobSummary[]>()
-  const [installCandidateId, setInstallCandidateId] = useState(() => new URLSearchParams(window.location.search).get("subappInstall"))
+  const [canRotateSigning, setCanRotateSigning] = useState(false)
+  const [rotatingSigning, setRotatingSigning] = useState(false)
+  const [signingNotice, setSigningNotice] = useState<string>()
+  const [installCandidateId, setInstallCandidateId] = useState(candidateRef.current)
 
   const refresh = useCallback((): void => {
     const bridge = window.pi?.subapps
@@ -31,11 +35,23 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     // renderer 重载时不能留下无法被新界面识别的原生视图。
     void window.pi?.subapps.closeActiveUi().catch(() => {})
   }, [])
-  useEffect(() => window.pi?.subapps.onInstallCandidate(setInstallCandidateId), [])
+  useEffect(() => window.pi?.subapps.onInstallCandidate(candidateId => {
+    uiGeneration.current += 1
+    setActiveId(undefined)
+    candidateRef.current = candidateId
+    setInstallCandidateId(candidateId)
+  }), [])
   useEffect(() => window.pi?.subapps.onUiClosed(id => setActiveId(current => current === id ? undefined : current)), [])
   useEffect(() => {
     if (hostLoaded) refresh()
   }, [hostLoaded, refresh])
+  useEffect(() => {
+    if (!hostLoaded) return
+    let active = true
+    void window.pi?.subapps.canRotateLocalSigning().then(value => { if (active) setCanRotateSigning(value) })
+      .catch(error => { if (active) onError(error instanceof Error ? error.message : "无法读取签名密钥状态。") })
+    return () => { active = false }
+  }, [hostLoaded, onError])
 
   const closeActive = (): void => {
     uiGeneration.current += 1
@@ -53,7 +69,7 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     }
     const generation = ++uiGeneration.current
     void (async () => {
-      if (installation.state !== "ready") await bridge.enableInstallation(installation.installationId)
+      if (installation.state !== "ready" && !await bridge.enableInstallation(installation.installationId)) return
       if (generation !== uiGeneration.current) return
       await bridge.openUi(installation.installationId)
       if (generation !== uiGeneration.current) return
@@ -102,7 +118,7 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     void action.then(() => {
       if (installation.state !== "disabled" && installation.state !== "failed") setActiveId(current => current === installation.installationId ? undefined : current)
       refresh()
-    }).catch(error => onError(error instanceof Error ? error.message : "无法更新子应用状态。"))
+    }).catch(error => { onError(error instanceof Error ? error.message : "无法更新子应用状态。"); refresh() })
   }
   const revokeCapability = (id: string, capability: SubappCapabilityName): void => {
     if (!window.confirm(`撤销 ${capability} 后将停止该子应用。是否继续？`)) return
@@ -115,12 +131,24 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     if (!window.confirm("取消该后台任务？")) return
     void window.pi?.subapps.cancelJob(id).then(loadJobs).catch(error => onError(error instanceof Error ? error.message : "无法取消子应用 Job。"))
   }
-  const closeInstallDialog = (): void => {
+  const rotateSigning = (): void => {
+    const bridge = window.pi?.subapps
+    if (bridge === undefined || rotatingSigning) return
+    setRotatingSigning(true)
+    setSigningNotice(undefined)
+    void bridge.rotateLocalSigning().then(rotated => {
+      if (rotated) setSigningNotice("密钥已轮换。已有应用的签名仍可验证。")
+    }).catch(error => onError(error instanceof Error ? error.message : "无法轮换签名密钥。"))
+      .finally(() => setRotatingSigning(false))
+  }
+  const closeInstallDialog = (candidateId: string): void => {
+    if (candidateRef.current !== candidateId) return
+    candidateRef.current = null
     const url = new URL(window.location.href)
     url.searchParams.delete("subappInstall")
     window.history.replaceState({}, "", url)
     setInstallCandidateId(null)
   }
 
-  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, installCandidateId, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, closeInstallDialog }
+  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, installCandidateId, canRotateSigning, rotatingSigning, signingNotice, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, closeInstallDialog, rotateSigning }
 }

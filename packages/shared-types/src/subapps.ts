@@ -113,6 +113,8 @@ export interface SubappInstallation {
   createdAt: number
   updatedAt: number
   grant: SubappGrant
+  /** 升级已中断，必须由用户明确选择后才能尝试继续当前版本。 */
+  recovery?: { kind: "upgrade"; message: string; retryAllowed: boolean }
 }
 
 export type SubappPackageTrustStatus = "unsigned" | "trusted" | "local"
@@ -180,11 +182,23 @@ export interface SubappInstallReview {
   trust: { status: SubappPackageTrustStatus; publisherKeyId?: string }
   expiresAt: number
   manifest: SubappPackageManifest
+  upgradeTargets: readonly SubappUpgradeTarget[]
+}
+
+export interface SubappUpgradeTarget {
+  installation: SubappInstallation
+  /** Host 绑定候选、调用方和安装实例当前状态的审核凭据。 */
+  reviewToken: string
 }
 
 export interface SubappInstallConfirmation {
   candidateId: string
   grantedCapabilities: readonly SubappCapabilityName[]
+}
+
+export interface SubappUpgradeConfirmation extends SubappInstallConfirmation {
+  installationId: string
+  reviewToken: string
 }
 
 export interface SubappRuntimeStatus {

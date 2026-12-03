@@ -1,15 +1,16 @@
-import { createHash } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import path from "node:path"
 
 import { session, type BrowserWindow } from "electron"
 import type { ModelRef, Registry, ToolRegistration } from "@earendil-works/pi-durable"
 import type { Models } from "@earendil-works/pi-ai"
 import { createPiRegistry } from "@pi/core"
-import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappPackageManifest, SubappPackageSignature } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappPackageManifest, SubappPackageSignature, SubappUpgradeConfirmation } from "@pi/shared-types"
 
 import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
-import { SubappInstaller } from "./installer.ts"
+import type { StoredInstallation } from "./installation-store.ts"
+import { createReviewedGrant, SubappInstaller } from "./installer.ts"
 import { SubappPackageBuilder } from "./package-builder.ts"
 import { SubappInstallCandidateStore, SubappPackageError, verifySubappPackage } from "./package-store.ts"
 import { SubappRuntimeManager } from "./runtime-manager.ts"
@@ -48,8 +49,10 @@ export class SubappPlatform {
   readonly #builder: SubappPackageBuilder
   readonly #buildWorker: string
   readonly #prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>
+  readonly #rotateLocalSigning?: () => Promise<void>
   readonly #loadPackageTrust: () => Promise<SubappPackageTrustStore>
   readonly #candidates: SubappInstallCandidateStore
+  readonly #reviewSecret = randomBytes(32)
   readonly #installer: SubappInstaller
   readonly #sdk: SubappSdkBrokerDispatcher
   readonly aiSessions: SubappAiSessionManager
@@ -72,7 +75,7 @@ export class SubappPlatform {
   readonly #crashedInstallations = new Set<string>()
   #closing = false
 
-  private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; buildWorker: string; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
+  private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; buildWorker: string; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
     this.#hostVersion = input.hostVersion
     this.#dataRoot = input.dataRoot
@@ -81,6 +84,7 @@ export class SubappPlatform {
     this.#builder = input.builder
     this.#buildWorker = input.buildWorker
     this.#prepareLocalBuild = input.prepareLocalBuild
+    this.#rotateLocalSigning = input.rotateLocalSigning
     this.#loadPackageTrust = input.loadPackageTrust
     this.#candidates = input.candidates
     this.#installer = input.installer
@@ -100,7 +104,7 @@ export class SubappPlatform {
     this.#host.on("resize", this.#resizeListener)
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore; loadPackageTrust?: () => Promise<SubappPackageTrustStore>; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }> }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore; loadPackageTrust?: () => Promise<SubappPackageTrustStore>; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void> }): Promise<SubappPlatform> {
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
@@ -116,7 +120,10 @@ export class SubappPlatform {
     const jobs = new SubappJobScheduler({
       dataRoot: input.dataRoot,
       executor: createElectronSubappJobExecutor(),
-      canExecute: async installationId => runtimes.status(installationId)?.service === "ready" && (await installations.get(installationId))?.state === "ready",
+      canExecute: async installationId => {
+        const installation = await installations.get(installationId)
+        return runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined
+      },
       onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
     })
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
@@ -146,6 +153,7 @@ export class SubappPlatform {
       dataRoot: input.dataRoot,
       buildWorker: input.buildWorker,
       prepareLocalBuild: input.prepareLocalBuild,
+      rotateLocalSigning: input.rotateLocalSigning,
       loadPackageTrust,
       installations,
       runtimes: runtimes,
@@ -174,11 +182,18 @@ export class SubappPlatform {
     return await this.#withInstallationOperation(input.installationId, async () => await this.#upgradeFromCandidate(input))
   }
 
-  async #upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number }): Promise<SubappInstallation> {
+  async confirmUpgrade(input: SubappUpgradeConfirmation & { trustedSenderId: number }): Promise<SubappInstallation> {
+    return await this.#withInstallationOperation(input.installationId, async () => await this.#upgradeFromCandidate(input))
+  }
+
+  async #upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number; reviewToken?: string; grantedCapabilities?: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {
     const current = await this.installations.get(input.installationId)
     if (current === undefined) throw new SubappPackageError("installation 不存在。")
     const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
     if (candidate.manifest.packageId !== current.packageId) throw new SubappPackageError("升级 candidate packageId 不匹配。")
+    if ((current.state !== "ready" && current.state !== "disabled") || current.upgrade !== undefined || current.recovery !== undefined) throw new SubappPackageError("当前安装状态不允许升级。")
+    if ((input.reviewToken === undefined) !== (input.grantedCapabilities === undefined)) throw new SubappPackageError("升级审核参数不完整。")
+    if (input.reviewToken !== undefined && input.reviewToken !== this.#upgradeReviewToken(candidate, current)) throw new SubappPackageError("安装状态或授权已改变，请重新审核升级。")
     const currentManifest = (await this.#resolvePackage(current)).manifest
     await this.#resolvePackage({ packageId: candidate.manifest.packageId, packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash })
     const schema = await this.migrations.version(current.installationId)
@@ -186,41 +201,45 @@ export class SubappPlatform {
     const currentSchema = Math.max(schema, currentManifest.storageSchemaVersion ?? 0)
     const nextSchema = candidate.manifest.storageSchemaVersion ?? currentSchema
     if (nextSchema !== currentSchema) throw new SubappPackageError("此升级需要数据迁移；当前 Host 尚不支持实际迁移。")
-    const previousRequests = new Map(currentManifest.capabilities.map(capability => [capability.name, capability]))
-    for (const requested of candidate.manifest.capabilities) {
-      const previous = previousRequests.get(requested.name)
-      if (previous === undefined || (requested.scopes ?? []).some(scope => !(previous.scopes ?? []).includes(scope)))
-        throw new SubappPackageError("升级新增或扩大了权限，需要用户重新确认。")
-      if (requested.required && !current.grant.capabilities.includes(requested.name))
-        throw new SubappPackageError("升级需要尚未授予的权限，需要用户重新确认。")
+    if (input.reviewToken === undefined) {
+      const previousRequests = new Map(currentManifest.capabilities.map(capability => [capability.name, capability]))
+      for (const requested of candidate.manifest.capabilities) {
+        const previous = previousRequests.get(requested.name)
+        if (previous === undefined || (requested.scopes ?? []).some(scope => !(previous.scopes ?? []).includes(scope)))
+          throw new SubappPackageError("升级新增或扩大了权限，需要用户重新确认。")
+        if (requested.required && !current.grant.capabilities.includes(requested.name))
+          throw new SubappPackageError("升级需要尚未授予的权限，需要用户重新确认。")
+      }
     }
     const requests = new Map(candidate.manifest.capabilities.map(capability => [capability.name, capability]))
-    const grant = {
+    const grant = input.reviewToken !== undefined && input.grantedCapabilities !== undefined
+      ? createReviewedGrant(candidate.manifest, current.installationId, input.grantedCapabilities)
+      : {
       ...current.grant,
       packageVersion: candidate.manifest.packageVersion,
       capabilities: current.grant.capabilities.filter(capability => requests.has(capability)),
       scopedCapabilities: current.grant.scopedCapabilities
         .filter(capability => requests.has(capability.name))
         .map(capability => ({ ...capability, scopes: capability.scopes.filter(scope => (requests.get(capability.name)?.scopes ?? []).includes(scope)) })),
-    }
-    await this.jobs.suspendInstallation(current.installationId)
-    await this.runtimes.disable(current.installationId)
-    let begun = false
-    try {
-      await this.installations.beginUpgrade(current.installationId, { packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash })
-      begun = true
-      this.#candidates.consume(input.candidateId, input.trustedSenderId)
-      await this.runtimes.disable(current.installationId)
-      await this.installations.updateGrant(current.installationId, grant)
-      await this.#startInstallation(current.installationId)
-      return (await this.installations.get(current.installationId)) ?? current
-    } catch (error) {
-      if (begun) {
-        await this.installations.rollback(current.installationId)
-        // rollback 恢复 package 引用后仍需经过 disabled → starting → ready。
-        await this.runtimes.disable(current.installationId)
       }
-      if (current.state === "ready") await this.#startInstallation(current.installationId)
+    // 候选只能被一个安装操作使用；完成全部校验后，在停止 Runtime 前同步消费。
+    this.#candidates.consume(input.candidateId, input.trustedSenderId)
+    await this.installations.prepareUpgrade(current.installationId, currentSchema, schema)
+    try {
+      const wasVisible = this.#visibleInstallationId === current.installationId
+      this.closeUi(current.installationId)
+      if (wasVisible && !this.#host.isDestroyed()) this.#host.webContents.send("pi:subapps:ui-closed", current.installationId)
+      await this.jobs.suspendInstallation(current.installationId)
+      await this.runtimes.disable(current.installationId)
+      await this.installations.beginUpgrade(current.installationId, { packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash, grant })
+      await this.runtimes.disable(current.installationId)
+      await this.installations.startUpgrade(current.installationId)
+      await this.#startInstallation(current.installationId, { deferJobs: true })
+      const completed = await this.installations.finishUpgrade(current.installationId)
+      this.#resumeJobs(current.installationId)
+      return completed
+    } catch (error) {
+      await this.#settleUpgradeFailure(current.installationId)
       throw error
     }
   }
@@ -245,9 +264,24 @@ export class SubappPlatform {
     return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: published.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
 
-  getInstallReview(input: { candidateId: string; trustedSenderId: number }): SubappInstallReview {
+  canRotateLocalSigning(): boolean { return this.#rotateLocalSigning !== undefined }
+  async rotateLocalSigning(): Promise<void> {
+    if (this.#rotateLocalSigning === undefined) throw new SubappPackageError("当前版本未启用本机签名密钥。")
+    await this.#rotateLocalSigning()
+  }
+
+  async getInstallReview(input: { candidateId: string; trustedSenderId: number }): Promise<SubappInstallReview> {
     const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
-    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest }
+    const installations = await this.installations.list()
+    this.#candidates.inspect(input.candidateId, input.trustedSenderId)
+    const upgradeTargets = installations.filter(installation => installation.packageId === candidate.manifest.packageId
+      && (installation.state === "ready" || installation.state === "disabled") && installation.upgrade === undefined && installation.recovery === undefined)
+      .map(installation => ({ installation, reviewToken: this.#upgradeReviewToken(candidate, installation) }))
+    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest, upgradeTargets }
+  }
+
+  #upgradeReviewToken(candidate: SubappInstallCandidate, installation: StoredInstallation): string {
+    return createHmac("sha256", this.#reviewSecret).update(JSON.stringify([candidate.candidateId, candidate.packageHash, candidate.trustedSenderId, installation])).digest("hex")
   }
 
   async confirmInstall(input: { candidateId: string; trustedSenderId: number; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {
@@ -380,11 +414,32 @@ export class SubappPlatform {
     }))
   }
 
-  async enableInstallation(installationId: string): Promise<void> {
+  async enableInstallation(installationId: string, confirmedUpgrade?: { packageVersion: string; packageHash: string; updatedAt: number }): Promise<void> {
     await this.#withInstallationOperation(installationId, async () => {
       const installation = await this.installations.get(installationId)
       if (installation === undefined) throw new SubappPackageError("installation 不存在。")
       if (installation.state !== "disabled" && installation.state !== "failed") throw new SubappPackageError("仅已停用或启动失败的应用可以重新启用。")
+      if (installation.recovery !== undefined && installation.upgrade === undefined) throw new SubappPackageError(installation.recovery.message)
+      if (installation.upgrade !== undefined) {
+        if (installation.upgrade.phase !== "recovery" || installation.recovery?.retryAllowed !== true) throw new SubappPackageError(installation.recovery?.message ?? "升级尚未完成，无法启动应用。")
+        if (confirmedUpgrade?.packageVersion !== installation.packageVersion || confirmedUpgrade.packageHash !== installation.packageHash || confirmedUpgrade.updatedAt !== installation.updatedAt)
+          throw new SubappPackageError("重试升级前需要用户确认当前版本。")
+        const manifest = (await this.#resolvePackage(installation)).manifest
+        this.#assertGrant(installation, manifest)
+        if (await this.migrations.version(installationId) !== installation.upgrade.storageMarkerVersion
+          || (manifest.storageSchemaVersion ?? installation.upgrade.schemaVersion) !== installation.upgrade.schemaVersion)
+          throw new SubappPackageError("应用数据 schema 已改变，无法安全继续升级。")
+        await this.installations.startUpgrade(installationId)
+        try {
+          await this.#startInstallation(installationId, { deferJobs: true })
+          await this.installations.finishUpgrade(installationId)
+          this.#resumeJobs(installationId)
+        } catch (error) {
+          await this.#settleUpgradeFailure(installationId)
+          throw error
+        }
+        return
+      }
       await this.#startInstallation(installationId)
     })
   }
@@ -410,16 +465,38 @@ export class SubappPlatform {
     return (await this.installations.get(installationId)) ?? installation
   }
 
-  /** 应用重启后只恢复此前 ready 的 installation；缺 package 或启动失败保持 failed，不回退到主进程执行。 */
+  /** 先收敛未完成的升级，再启动应用和恢复后台任务。 */
   async restore(): Promise<void> {
     const installations = await this.installations.list()
     for (const installation of installations) {
-      if (installation.state !== "ready") continue
       try {
+        if (installation.upgrade?.phase === "stopping" || installation.upgrade?.phase === "prepared") {
+          await this.#restorePreparedUpgrade(installation, { resumeJobs: false })
+          continue
+        }
+        if (installation.upgrade?.phase === "starting") {
+          await this.#requireUpgradeRecovery(installation.installationId, true)
+          continue
+        }
+        if (installation.upgrade?.phase === "recovery") {
+          this.jobs.pauseInstallation(installation.installationId)
+          continue
+        }
+        if (installation.state === "upgrading") {
+          this.jobs.pauseInstallation(installation.installationId)
+          await this.installations.requireLegacyUpgradeRecovery(installation.installationId)
+          continue
+        }
+        if (installation.state === "starting") {
+          await this.runtimes.fail(installation.installationId, "Host 在应用启动期间退出，请重新启用应用。")
+          continue
+        }
+        if (installation.state !== "ready") continue
         await this.installations.transition(installation.installationId, "disabled")
         await this.#startInstallation(installation.installationId, { resumeJobs: false })
       } catch (error) {
-        // 一个 package 恢复失败不能拖垮整个 Host；该 installation 会由 RuntimeManager 收敛为 failed。
+        const latest = await this.installations.get(installation.installationId)
+        if (latest?.upgrade !== undefined) await this.#requireUpgradeRecovery(installation.installationId, false).catch(recoveryError => console.error("[subapp] 记录升级恢复状态失败", recoveryError))
         console.error(`[subapp] 恢复 ${installation.packageId} 失败`, error)
       }
     }
@@ -441,21 +518,74 @@ export class SubappPlatform {
     await this.aiSessions.close()
   }
 
-  async #startInstallation(installationId: string, options: { resumeJobs?: boolean } = {}): Promise<void> {
+  async #startInstallation(installationId: string, options: { resumeJobs?: boolean; deferJobs?: boolean } = {}): Promise<void> {
     const installation = await this.installations.get(installationId)
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
     try {
+      const manifest = (await this.#resolvePackage(installation)).manifest
+      this.#assertGrant(installation, manifest)
       this.#crashedInstallations.delete(installationId)
       await this.runtimes.start(installationId)
-      const manifest = (await this.#resolvePackage(installation)).manifest
       this.#extensions.install({ packageId: installation.packageId, installationId, extension: manifest.extension, grant: installation.grant })
       if (this.#crashedInstallations.has(installationId)) throw new SubappPackageError("Subapp Service 在启动期间崩溃。")
-      this.jobs.resumeInstallation(installationId)
-      if (options.resumeJobs !== false) void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
+      if (options.deferJobs !== true) {
+        this.jobs.resumeInstallation(installationId)
+        if (options.resumeJobs !== false) void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
+      }
     } catch (error) {
       await this.runtimes.fail(installationId, error instanceof Error ? error.message : String(error))
       throw error
     }
+  }
+
+  #assertGrant(installation: SubappInstallation, manifest: SubappPackageManifest): void {
+    const requested = new Map(manifest.capabilities.map(capability => [capability.name, capability]))
+    if (installation.grant.installationId !== installation.installationId || installation.grant.packageId !== installation.packageId || installation.grant.packageVersion !== installation.packageVersion
+      || installation.grant.capabilities.some(capability => !requested.has(capability))
+      || installation.grant.scopedCapabilities.some(capability => !installation.grant.capabilities.includes(capability.name) || capability.scopes.some(scope => !(requested.get(capability.name)?.scopes ?? []).includes(scope))))
+      throw new SubappPackageError("应用授权与当前 package 声明不一致，拒绝启动。")
+  }
+
+  #resumeJobs(installationId: string): void {
+    this.jobs.resumeInstallation(installationId)
+    void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
+  }
+
+  async #restorePreparedUpgrade(installation: StoredInstallation, options: { resumeJobs?: boolean } = {}): Promise<void> {
+    const upgrade = installation.upgrade
+    if (upgrade === undefined || (upgrade.phase !== "stopping" && upgrade.phase !== "prepared")) throw new SubappPackageError("升级状态无法安全回退。")
+    const previous = upgrade.phase === "prepared" ? installation.rollback : installation
+    if (previous === undefined || (upgrade.phase === "prepared" && installation.rollback?.grant === undefined)) throw new SubappPackageError("升级缺少旧版本授权，无法安全回退。")
+    const reference = { packageId: installation.packageId, packageVersion: previous.packageVersion, packageHash: previous.packageHash }
+    const manifest = (await this.#resolvePackage(reference)).manifest
+    const markerVersion = await this.migrations.version(installation.installationId)
+    if (markerVersion !== upgrade.storageMarkerVersion || Math.max(markerVersion, manifest.storageSchemaVersion ?? 0) !== upgrade.schemaVersion)
+      throw new SubappPackageError("应用数据 schema 已改变，无法安全回退。")
+    await this.runtimes.disable(installation.installationId)
+    if (upgrade.phase === "stopping") await this.installations.cancelPreparedUpgrade(installation.installationId)
+    else await this.installations.rollback(installation.installationId, Date.now(), "disabled")
+    if (upgrade.wasReady) await this.#startInstallation(installation.installationId, { resumeJobs: options.resumeJobs })
+  }
+
+  async #requireUpgradeRecovery(installationId: string, retryAllowed: boolean): Promise<void> {
+    this.jobs.pauseInstallation(installationId)
+    await this.runtimes.fail(installationId, "升级中断，需要恢复。")
+    await this.installations.requireUpgradeRecovery(installationId, retryAllowed)
+  }
+
+  async #settleUpgradeFailure(installationId: string): Promise<void> {
+    const installation = await this.installations.get(installationId)
+    if (installation?.upgrade === undefined) return
+    if (installation.upgrade.phase === "stopping" || installation.upgrade.phase === "prepared") {
+      try { await this.#restorePreparedUpgrade(installation); return }
+      catch (error) {
+        const latest = await this.installations.get(installationId)
+        if (latest?.upgrade !== undefined) await this.#requireUpgradeRecovery(installationId, false)
+        console.error("[subapp] 恢复升级前版本失败", error)
+        return
+      }
+    }
+    await this.#requireUpgradeRecovery(installationId, installation.upgrade.phase === "starting")
   }
 
   async #resolvePackage(reference: { packageId: string; packageVersion: string; packageHash: string }): Promise<{ directory: string; manifest: SubappPackageManifest }> {

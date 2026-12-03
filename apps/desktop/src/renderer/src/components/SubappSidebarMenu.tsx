@@ -2,7 +2,7 @@ import type { SubappInstallation } from "@pi/shared-types"
 
 import { Icon } from "./Icon.tsx"
 
-/** 应用工坊的二级菜单：每个已安装应用一行；停用/失败的应用保留可见状态，但不能启动。 */
+/** 应用工坊的二级菜单；需要修复的应用保留可见状态。 */
 export function SubappSidebarMenu(props: {
   readonly installations: readonly SubappInstallation[] | undefined
   readonly activeId: string | undefined
@@ -22,7 +22,7 @@ export function SubappSidebarMenu(props: {
         <p className="px-2.5 py-1.5 text-[11px] leading-4 text-tertiary">还没有子应用</p>
       ) : props.installations.map(installation => {
         const ready = installation.state === "ready"
-        const startable = ready || installation.state === "disabled" || installation.state === "failed"
+        const startable = (ready || installation.state === "disabled" || installation.state === "failed") && installation.recovery?.retryAllowed !== false
         const active = props.activeId === installation.installationId
         return (
           <div key={installation.installationId} className="group/app flex items-center gap-1">
@@ -32,14 +32,14 @@ export function SubappSidebarMenu(props: {
               aria-current={active ? "page" : undefined}
               aria-disabled={!startable}
               disabled={!startable}
-              title={ready ? `打开 ${installation.packageId}` : startable ? `启动并打开 ${installation.packageId}` : `当前状态：${installation.state}`}
+              title={installation.recovery?.message ?? (ready ? `打开 ${installation.packageId}` : startable ? `启动并打开 ${installation.packageId}` : `当前状态：${installation.state}`)}
               className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg py-2 pr-1 pl-8 text-left text-[12px] ${active ? "bg-selection text-accent" : startable ? "text-secondary hover:bg-hover hover:text-primary" : "cursor-default text-tertiary opacity-70"}`}
               onClick={() => props.onOpenApp(installation)}
             >
               <span className={`size-1.5 shrink-0 rounded-full ${ready ? (active ? "bg-accent" : "bg-success") : installation.state === "failed" ? "bg-danger" : "bg-tertiary"}`} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate">{installation.packageId}</span>
-                <span className="mt-0.5 block truncate text-[10px] text-tertiary">v{installation.packageVersion} · {subappStateLabel(installation.state)}</span>
+                <span className="mt-0.5 block truncate text-[10px] text-tertiary">v{installation.packageVersion} · {installation.recovery === undefined ? subappStateLabel(installation.state) : "升级中断"}</span>
               </span>
             </button>
               <div className={`mr-1 flex shrink-0 items-center ${active ? "" : "opacity-0 group-hover/app:opacity-100 focus-within:opacity-100"}`}>
