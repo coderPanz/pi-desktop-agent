@@ -26,6 +26,7 @@ import { SubappPlatform } from "./subapps/platform.ts"
 import { SubappPublisherRegistry } from "./subapps/publisher-registry.ts"
 import { SubappLocalSigning } from "./subapps/local-signing.ts"
 import { createSubappAuthoringExtension } from "./subapps/authoring-tool.ts"
+import { registerBrowser } from "./browser.ts"
 
 /** `file://` 协议 URL → 原生绝对路径。 */
 const mainDir = path.dirname(fileURLToPath(import.meta.url))
@@ -45,6 +46,7 @@ if (!gotLock) {
   let unregisterIpc: (() => void) | undefined // 注销 IPC 回调
   let subappPlatform: SubappPlatform | undefined
   let unregisterSubappIpc: (() => void) | undefined
+  let unregisterBrowser: (() => void) | undefined
   //  停流程：「停推送 → 结算审批 → 停帧 → 关 Harness」
   let stopping: Promise<void> | undefined
 
@@ -143,6 +145,8 @@ if (!gotLock) {
       unregisterIpc = undefined
       unregisterSubappIpc?.()
       unregisterSubappIpc = undefined
+      unregisterBrowser?.()
+      unregisterBrowser = undefined
       await subappPlatform?.close()
       subappPlatform = undefined
       await runtime?.close()
@@ -191,6 +195,7 @@ if (!gotLock) {
       await createWindow(async () => {
         const activeRuntime = runtime!
         const activeWindow = mainWindow!
+        unregisterBrowser = registerBrowser({ host: activeWindow, isTrustedSender })
         // 生产环境默认拒绝 unsigned package；受信任 key 仅从 Host data dir 读取。
         const publishers = new SubappPublisherRegistry(activeRuntime.info.dataDir)
         const packageTrust = await publishers.activeTrust(app.isPackaged)

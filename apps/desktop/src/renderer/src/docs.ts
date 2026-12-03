@@ -180,3 +180,19 @@ export function isRunning(snapshot: ViewSnapshot): boolean {
   const live = doc(snapshot, DocKind.live)
   return live !== undefined && isObject(live["run"])
 }
+
+/**
+ * 本轮工具调用涉及到的文件路径（去重、保序）。
+ * 非 git 工作区没有 diff，但至少能告诉用户“这轮动了哪些文件”——这些路径本来就在条目里，不用落库。
+ */
+export function touchedPaths(snapshot: ViewSnapshot | undefined): readonly string[] {
+  if (snapshot === undefined) return []
+  const paths: string[] = []
+  for (const entry of snapshot.entries) {
+    const callId = toolResultCallId(entry)
+    if (callId === undefined) continue
+    const path = toolCallPath(snapshot, callId)
+    if (path !== undefined && !paths.includes(path)) paths.push(path)
+  }
+  return paths
+}

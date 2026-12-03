@@ -49,17 +49,24 @@ export function MessageRow({ entry, path, onOpenFile, onCopyPath }: {
   if (entry.kind === EntryKind.user) {
     return (
       <div className="flex justify-end">
-        <p className="max-w-[85%] rounded-2xl rounded-tr-md bg-user px-4 py-3 text-[14px] leading-6 whitespace-pre-wrap text-primary">{entryText(entry)}</p>
+        <p className="max-w-[85%] rounded-2xl rounded-tr-md border border-accent/5 bg-user px-4 py-3 text-[14px] leading-6 whitespace-pre-wrap break-words text-primary">{linkify(entryText(entry))}</p>
       </div>
     )
   }
 
   return (
     <div className="min-w-0">
-      <div className="mb-2.5 flex items-center gap-2 text-[12px] font-bold text-primary">
-        <AssistantAvatar className="size-7" />WorkPi
+      <div className="mb-3 flex items-center gap-2.5 text-[12px] font-semibold text-primary">
+        <AssistantAvatar className="size-7 rounded-lg" />WorkPi
       </div>
       <MarkdownText text={entryText(entry)} />
     </div>
   )
+}
+
+function linkify(text: string) {
+  const parts = text.split(/(https?:\/\/[^\s<>()，。！？、；]+)/g)
+  return parts.map((part, index) => /^https?:\/\//.test(part)
+    ? <a key={index} href={part} className="text-accent underline underline-offset-2">{part}</a>
+    : part)
 }

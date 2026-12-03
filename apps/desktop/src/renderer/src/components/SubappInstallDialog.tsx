@@ -97,8 +97,10 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 <dt className="text-tertiary">发布者</dt>
                 <dd className="m-0 break-all text-primary">
                   {review.trust.status === "trusted"
-                    ? `已验证签名（${review.trust.publisherKeyId}）`
-                    : "未签名（仅在开发策略允许时可安装）"}
+                    ? `已验证发布者签名（${review.trust.publisherKeyId}）`
+                    : review.trust.status === "local"
+                      ? "本机生成并签名（请审核权限和应用内容）"
+                      : "未签名（仅在开发策略允许时可安装）"}
                 </dd>
                 <dt className="text-tertiary">确认截止</dt>
                 <dd className="m-0 text-primary">{expires}</dd>

@@ -72,12 +72,13 @@ export function MessageList({ snapshot, running, tools, queued, installations, i
     <div className="relative flex min-h-0 flex-1 flex-col">
       {progress.tasks.length === 0 ? null : <SubappCreationProgress key={snapshot?.conversation.id} tasks={progress.tasks} />}
       <div ref={scroller} onScroll={onScroll} aria-label="会话内容" className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={content} className={`mx-auto w-full max-w-[var(--pi-content-max)] px-6 py-8 ${empty ? "flex min-h-full flex-col items-center justify-center" : "space-y-6"}`}>
+        <div ref={content} className={`mx-auto w-full max-w-[var(--pi-content-max)] px-6 py-10 ${empty ? "flex min-h-full flex-col items-center justify-center" : "space-y-8"}`}>
           {empty ? (
             <div className="max-w-80 pb-8 text-center">
-              <AssistantAvatar className="mx-auto mb-5 size-16 shadow-control" />
-              <h2 className="text-[20px] font-semibold tracking-tight text-primary">开始一段对话</h2>
-              <p className="mt-2.5 text-[13px] leading-6 text-secondary">{snapshot === undefined ? "正在准备工作区…" : "描述你的任务，Agent 将在本机工作区中协助你。"}</p>
+              <AssistantAvatar className="mx-auto mb-6 size-16 rounded-2xl shadow-control" />
+              <p className="text-[11px] font-semibold tracking-[0.16em] text-accent">WORKPI</p>
+              <h2 className="mt-2 text-[23px] font-semibold tracking-tight text-primary">今天想完成什么？</h2>
+              <p className="mt-3 text-[13px] leading-6 text-secondary">{snapshot === undefined ? "正在准备工作区…" : "从一个想法开始，我会在你的工作区中协助你。"}</p>
             </div>
           ) : null}
 

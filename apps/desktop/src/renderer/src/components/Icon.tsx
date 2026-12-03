@@ -1,4 +1,4 @@
-type IconName = "sparkles" | "message" | "plus" | "branch" | "compress" | "reset" | "arrow-up" | "stop" | "check" | "chevron" | "tool" | "shield" | "alert" | "model" | "refresh" | "trash" | "more" | "pin" | "pencil" | "close" | "gear" | "panel-left"
+type IconName = "sparkles" | "message" | "plus" | "branch" | "compress" | "reset" | "arrow-up" | "stop" | "check" | "chevron" | "tool" | "shield" | "alert" | "model" | "refresh" | "trash" | "more" | "pin" | "pencil" | "close" | "gear" | "panel-left" | "globe"
 
 const PATHS: Record<IconName, string> = {
   sparkles: "M13 3l2.5 6.5L22 12l-6.5 2.5L13 21l-2.5-6.5L4 12l6.5-2.5L13 3z M4 3v4M2 5h4 M21 18v4M19 20h4",
@@ -22,6 +22,7 @@ const PATHS: Record<IconName, string> = {
   pencil: "M4 20h4l10-10-4-4L4 16v4z M14 6l4 4",
   close: "M6 6l12 12 M18 6L6 18",
   "panel-left": "M4 5h16v14H4z M9 5v14",
+  globe: "M12 3a9 9 0 100 18 9 9 0 000-18z M3 12h18 M12 3c-3 3-4 6-4 9s1 6 4 9 M12 3c3 3 4 6 4 9s-1 6-4 9",
   gear: "M12 15.5a3.5 3.5 0 100-7 3.5 3.5 0 000 7z M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5v.2a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.6 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.2a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.2a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.2a1.7 1.7 0 00-1.4 1z"
 }
 

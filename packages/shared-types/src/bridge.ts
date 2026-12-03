@@ -43,21 +43,45 @@ export type SubappHostBridge = {
   readonly listInstallations: () => Promise<readonly SubappInstallation[]>
   readonly openUi: (installationId: string) => Promise<void>
   readonly closeUi: (installationId: string) => Promise<void>
+  readonly closeActiveUi: () => Promise<void>
   readonly reloadUi: (installationId: string) => Promise<void>
   /** Host 侧栏布局变化后，同步可见 Subapp UI 的工作区边界。 */
   readonly setWorkspaceSidebarCollapsed: (collapsed: boolean) => Promise<void>
   readonly disableInstallation: (installationId: string) => Promise<void>
   readonly enableInstallation: (installationId: string) => Promise<void>
+  readonly uninstallInstallation: (installationId: string) => Promise<boolean>
   readonly revokeCapabilities: (installationId: string, capabilities: readonly SubappCapabilityName[]) => Promise<SubappInstallation>
   readonly listDiagnostics: (kind: SubappDiagnosticKind, installationId?: string) => Promise<readonly SubappDiagnosticEvent[]>
   readonly listJobs: (installationId?: string) => Promise<readonly SubappJobSummary[]>
   readonly cancelJob: (jobId: string) => Promise<void>
   /** 仅 Host authoring tool 推送安装候选；主窗口无法自行伪造 trusted candidate。 */
   readonly onInstallCandidate: (listener: (candidateId: string) => void) => () => void
+  readonly onUiClosed: (listener: (installationId: string) => void) => () => void
+}
+
+export type BrowserState = {
+  readonly url: string
+  readonly title: string
+  readonly loading: boolean
+  readonly canGoBack: boolean
+  readonly canGoForward: boolean
+  readonly error?: string
+}
+
+export type BrowserHostBridge = {
+  readonly open: (url?: string) => Promise<BrowserState>
+  readonly navigate: (url: string) => Promise<void>
+  readonly back: () => Promise<void>
+  readonly forward: () => Promise<void>
+  readonly reload: () => Promise<void>
+  readonly setBounds: (bounds: { x: number; y: number; width: number; height: number } | null) => Promise<void>
+  readonly close: () => Promise<void>
+  readonly onState: (listener: (state: BrowserState) => void) => () => void
 }
 
 export type PiBridge = {
   readonly invoke: BridgeInvoke
   readonly subscribe: BridgeSubscribe
   readonly subapps: SubappHostBridge
+  readonly browser: BrowserHostBridge
 }

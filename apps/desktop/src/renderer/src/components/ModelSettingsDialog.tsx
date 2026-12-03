@@ -60,10 +60,13 @@ export function ModelSettingsDialog({ view, disabled, onClose, onSave, onClearKe
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6" role="dialog" aria-modal="true" aria-label="模型设置" onMouseDown={onClose}>
-      <div className="w-[440px] rounded-2xl border border-divider bg-surface p-6 shadow-xl" onMouseDown={event => event.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="模型设置" onMouseDown={onClose}>
+      <div className="max-h-full w-full max-w-[440px] overflow-y-auto rounded-2xl border border-divider bg-surface p-6 shadow-xl" onMouseDown={event => event.stopPropagation()}>
         <div className="flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold text-primary">模型设置</h2>
+          <div>
+            <h2 className="text-[17px] font-semibold tracking-tight text-primary">模型设置</h2>
+            <p className="mt-1 text-[12px] text-tertiary">配置 WorkPi 使用的模型与连接</p>
+          </div>
           <button className="rounded p-1 text-tertiary hover:bg-hover hover:text-primary" aria-label="关闭" onClick={onClose}>
             <Icon name="close" className="size-4" />
           </button>

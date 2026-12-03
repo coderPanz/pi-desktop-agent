@@ -103,6 +103,10 @@ button:disabled { opacity: .4; }
 .pi-app[data-platform="darwin"] .pi-sidebar-topbar {
   height: 42px;
 }
+.pi-app[data-platform="darwin"] .pi-sidebar-topbar--collapsed {
+  height: 78px;
+  padding-top: 40px;
+}
 
 summary { list-style: none; }
 summary::-webkit-details-marker { display: none; }

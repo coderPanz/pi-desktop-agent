@@ -119,7 +119,7 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
               <span className="flex items-baseline gap-2">
                 <span className="flex min-w-0 flex-1 items-baseline gap-1">
                   {item.pinned ? <Icon name="pin" className="size-3 shrink-0 self-center text-accent" /> : null}
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
                     {item.title ?? `会话 #${item.id}`}
                   </span>
                 </span>

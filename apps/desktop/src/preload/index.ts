@@ -10,7 +10,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron"
 
 // IPC_INVOKE_CHANNEL：“pi:invoke”
 import { IPC_INVOKE_CHANNEL, PUSH_CHANNELS } from "@pi/shared-types"
-import type { BridgeInvoke, BridgeSubscribe, PiBridge, SubappHostBridge } from "@pi/shared-types"
+import type { BridgeInvoke, BridgeSubscribe, BrowserHostBridge, BrowserState, PiBridge, SubappHostBridge } from "@pi/shared-types"
 
 // 渲染进程发起调用、等待主进程返回结果，返回 Promise
 const invoke: BridgeInvoke = async (channel, request) => await ipcRenderer.invoke(IPC_INVOKE_CHANNEL, channel, request)
@@ -40,10 +40,12 @@ const subapps: SubappHostBridge = Object.freeze({
   listInstallations: async () => await ipcRenderer.invoke("pi:subapps:list-installations"),
   openUi: async installationId => await ipcRenderer.invoke("pi:subapps:open-ui", installationId),
   closeUi: async installationId => await ipcRenderer.invoke("pi:subapps:close-ui", installationId),
+  closeActiveUi: async () => await ipcRenderer.invoke("pi:subapps:close-active-ui"),
   reloadUi: async installationId => await ipcRenderer.invoke("pi:subapps:reload-ui", installationId),
   setWorkspaceSidebarCollapsed: async collapsed => await ipcRenderer.invoke("pi:subapps:set-sidebar-collapsed", collapsed),
   disableInstallation: async installationId => await ipcRenderer.invoke("pi:subapps:disable", installationId),
   enableInstallation: async installationId => await ipcRenderer.invoke("pi:subapps:enable", installationId),
+  uninstallInstallation: async installationId => await ipcRenderer.invoke("pi:subapps:uninstall", installationId),
   revokeCapabilities: async (installationId, capabilities) => await ipcRenderer.invoke("pi:subapps:revoke-capabilities", installationId, capabilities),
   listDiagnostics: async (kind, installationId) => await ipcRenderer.invoke("pi:subapps:list-diagnostics", kind, installationId),
   listJobs: async installationId => await ipcRenderer.invoke("pi:subapps:list-jobs", installationId),
@@ -53,12 +55,33 @@ const subapps: SubappHostBridge = Object.freeze({
     ipcRenderer.on("pi:subapps:install-candidate", handler)
     return () => ipcRenderer.removeListener("pi:subapps:install-candidate", handler)
   },
+  onUiClosed: listener => {
+    const handler = (_event: IpcRendererEvent, installationId: unknown): void => { if (typeof installationId === "string") listener(installationId) }
+    ipcRenderer.on("pi:subapps:ui-closed", handler)
+    return () => ipcRenderer.removeListener("pi:subapps:ui-closed", handler)
+  },
+})
+
+const browser: BrowserHostBridge = Object.freeze({
+  open: async url => await ipcRenderer.invoke("pi:browser:open", url),
+  navigate: async url => await ipcRenderer.invoke("pi:browser:navigate", url),
+  back: async () => await ipcRenderer.invoke("pi:browser:back"),
+  forward: async () => await ipcRenderer.invoke("pi:browser:forward"),
+  reload: async () => await ipcRenderer.invoke("pi:browser:reload"),
+  setBounds: async bounds => await ipcRenderer.invoke("pi:browser:set-bounds", bounds),
+  close: async () => await ipcRenderer.invoke("pi:browser:close"),
+  onState: listener => {
+    const handler = (_event: IpcRendererEvent, state: BrowserState): void => listener(state)
+    ipcRenderer.on("pi:browser:state", handler)
+    return () => ipcRenderer.removeListener("pi:browser:state", handler)
+  },
 })
 
 const api: PiBridge & { debug: { ping(): string } } = {
   invoke,
   subscribe,
   subapps,
+  browser,
   // 渲染进程是否真的拿到桥：占位页与自测用它确认。
   debug: { ping: () => "pong" },
 }
