@@ -84,6 +84,7 @@ export type {
   SubappExtensionToolManifest,
   SubappExtensionManifest,
   SubappPackageManifest,
+  SubappServiceMethod,
   SubappPackageSignature,
   SubappGrant,
   SubappInstallationState,

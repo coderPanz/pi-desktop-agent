@@ -1,110 +1,127 @@
 import { spawn } from "node:child_process"
-import { constants } from "node:fs"
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
-import os from "node:os"
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { createRequire } from "node:module"
 import path from "node:path"
 
-import { prepareSandbox } from "@pi/core"
 import type { SubappInstallCandidate, SubappPackageManifest, SubappPackageSignature } from "@pi/shared-types"
 
 import { SubappPackageError, SubappPackageStore } from "./package-store.ts"
 import type { SubappPackageTrustStore } from "./package-trust.ts"
 
-/**
- * Host 只负责准备一次性 job 目录与发布不可变 artifact；所有 TS 编译都在禁网 Seatbelt 子进程。
- * Sandbox 不可用或 worker 非零退出均失败关闭，绝不回退为主进程 esbuild。
- */
+const sandboxExec = "/usr/bin/sandbox-exec"
+const buildTimeoutMs = 60_000
+
+// file-read-metadata is needed for module resolution; file contents and directory listings
+// remain restricted to the system runtime, pinned toolchain and this build's inputs.
+const buildSandboxProfile = `
+(version 1)
+(allow default)
+(deny file-read*)
+(allow file-read-metadata)
+(allow file-read*
+  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/dev")
+  (literal (param "WORKER")) (literal (param "WORKER_ARCHIVE")) (literal (param "ESBUILD"))
+  (subpath (param "RUNTIME")) (subpath (param "DEPENDENCY"))
+  (subpath (param "JOB")) (subpath (param "SOURCE")))
+(deny file-write*)
+(allow file-write* (subpath (param "JOB")) (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))
+(deny process-exec)
+(allow process-exec (literal (param "EXECUTABLE")) (literal (param "ESBUILD")))
+(deny network*)
+`
+
+/** 源码快照与编译分别在只读白名单、禁网的独立子进程内完成。 */
 export class SubappPackageBuilder {
   readonly #store: SubappPackageStore
+  readonly #buildRoot: string
   readonly #worker: string
   readonly #sign: ((packageHash: string) => SubappPackageSignature) | undefined
 
   constructor(input: { dataRoot: string; worker?: string; sign?: (packageHash: string) => SubappPackageSignature; trust?: SubappPackageTrustStore }) {
     this.#store = new SubappPackageStore(input.dataRoot, { trust: input.trust })
+    this.#buildRoot = path.join(path.resolve(input.dataRoot), "subapps", "build-jobs")
     this.#worker = input.worker ?? path.resolve(process.cwd(), "apps/desktop/build/subapp-build-worker.mjs")
     this.#sign = input.sign
   }
 
-  async buildAndPublish(manifest: SubappPackageManifest, source: string): Promise<{ packageHash: string; directory: string; trust: SubappInstallCandidate["trust"] }> {
-    const job = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-build-"))
+  async buildAndPublish(manifest: SubappPackageManifest | undefined, source: string, options: { sourceBoundary?: string; validateManifest?: (manifest: SubappPackageManifest) => void } = {}): Promise<{ packageHash: string; directory: string; trust: SubappInstallCandidate["trust"]; manifest: SubappPackageManifest }> {
+    await mkdir(this.#buildRoot, { recursive: true, mode: 0o700 })
+    const job = await realpath(await mkdtemp(path.join(this.#buildRoot, "job-")))
     try {
+      const sourcePath = path.resolve(source)
+      const root = await lstat(sourcePath)
+      if (!root.isDirectory() || root.isSymbolicLink()) throw new SubappPackageError("Subapp 源码目录不能是符号链接。")
+      const sourceRoot = await realpath(sourcePath)
+      if (job.startsWith(`${sourceRoot}${path.sep}`)) throw new SubappPackageError("Subapp 构建目录不能位于源码目录内。")
+      if (options.sourceBoundary !== undefined) {
+        const relative = path.relative(path.resolve(options.sourceBoundary), sourceRoot)
+        if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+          throw new SubappPackageError("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
+      }
       const input = path.join(job, "input")
       const output = path.join(job, "output")
-      await snapshotSource(path.resolve(source), input)
-      const snapshotManifest = await readFile(path.join(input, "manifest.json"), "utf8").catch(error => {
+      await this.#runWorker(job, sourceRoot, ["snapshot", sourceRoot, input])
+      const manifestFile = path.join(input, "manifest.json")
+      const manifestStat = await lstat(manifestFile).catch(error => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
         throw error
       })
-      if (snapshotManifest !== undefined && JSON.stringify(JSON.parse(snapshotManifest)) !== JSON.stringify(manifest))
+      let snapshotManifest: SubappPackageManifest | undefined
+      if (manifestStat !== undefined) {
+        if (!manifestStat.isFile() || manifestStat.size > 64 * 1024) throw new SubappPackageError("Subapp manifest 无效。")
+        snapshotManifest = JSON.parse(await readFile(manifestFile, "utf8")) as SubappPackageManifest
+      }
+      if (manifest !== undefined && snapshotManifest !== undefined && JSON.stringify(snapshotManifest) !== JSON.stringify(manifest))
         throw new SubappPackageError("Subapp manifest 在构建期间发生变化，请重试。")
-      await this.#runWorker(job, input, output, manifest)
-      // hash 仅在 Package Store 内计算；签名回调只得到 digest，不能修改 manifest / bundle。
-      return await this.#store.publish(manifest, output, this.#sign)
+      const effectiveManifest = manifest ?? snapshotManifest
+      if (effectiveManifest === undefined) throw new SubappPackageError("无法读取 subapp manifest.json。")
+      options.validateManifest?.(effectiveManifest)
+      const mode = effectiveManifest.externalUi === undefined ? "local-ui" : "external-ui"
+      const service = (effectiveManifest.extension?.tools.length ?? 0) > 0 || (effectiveManifest.service.methods?.length ?? 0) > 0 ? "service-required" : "service-optional"
+      // 编译阶段不再允许读取原源码目录，确保 esbuild 只使用快照。
+      await this.#runWorker(job, job, ["build", input, output, mode, service])
+      const published = await this.#store.publish(effectiveManifest, output, this.#sign)
+      return { ...published, manifest: effectiveManifest }
     } finally {
       await rm(job, { recursive: true, force: true })
     }
   }
 
-  async #runWorker(job: string, input: string, output: string, manifest: SubappPackageManifest): Promise<void> {
-    const sandbox = prepareSandbox({ workspace: job, network: "deny" })
-    try {
-      const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-        const options = [manifest.externalUi === undefined ? "local-ui" : "external-ui", (manifest.extension?.tools.length ?? 0) > 0 ? "service-required" : "service-optional"]
-        const child = spawn(sandbox.prefix[0]!, [...sandbox.prefix.slice(1), process.execPath, this.#worker, input, output, ...options], {
-          stdio: ["ignore", "ignore", "pipe"],
-          // Electron 主进程中的 process.execPath 指向 Electron binary；显式切到 Node worker 模式。
-          env: { PATH: process.env.PATH ?? "", ELECTRON_RUN_AS_NODE: "1" },
-        })
-        let stderr = ""
-        child.stderr.on("data", chunk => { stderr = `${stderr}${String(chunk)}`.slice(-8_192) })
-        child.once("error", reject)
-        child.once("close", code => resolve({ code, stderr }))
+  async #runWorker(job: string, source: string, args: readonly string[]): Promise<void> {
+    if (process.platform !== "darwin") throw new SubappPackageError("当前平台无法提供所需的 Subapp 构建沙箱。")
+    const worker = await realpath(this.#worker)
+    const executable = await realpath(process.execPath)
+    const vendor = path.join(path.dirname(worker), "vendor", "esbuild")
+    const packagedVendor = vendor.replace(/\.asar\//, ".asar.unpacked/")
+    const dependency = await realpath(packagedVendor).catch(async () => await realpath(path.dirname(createRequire(worker).resolve("esbuild/package.json"))))
+    const requireEsbuild = createRequire(path.join(dependency, "package.json"))
+    let binary: string
+    try { binary = await realpath(path.join(dependency, "bin", "esbuild")) }
+    catch { binary = requireEsbuild.resolve(`@esbuild/${process.platform}-${process.arch}/bin/esbuild`) }
+    // electron-builder 把原生可执行文件从 asar 解包，Seatbelt 必须看到物理路径。
+    binary = await realpath(binary.replace(/\.asar\//, ".asar.unpacked/"))
+    const appMarker = `${path.sep}Contents${path.sep}MacOS${path.sep}`
+    const appIndex = executable.indexOf(appMarker)
+    const runtime = appIndex >= 0 && executable.slice(0, appIndex).endsWith(".app") ? executable.slice(0, appIndex) : executable
+    const archive = worker.match(/^(.+?\.asar)(?:\/|$)/)?.[1] ?? worker
+    const profile = path.join(job, "build-sandbox.sb")
+    await writeFile(profile, buildSandboxProfile, { mode: 0o600 })
+    const parameters = { WORKER: worker, WORKER_ARCHIVE: archive, ESBUILD: binary, RUNTIME: runtime, DEPENDENCY: dependency, JOB: job, SOURCE: source, EXECUTABLE: executable }
+    const prefix = Object.entries(parameters).flatMap(([key, value]) => ["-D", `${key}=${value}`])
+    const result = await new Promise<{ code: number | null; stderr: string; timedOut: boolean }>((resolve, reject) => {
+      const child = spawn(sandboxExec, [...prefix, "-f", profile, executable, worker, ...args], {
+        cwd: job,
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { PATH: process.env.PATH ?? "", ELECTRON_RUN_AS_NODE: "1", ESBUILD_BINARY_PATH: binary, SUBAPP_ESBUILD_MODULE: path.join(dependency, "lib", "main.js"), TMPDIR: job },
       })
-      if (result.code !== 0) throw new SubappPackageError(`隔离构建 worker 失败：${result.stderr || `exit ${result.code ?? "unknown"}`}`)
-    } finally {
-      sandbox.dispose()
-    }
+      let stderr = ""
+      let timedOut = false
+      const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL") }, buildTimeoutMs)
+      child.stderr.on("data", chunk => { stderr = `${stderr}${String(chunk)}`.slice(-8_192) })
+      child.once("error", error => { clearTimeout(timer); reject(error) })
+      child.once("close", code => { clearTimeout(timer); resolve({ code, stderr, timedOut }) })
+    })
+    if (result.timedOut) throw new SubappPackageError("隔离构建超过时间上限。")
+    if (result.code !== 0) throw new SubappPackageError(`隔离构建 worker 失败：${result.stderr || `exit ${result.code ?? "unknown"}`}`)
   }
-}
-
-/** 复制普通文件而非解析链接；快照中的输入不再与工作区共享可变文件。 */
-const snapshotSource = async (source: string, target: string): Promise<void> => {
-  const root = await lstat(source)
-  if (!root.isDirectory() || root.isSymbolicLink()) throw new SubappPackageError("Subapp 源码目录不能是符号链接。")
-  const sourceRoot = await realpath(source)
-  let bytes = 0
-  let entries = 0
-  const walk = async (directory: string, destination: string): Promise<void> => {
-    await mkdir(destination)
-    for (const name of await readdir(directory)) {
-      if (++entries > 10_000) throw new SubappPackageError("Subapp 源码文件数量超过上限。")
-      const filename = path.join(directory, name)
-      const stat = await lstat(filename)
-      if (stat.isSymbolicLink()) throw new SubappPackageError("Subapp 源码不允许符号链接。")
-      const actual = await realpath(filename)
-      if (!actual.startsWith(`${sourceRoot}${path.sep}`)) throw new SubappPackageError("Subapp 源码路径越过源码目录。")
-      if (stat.isDirectory()) await walk(filename, path.join(destination, name))
-      else if (stat.isFile()) {
-        if (stat.nlink !== 1) throw new SubappPackageError("Subapp 源码不允许硬链接。")
-        const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW)
-        try {
-          const opened = await file.stat()
-          if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || await realpath(filename) !== actual)
-            throw new SubappPackageError("Subapp 源码在构建时发生变化。")
-          bytes += opened.size
-          if (bytes > 20 * 1024 * 1024) throw new SubappPackageError("Subapp 源码超过大小上限。")
-          const contents = Buffer.alloc(opened.size + 1)
-          let offset = 0
-          while (offset < contents.length) {
-            const { bytesRead } = await file.read(contents, offset, contents.length - offset, offset)
-            if (bytesRead === 0) break
-            offset += bytesRead
-          }
-          if (offset !== opened.size) throw new SubappPackageError("Subapp 源码在构建时发生变化。")
-          await writeFile(path.join(destination, name), contents.subarray(0, offset), { flag: "wx" })
-        } finally { await file.close() }
-      } else throw new SubappPackageError("Subapp 源码包含不支持的文件类型。")
-    }
-  }
-  await walk(source, target)
 }

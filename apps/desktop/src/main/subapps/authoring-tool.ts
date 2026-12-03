@@ -1,11 +1,8 @@
-import { constants } from "node:fs"
-import { lstat, open, realpath } from "node:fs/promises"
+import { lstat, realpath } from "node:fs/promises"
 import path from "node:path"
 
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable"
 import { Type } from "typebox"
-import type { SubappPackageManifest } from "@pi/shared-types"
-
 import type { SubappPlatform } from "./platform.ts"
 
 const schema = Type.Object({
@@ -34,14 +31,11 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
     replay: "unsafe",
     async execute(args) {
       const source = resolveSource(input.workspaceRoot, args.sourceDirectory)
-      await assertSourceBoundary(input.workspaceRoot, source)
-      const manifestPath = path.join(source, "manifest.json")
-      const manifest = await readManifest(manifestPath).catch(() => undefined)
-      if (manifest === undefined) return { isError: true, output: [{ type: "text" as const, text: "无法读取 subapp manifest.json。请确认文件存在且为有效 JSON。" }] }
+      const sourceBoundary = await assertSourceBoundary(input.workspaceRoot, source)
       try {
-        const candidate = await input.platform.buildInstallCandidate({ manifest, source, trustedSenderId: input.trustedSenderId() })
+        const candidate = await input.platform.buildInstallCandidate({ source, sourceBoundary, trustedSenderId: input.trustedSenderId() })
         input.onCandidate(candidate.candidateId)
-        return { output: [{ type: "text" as const, text: `已生成 Subapp 安装候选：${candidate.candidateId}\n主窗口已打开安装确认；安装前仍需由用户审核名称、权限和发布者状态。` }], details: { candidateId: candidate.candidateId, packageHash: candidate.packageHash, name: manifest.name } }
+        return { output: [{ type: "text" as const, text: `已生成 Subapp 安装候选：${candidate.candidateId}\n主窗口已打开安装确认；安装前仍需由用户审核名称、权限和发布者状态。` }], details: { candidateId: candidate.candidateId, packageHash: candidate.packageHash, name: candidate.manifest?.name } }
       } catch (error) {
         return { isError: true, output: [{ type: "text" as const, text: `Subapp 构建失败：${error instanceof Error ? error.message : String(error)}` }] }
       }
@@ -70,24 +64,7 @@ const resolveSource = (workspaceRoot: string, requested: string): string => {
   return source
 }
 
-const readManifest = async (filename: string): Promise<SubappPackageManifest> => {
-  const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW)
-  try {
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024) throw new Error("Subapp manifest 无效。")
-    const contents = Buffer.alloc(stat.size + 1)
-    let offset = 0
-    while (offset < contents.length) {
-      const { bytesRead } = await file.read(contents, offset, contents.length - offset, offset)
-      if (bytesRead === 0) break
-      offset += bytesRead
-    }
-    if (offset !== stat.size) throw new Error("Subapp manifest 在读取时发生变化。")
-    return JSON.parse(contents.subarray(0, offset).toString("utf8")) as SubappPackageManifest
-  } finally { await file.close() }
-}
-
-const assertSourceBoundary = async (workspaceRoot: string, source: string): Promise<void> => {
+const assertSourceBoundary = async (workspaceRoot: string, source: string): Promise<string> => {
   const root = path.resolve(workspaceRoot)
   const workspace = await realpath(root)
   const parts = path.relative(root, source).split(path.sep)
@@ -100,4 +77,5 @@ const assertSourceBoundary = async (workspaceRoot: string, source: string): Prom
   const allowed = path.join(workspace, "subapps")
   const actual = await realpath(source)
   if (!actual.startsWith(`${allowed}${path.sep}`)) throw new Error("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
+  return allowed
 }

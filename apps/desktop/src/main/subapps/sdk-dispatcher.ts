@@ -16,10 +16,10 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #storage = new Map<string, StorageBroker>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
-  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string; chargedTokens: number }>
+  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>
   readonly #charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
@@ -27,7 +27,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     this.#charge = charge
   }
 
-  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string }): Promise<unknown> {
+  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
     try {
       const result = await this.#dispatch(input)
       await this.#audit(input, "allowed")
@@ -38,7 +38,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
   }
 
-  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string }): Promise<unknown> {
+  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
+    input.signal?.throwIfAborted()
     const { installation, request } = input
     if (request.operation === "ai.run") {
       if (input.source !== "service") throw new SubappPackageError("AI run 仅允许 Subapp Service Runtime 请求。")
@@ -48,7 +49,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const prompt = request.payload["prompt"]
       if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
       if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
-      const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt })
+      const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt, signal: input.signal })
+      input.signal?.throwIfAborted()
       if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: result.chargedTokens })
       return { output: result.output }
     }
@@ -64,7 +66,9 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const normalizedMethod = method.toUpperCase()
       if (scope === undefined || !scope.scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scope.scopes.includes(`method:${normalizedMethod}`))
         throw new SubappPackageError("网络 host 或 method 不在最终 grant scope 中。")
-      const response = await fetch(url, { method: normalizedMethod, redirect: "manual", signal: AbortSignal.timeout(30_000) })
+      const timeout = AbortSignal.timeout(30_000)
+      const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
+      const response = await fetch(url, { method: normalizedMethod, redirect: "manual", signal })
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {})
         throw new SubappPackageError("Network Broker 不自动跟随重定向。")
@@ -85,7 +89,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const requestedPath = request.payload["path"]
       if (typeof requestedPath !== "string") throw new SubappPackageError("workspace path 必须是相对字符串。")
       const target = await this.#workspacePath(requestedPath, scope.scopes)
-      if (request.operation === "workspace.read") return await readFile(target, "utf8")
+      if (request.operation === "workspace.read") return await readFile(target, { encoding: "utf8", signal: input.signal })
       return (await readdir(target, { withFileTypes: true })).map(entry => entry.name)
     }
     if (request.operation === "system.notify") {
@@ -101,6 +105,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       return undefined
     }
     const storage = await this.#storageFor(installation.installationId)
+    input.signal?.throwIfAborted()
     if (request.operation === "storage.kv.get" || request.operation === "storage.kv.set") {
       if (!installation.grant.capabilities.includes("storage.kv")) throw new SubappPackageError("用户未授予 storage.kv capability。")
       const key = request.payload["key"]

@@ -37,6 +37,10 @@ export class SubappRuntimeManager {
     return this.#status.get(installationId)
   }
 
+  isCurrent(installationId: string, runtime: SubappRuntimeHandle): boolean {
+    return this.#active.get(installationId) === runtime
+  }
+
   async start(installationId: string): Promise<SubappRuntimeStatus> {
     const installation = await this.#installations.get(installationId)
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
@@ -72,8 +76,9 @@ export class SubappRuntimeManager {
   }
 
   /** Runtime Adapter 检测到 Service 崩溃时调用；先移除可调用 proxy，再把 installation 收敛为 failed。 */
-  async fail(installationId: string, message: string): Promise<void> {
+  async fail(installationId: string, message: string, expected?: SubappRuntimeHandle): Promise<void> {
     const runtime = this.#active.get(installationId)
+    if (expected !== undefined && runtime !== expected) return
     if (runtime !== undefined) {
       this.#active.delete(installationId)
       await runtime.stop()

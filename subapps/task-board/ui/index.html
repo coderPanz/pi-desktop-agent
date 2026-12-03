@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>任务清单</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; max-width: 640px; margin: 48px auto; padding: 0 20px; color: #252b35; }
+    form { display: flex; gap: 8px; } input { flex: 1; padding: 10px; } button { padding: 10px 16px; }
+    li { padding: 8px 0; } #message { color: #a32d2d; min-height: 1.5em; }
+  </style>
+</head>
+<body>
+  <h1>任务清单</h1>
+  <form id="task-form"><input id="title" aria-label="任务名称" maxlength="120" required><button type="submit">添加</button></form>
+  <p id="message" role="status"></p>
+  <ul id="tasks"></ul>
+  <script>
+    const form = document.getElementById("task-form")
+    const title = document.getElementById("title")
+    const message = document.getElementById("message")
+    const tasks = document.getElementById("tasks")
+    const refresh = async () => {
+      const items = await window.piSubapp.service.call("list_tasks", {})
+      tasks.replaceChildren(...items.map(item => { const row = document.createElement("li"); row.textContent = item.title; return row }))
+    }
+    form.addEventListener("submit", async event => {
+      event.preventDefault()
+      const value = title.value.trim()
+      if (!value) return
+      form.querySelector("button").disabled = true
+      message.textContent = ""
+      try { await window.piSubapp.service.call("create_task", { title: value }); title.value = ""; await refresh() }
+      catch (error) { message.textContent = error.message }
+      finally { form.querySelector("button").disabled = false }
+    })
+    refresh().catch(error => { message.textContent = error.message })
+  </script>
+</body>
+</html>

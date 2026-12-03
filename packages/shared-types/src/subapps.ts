@@ -45,6 +45,14 @@ export interface SubappPackageSignature {
   signature: string
 }
 
+export interface SubappServiceMethod {
+  name: string
+  inputSchema: Record<string, unknown>
+  outputSchema: Record<string, unknown>
+  allowedCallers: readonly "ui"[]
+  requiredCapabilities: readonly SubappCapabilityName[]
+}
+
 export interface SubappPackageManifest {
   formatVersion: 1
   apiVersion: 1
@@ -57,7 +65,7 @@ export interface SubappPackageManifest {
   name: string
   description: string
   ui: { entry: "ui/index.html" }
-  service: { entry: "service/index.js" }
+  service: { entry: "service/index.js"; methods?: readonly SubappServiceMethod[] }
   /** Origin allowlist enforced by the Host before any external iframe navigation. */
   embedOrigins?: readonly string[]
   /** Origins an embedded frame may navigate to for authentication; they are not iframe entry points. */
@@ -159,7 +167,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call"
 
 export interface SubappSdkRequest {
   operation: SubappSdkOperation

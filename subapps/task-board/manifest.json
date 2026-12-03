@@ -1,0 +1,49 @@
+{
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "packageId": "task-board",
+  "packageVersion": "1.0.0",
+  "name": "任务清单",
+  "description": "使用 Service 和托管数据创建与查看任务。",
+  "ui": { "entry": "ui/index.html" },
+  "service": {
+    "entry": "service/index.js",
+    "methods": [
+      {
+        "name": "create_task",
+        "allowedCallers": ["ui"],
+        "requiredCapabilities": ["storage.records"],
+        "inputSchema": {
+          "type": "object",
+          "properties": { "title": { "type": "string", "minLength": 1, "maxLength": 120 } },
+          "required": ["title"],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": { "id": { "type": "string" }, "title": { "type": "string" } },
+          "required": ["id", "title"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_tasks",
+        "allowedCallers": ["ui"],
+        "requiredCapabilities": ["storage.records"],
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+        "outputSchema": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "id": { "type": "string" }, "title": { "type": "string" } },
+            "required": ["id", "title"],
+            "additionalProperties": false
+          }
+        }
+      }
+    ]
+  },
+  "capabilities": [
+    { "name": "storage.records", "required": true, "reason": "保存任务清单。" }
+  ]
+}

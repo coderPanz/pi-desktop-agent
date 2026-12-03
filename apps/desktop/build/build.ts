@@ -5,7 +5,8 @@
  *   tsx build/build.ts --gate    只构建 main，并用 Electron 跑存储验证
  */
 import { spawn } from "node:child_process" // 创建子进程-跑程序
-import { copyFile, mkdir } from "node:fs/promises"
+import { chmod, copyFile, mkdir } from "node:fs/promises"
+import { createRequire } from "node:module"
 import path from "node:path"
 import { fileURLToPath } from "node:url" // 将 file URL 转为标准 path
 
@@ -86,6 +87,23 @@ async function buildSubappWorker(): Promise<void> {
   const directory = path.join(outDir, "build")
   await mkdir(directory, { recursive: true })
   await copyFile(path.join(appRoot, "build/subapp-build-worker.mjs"), path.join(directory, "subapp-build-worker.mjs"))
+  // electron-builder 的 pnpm 依赖扫描可能遗漏 esbuild；worker 使用显式打包的固定版本。
+  const require = createRequire(import.meta.url)
+  const esbuildRoot = path.dirname(require.resolve("esbuild/package.json"))
+  const requireEsbuild = createRequire(path.join(esbuildRoot, "package.json"))
+  const binaryName = process.platform === "win32" ? "esbuild.exe" : "esbuild"
+  const binaryPath = process.platform === "win32" ? binaryName : `bin/${binaryName}`
+  const esbuildBinary = requireEsbuild.resolve(`@esbuild/${process.platform}-${process.arch}/${binaryPath}`)
+  const vendor = path.join(directory, "vendor/esbuild")
+  await mkdir(path.join(vendor, "lib"), { recursive: true })
+  await mkdir(path.join(vendor, "bin"), { recursive: true })
+  await Promise.all([
+    copyFile(path.join(esbuildRoot, "lib/main.js"), path.join(vendor, "lib/main.js")),
+    copyFile(path.join(esbuildRoot, "package.json"), path.join(vendor, "package.json")),
+    copyFile(path.join(esbuildRoot, "LICENSE.md"), path.join(vendor, "LICENSE.md")),
+    copyFile(esbuildBinary, path.join(vendor, "bin", binaryName)),
+  ])
+  if (process.platform !== "win32") await chmod(path.join(vendor, "bin", binaryName), 0o755)
 }
 
 // 构建渲染进程

@@ -19,6 +19,7 @@ asar: true
 asarUnpack:
   - "node_modules/@esbuild/**/*"
   - "node_modules/esbuild/**/*"
+  - "dist/build/vendor/esbuild/**/*"
 
 # 使用当前平台已安装的依赖，跳过重建以加快打包。
 npmRebuild: false

@@ -6,6 +6,7 @@ import type { SubappInstallCandidate, SubappPackageManifest, SubappPackageSignat
 
 import { validateSubappExtensionManifest } from "./extension-manifest.ts"
 import { SubappPackageTrustStore } from "./package-trust.ts"
+import { validateServiceMethods } from "./service-schema.ts"
 
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
@@ -155,6 +156,10 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
   if (manifest.name.trim() === "" || manifest.description.trim() === "") throw new SubappPackageError("package 必须包含名称和描述。")
   if (manifest.ui.entry !== "ui/index.html" || manifest.service.entry !== "service/index.js")
     throw new SubappPackageError("当前 package format 只允许固定的 UI / Service 入口。")
+  if (manifest.service.methods !== undefined) {
+    try { validateServiceMethods(manifest.service.methods, manifest.capabilities.map(capability => capability.name)) }
+    catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "Service 方法声明无效。") }
+  }
   if (manifest.extension !== undefined) {
     validateSubappExtensionManifest(manifest.extension)
     const requested = new Set(manifest.capabilities.map(capability => capability.name))

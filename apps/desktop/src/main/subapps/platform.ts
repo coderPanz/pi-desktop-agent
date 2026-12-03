@@ -68,6 +68,9 @@ export class SubappPlatform {
   #sidebarCollapsed = false
   #resizeListener: (() => void) | undefined
   readonly #uninstalling = new Set<string>()
+  readonly #installationOperations = new Map<string, Promise<void>>()
+  readonly #crashedInstallations = new Set<string>()
+  #closing = false
 
   private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; buildWorker: string; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
@@ -108,9 +111,14 @@ export class SubappPlatform {
     const diagnostics = new SubappDiagnostics(input.dataRoot)
     const migrations = new SubappStorageMigrations(input.dataRoot)
     const loadPackageTrust = input.loadPackageTrust ?? (async () => input.packageTrust ?? new SubappPackageTrustStore())
-    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities }), usage => jobResources.charge(usage))
+    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal }), usage => jobResources.charge(usage))
     const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
-    const jobs = new SubappJobScheduler({ dataRoot: input.dataRoot, executor: createElectronSubappJobExecutor(), canExecute: async installationId => (await installations.get(installationId))?.state === "ready" })
+    const jobs = new SubappJobScheduler({
+      dataRoot: input.dataRoot,
+      executor: createElectronSubappJobExecutor(),
+      canExecute: async installationId => runtimes.status(installationId)?.service === "ready" && (await installations.get(installationId))?.state === "ready",
+      onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
+    })
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
     const runtimes = new SubappRuntimeManager({
       installations,
@@ -121,7 +129,13 @@ export class SubappPlatform {
         resolvePackage: async installation => (await resolvePackage(input.dataRoot, installation, await loadPackageTrust())).directory,
         dispatcher: sdk,
         // 只为获授权的子页面放宽嵌入限制，其余 CSP 仍由 Chromium 执行。
-        onServiceCrash: (installationId, message) => { void runtimes.fail(installationId, message) },
+        onServiceCrash: (installationId, message, runtime) => {
+          if (!runtimes.isCurrent(installationId, runtime) || self.#closing) return
+          self.#crashedInstallations.add(installationId)
+          jobs.pauseInstallation(installationId)
+          void self.#withInstallationOperation(installationId, async () => await runtimes.fail(installationId, message, runtime))
+            .catch(error => console.error("[subapp] Service 崩溃处理失败", error))
+        },
         onUiClose: installationId => onUiClose.current?.(installationId),
       }),
     })
@@ -146,16 +160,21 @@ export class SubappPlatform {
       diagnostics,
       migrations,
     })
+    const platform = self
     onUiClose.current = installationId => {
-      if (self.#visibleInstallationId !== installationId) return
-      self.closeUi(installationId)
-      if (!self.#host.isDestroyed()) self.#host.webContents.send("pi:subapps:ui-closed", installationId)
+      if (platform.#visibleInstallationId !== installationId) return
+      platform.closeUi(installationId)
+      if (!platform.#host.isDestroyed()) platform.#host.webContents.send("pi:subapps:ui-closed", installationId)
     }
-    return self
+    return platform
   }
 
   /** 数据迁移尚未实现时只允许兼容的升级；权限扩大必须重新确认。 */
   async upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number }): Promise<SubappInstallation> {
+    return await this.#withInstallationOperation(input.installationId, async () => await this.#upgradeFromCandidate(input))
+  }
+
+  async #upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number }): Promise<SubappInstallation> {
     const current = await this.installations.get(input.installationId)
     if (current === undefined) throw new SubappPackageError("installation 不存在。")
     const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
@@ -184,6 +203,7 @@ export class SubappPlatform {
         .filter(capability => requests.has(capability.name))
         .map(capability => ({ ...capability, scopes: capability.scopes.filter(scope => (requests.get(capability.name)?.scopes ?? []).includes(scope)) })),
     }
+    await this.jobs.suspendInstallation(current.installationId)
     await this.runtimes.disable(current.installationId)
     let begun = false
     try {
@@ -206,17 +226,23 @@ export class SubappPlatform {
   }
 
   async enqueueJob(installationId: string, input: Record<string, unknown> = {}) {
-    const installation = await this.installations.get(installationId)
-    if (installation?.state !== "ready") throw new SubappPackageError("仅 ready 的 Subapp 可以创建后台 Job。")
-    return await this.jobs.enqueue({ installationId, trigger: "manual", input })
+    return await this.#withInstallationOperation(installationId, async () => {
+      const installation = await this.installations.get(installationId)
+      if (installation?.state !== "ready") throw new SubappPackageError("仅 ready 的 Subapp 可以创建后台 Job。")
+      return await this.jobs.enqueue({ installationId, trigger: "manual", input })
+    })
   }
 
-  async buildInstallCandidate(input: { manifest: SubappPackageManifest; source: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
-    if (input.manifest.minimumHostVersion !== undefined && compareSemver(this.#hostVersion, input.manifest.minimumHostVersion) < 0) throw new SubappPackageError(`当前 Host ${this.#hostVersion} 低于 Subapp 最低版本 ${input.manifest.minimumHostVersion}。`)
+  async buildInstallCandidate(input: { manifest?: SubappPackageManifest; source: string; sourceBoundary?: string; trustedSenderId: number; ttlMs?: number }): Promise<SubappInstallCandidate> {
     const local = await this.#prepareLocalBuild?.()
     const builder = local === undefined ? this.#builder : new SubappPackageBuilder({ dataRoot: this.#dataRoot, worker: this.#buildWorker, sign: local.sign, trust: local.trust })
-    const published = await builder.buildAndPublish(input.manifest, input.source)
-    return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: input.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
+    const published = await builder.buildAndPublish(input.manifest, input.source, {
+      sourceBoundary: input.sourceBoundary,
+      validateManifest: manifest => {
+        if (manifest.minimumHostVersion !== undefined && compareSemver(this.#hostVersion, manifest.minimumHostVersion) < 0) throw new SubappPackageError(`当前 Host ${this.#hostVersion} 低于 Subapp 最低版本 ${manifest.minimumHostVersion}。`)
+      },
+    })
+    return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: published.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
 
   getInstallReview(input: { candidateId: string; trustedSenderId: number }): SubappInstallReview {
@@ -281,13 +307,20 @@ export class SubappPlatform {
 
   /** 主窗口管理动作；停掉 UI / Service 并撤销运行时 Tool proxy，保留 installation 以便用户后续显式启用。 */
   async disableInstallation(installationId: string): Promise<void> {
-    if (await this.installations.get(installationId) === undefined) throw new SubappPackageError("installation 不存在。")
-    this.closeUi(installationId)
-    await this.runtimes.disable(installationId)
+    await this.#withInstallationOperation(installationId, async () => {
+      if (await this.installations.get(installationId) === undefined) throw new SubappPackageError("installation 不存在。")
+      this.closeUi(installationId)
+      await this.jobs.suspendInstallation(installationId)
+      await this.runtimes.disable(installationId)
+    })
   }
 
   /** 停止实例并删除其数据、任务和独立登录态；不可变安装包可能被其他实例引用。 */
   async uninstallInstallation(installationId: string): Promise<void> {
+    await this.#withInstallationOperation(installationId, async () => await this.#uninstallInstallation(installationId))
+  }
+
+  async #uninstallInstallation(installationId: string): Promise<void> {
     if (this.#uninstalling.has(installationId)) throw new SubappPackageError("该应用正在卸载。")
     this.#uninstalling.add(installationId)
     try {
@@ -295,17 +328,23 @@ export class SubappPlatform {
       if (installation === undefined) throw new SubappPackageError("installation 不存在。")
       if (!["ready", "disabled", "failed", "installed", "removing"].includes(installation.state)) throw new SubappPackageError("应用正在启动或升级，请稍后再卸载。")
       this.closeUi(installationId)
+      await this.jobs.suspendInstallation(installationId)
       if (installation.state !== "removing") {
         await this.runtimes.disable(installationId)
         await this.installations.transition(installationId, "removing")
       }
       await this.jobs.removeInstallation(installationId)
+      this.jobResources.removeInstallation(installationId)
       await this.aiSessions.closeInstallation(installationId)
       await this.#sdk.closeInstallation(installationId)
       const isolatedSession = session.fromPartition(`persist:subapp-${installationId}`)
       await isolatedSession.clearStorageData()
       await isolatedSession.clearCache()
+      const serviceSession = session.fromPartition(`subapp-rpc-${installationId}`)
+      await serviceSession.clearStorageData()
+      await serviceSession.clearCache()
       await this.installations.removeMetadata(installationId)
+      this.#crashedInstallations.delete(installationId)
     } finally {
       this.#uninstalling.delete(installationId)
     }
@@ -342,14 +381,20 @@ export class SubappPlatform {
   }
 
   async enableInstallation(installationId: string): Promise<void> {
-    const installation = await this.installations.get(installationId)
-    if (installation === undefined) throw new SubappPackageError("installation 不存在。")
-    if (installation.state !== "disabled" && installation.state !== "failed") throw new SubappPackageError("仅已停用或启动失败的应用可以重新启用。")
-    await this.#startInstallation(installationId)
+    await this.#withInstallationOperation(installationId, async () => {
+      const installation = await this.installations.get(installationId)
+      if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+      if (installation.state !== "disabled" && installation.state !== "failed") throw new SubappPackageError("仅已停用或启动失败的应用可以重新启用。")
+      await this.#startInstallation(installationId)
+    })
   }
 
   /** Host / 用户撤销 grant 时立即停 Runtime 并卸载所有主对话 Tool Proxy；不允许在旧 Runtime 内热降权。 */
   async revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {
+    return await this.#withInstallationOperation(installationId, async () => await this.#revokeCapabilities(installationId, capabilities))
+  }
+
+  async #revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {
     const installation = await this.installations.get(installationId)
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
     const revoked = new Set(capabilities)
@@ -359,6 +404,7 @@ export class SubappPlatform {
       scopedCapabilities: installation.grant.scopedCapabilities.filter(capability => !revoked.has(capability.name)),
     }
     this.closeUi(installationId)
+    await this.jobs.suspendInstallation(installationId)
     await this.runtimes.disable(installationId)
     await this.installations.updateGrant(installationId, grant)
     return (await this.installations.get(installationId)) ?? installation
@@ -381,11 +427,15 @@ export class SubappPlatform {
   }
 
   async close(): Promise<void> {
+    this.#closing = true
+    this.jobs.beginShutdown()
     if (this.#resizeListener !== undefined) this.#host.removeListener("resize", this.#resizeListener)
     this.#resizeListener = undefined
     this.closeActiveUi()
     await this.#uiOperation
+    await Promise.allSettled([...this.#installationOperations.values()])
     await this.runtimes.stopAll()
+    await this.jobs.waitForRunning()
     this.#extensions.close()
     await this.#sdk.close()
     await this.aiSessions.close()
@@ -395,9 +445,12 @@ export class SubappPlatform {
     const installation = await this.installations.get(installationId)
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
     try {
+      this.#crashedInstallations.delete(installationId)
       await this.runtimes.start(installationId)
       const manifest = (await this.#resolvePackage(installation)).manifest
       this.#extensions.install({ packageId: installation.packageId, installationId, extension: manifest.extension, grant: installation.grant })
+      if (this.#crashedInstallations.has(installationId)) throw new SubappPackageError("Subapp Service 在启动期间崩溃。")
+      this.jobs.resumeInstallation(installationId)
       if (options.resumeJobs !== false) void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
     } catch (error) {
       await this.runtimes.fail(installationId, error instanceof Error ? error.message : String(error))
@@ -407,6 +460,16 @@ export class SubappPlatform {
 
   async #resolvePackage(reference: { packageId: string; packageVersion: string; packageHash: string }): Promise<{ directory: string; manifest: SubappPackageManifest }> {
     return await resolvePackage(this.#dataRoot, reference, await this.#loadPackageTrust())
+  }
+
+  async #withInstallationOperation<T>(installationId: string, operation: () => Promise<T>): Promise<T> {
+    if (this.#closing) throw new SubappPackageError("Subapp Host 正在关闭。")
+    const previous = this.#installationOperations.get(installationId) ?? Promise.resolve()
+    const current = previous.then(operation)
+    const settled = current.then(() => {}, () => {})
+    this.#installationOperations.set(installationId, settled)
+    try { return await current }
+    finally { if (this.#installationOperations.get(installationId) === settled) this.#installationOperations.delete(installationId) }
   }
 }
 

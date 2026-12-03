@@ -9,6 +9,8 @@ const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const maxInputBytes = 64 * 1024
 
 export interface SubappJobExecutor {
+  /** Electron 执行器会先销毁旧 Service 并等待在途操作，再结束被取消的任务。 */
+  readonly settlesCancellation?: boolean
   execute(job: SubappJob, signal: AbortSignal, reportProgress: (progress: NonNullable<SubappJob["progress"]>) => Promise<void>): Promise<void>
 }
 
@@ -19,8 +21,10 @@ export class SubappJobScheduler {
   readonly #executor: SubappJobExecutor
   readonly #running = new Map<string, AbortController>()
   readonly #runningTasks = new Map<string, Promise<void>>()
+  readonly #runningInstallations = new Map<string, string>()
   readonly #mutations = new Map<string, Promise<void>>()
   readonly #removedInstallations = new Set<string>()
+  readonly #suspendedInstallations = new Set<string>()
   readonly #cancelled = new Set<string>()
   readonly #concurrency: number
   readonly #perInstallationConcurrency: number
@@ -32,6 +36,7 @@ export class SubappJobScheduler {
   readonly #canExecute?: (installationId: string) => Promise<boolean>
   #draining = false
   #drainAgain = false
+  #shuttingDown = false
 
   constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
     this.#root = path.join(path.resolve(input.dataRoot), "subapps", "jobs")
@@ -48,6 +53,7 @@ export class SubappJobScheduler {
 
   async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown> }): Promise<SubappJob> {
     if (!installationIdPattern.test(input.installationId)) throw new Error("Subapp Job installationId 无效。")
+    if (this.#shuttingDown) throw new Error("Subapp Host 正在关闭，无法创建 Job。")
     if (this.#removedInstallations.has(input.installationId)) throw new Error("Subapp 正在卸载，无法创建 Job。")
     const payload = input.input ?? {}
     const queued = await this.#queued()
@@ -83,6 +89,7 @@ export class SubappJobScheduler {
     const active = this.#running.get(jobId)
     if (active !== undefined) active.abort()
     try {
+      if (active !== undefined && this.#executor.settlesCancellation === true) await this.#runningTasks.get(jobId)
       await this.#mutate(jobId, job => job === undefined || job.state === "succeeded" || job.state === "failed" || job.state === "cancelled" ? undefined : { ...job, state: "cancelled", updatedAt: Date.now() })
     } finally { this.#cancelled.delete(jobId) }
   }
@@ -99,6 +106,26 @@ export class SubappJobScheduler {
     await Promise.all(jobs.map(async job => await rm(this.#file(job.jobId), { force: true })))
   }
 
+  /** 暂停派发并等待运行中的任务停止；排队任务留待显式重新启用。 */
+  async suspendInstallation(installationId: string): Promise<void> {
+    this.pauseInstallation(installationId)
+    const running = [...this.#runningInstallations].filter(([, id]) => id === installationId).map(([jobId]) => jobId)
+    await Promise.all(running.map(async jobId => await this.cancel(jobId)))
+  }
+
+  pauseInstallation(installationId: string): void {
+    if (!installationIdPattern.test(installationId)) throw new Error("Subapp Job installationId 无效。")
+    this.#suspendedInstallations.add(installationId)
+  }
+
+  resumeInstallation(installationId: string): void {
+    this.#suspendedInstallations.delete(installationId)
+  }
+
+  /** 正常关闭时保存未完成的任务，供下一次启动恢复。 */
+  beginShutdown(): void { this.#shuttingDown = true }
+  async waitForRunning(): Promise<void> { await Promise.allSettled([...this.#runningTasks.values()]) }
+
   /** 重启恢复：原来 running 的任务收敛为 queued；Host 决定何时 drain。 */
   async recover(): Promise<void> {
     const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
@@ -111,6 +138,7 @@ export class SubappJobScheduler {
   }
 
   async drain(): Promise<void> {
+    if (this.#shuttingDown) return
     if (this.#draining) { this.#drainAgain = true; return }
     this.#draining = true
     try {
@@ -120,13 +148,16 @@ export class SubappJobScheduler {
         const queued = await this.#queued()
         for (const job of queued) {
           if (this.#running.size >= this.#concurrency) break
-          if (this.#removedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
+          if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
           if ((this.#runningByInstallation.get(job.installationId) ?? 0) >= this.#perInstallationConcurrency) continue
           if (this.#canExecute !== undefined && !await this.#canExecute(job.installationId)) continue
-          if (this.#removedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
+          if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
           const task = this.#run(job)
           this.#runningTasks.set(job.jobId, task)
-          void task.finally(() => this.#runningTasks.delete(job.jobId))
+          void task.then(() => this.#runningTasks.delete(job.jobId), error => {
+            this.#runningTasks.delete(job.jobId)
+            console.error("[subapp] Job 调度失败", error)
+          })
         }
       } while (this.#drainAgain)
     } finally {
@@ -137,6 +168,7 @@ export class SubappJobScheduler {
   async #run(job: SubappJob): Promise<void> {
     const controller = new AbortController()
     this.#running.set(job.jobId, controller)
+    this.#runningInstallations.set(job.jobId, job.installationId)
     this.#runningByInstallation.set(job.installationId, (this.#runningByInstallation.get(job.installationId) ?? 0) + 1)
     let timedOut = false
     let timeout: ReturnType<typeof setTimeout> | undefined
@@ -151,12 +183,14 @@ export class SubappJobScheduler {
     } catch (error) {
       await this.#mutate(job.jobId, current => {
         if (current?.state !== "running") return undefined
+        if (this.#shuttingDown && !controller.signal.aborted) return { ...current, state: "queued", updatedAt: Date.now(), error: undefined }
         if (!controller.signal.aborted && current.attempt + 1 < this.#maxAttempts) return { ...current, state: "queued", attempt: current.attempt + 1, updatedAt: Date.now(), error: { code: "job_retry", message: "Subapp Job 将由 Host Scheduler 重试。" } }
         return { ...current, state: controller.signal.aborted && !timedOut ? "cancelled" : "failed", updatedAt: Date.now(), error: controller.signal.aborted && !timedOut ? undefined : { code: timedOut ? "job_timeout" : "job_failed", message: timedOut ? "Subapp Job 超过运行时长上限。" : error instanceof Error ? error.message : String(error) } }
       })
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
       this.#running.delete(job.jobId)
+      this.#runningInstallations.delete(job.jobId)
       const remaining = (this.#runningByInstallation.get(job.installationId) ?? 1) - 1
       if (remaining <= 0) this.#runningByInstallation.delete(job.installationId)
       else this.#runningByInstallation.set(job.installationId, remaining)

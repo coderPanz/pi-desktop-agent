@@ -7,7 +7,8 @@ const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, 
   await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
 
 type ToolHandler = (args: unknown) => Promise<{ output: string; structuredOutput: unknown }> | { output: string; structuredOutput: unknown }
-type JobHandler = (input: Record<string, unknown>, job: { reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }) => Promise<void> | void
+type JobHandler = (input: Record<string, unknown>, job: { id: string; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void>; isCancelled: () => boolean; onCancel: (listener: () => void) => () => void }) => Promise<void> | void
+type ServiceHandler = (input: unknown, context: { isCancelled: () => boolean; onCancel: (listener: () => void) => () => void }) => Promise<unknown> | unknown
 const toolHandlers = new Map<string, ToolHandler>()
 ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; toolName: string; args: unknown }) => {
   const handler = toolHandlers.get(request.toolName)
@@ -17,13 +18,61 @@ ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; 
   )
 })
 const jobHandlers = new Map<string, JobHandler>()
+const activeJobs = new Map<string, { cancelled: boolean; listeners: Set<() => void> }>()
+ipcRenderer.on("pi-subapp:job-cancel", (_event, request: { jobId: string }) => {
+  const state = activeJobs.get(request.jobId)
+  if (state === undefined || state.cancelled) return
+  state.cancelled = true
+  for (const listener of state.listeners) { try { listener() } catch { /* 单个回调不能阻止其他回调。 */ } }
+  state.listeners.clear()
+})
 ipcRenderer.on("pi-subapp:job-request", (_event, request: { jobId: string; input: Record<string, unknown> }) => {
   const handler = jobHandlers.get("default")
-  const job = { reportProgress: async (progress: { current: number; total?: number; message?: string }): Promise<void> => await ipcRenderer.invoke("pi-subapp:job-progress", { jobId: request.jobId, progress }) }
-  void Promise.resolve(handler?.(request.input, job)).then(
+  const state = { cancelled: false, listeners: new Set<() => void>() }
+  activeJobs.set(request.jobId, state)
+  const job = {
+    id: request.jobId,
+    reportProgress: async (progress: { current: number; total?: number; message?: string }): Promise<void> => await ipcRenderer.invoke("pi-subapp:job-progress", { jobId: request.jobId, progress }),
+    isCancelled: (): boolean => state.cancelled,
+    onCancel: (listener: () => void): (() => void) => {
+      if (state.cancelled) { listener(); return () => {} }
+      state.listeners.add(listener)
+      return () => { state.listeners.delete(listener) }
+    },
+  }
+  void Promise.resolve().then(async () => await handler?.(request.input, job)).then(
     () => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: handler !== undefined }),
     error => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: false, message: error instanceof Error ? error.message : "Subapp Job 执行失败。" }),
-  )
+  ).catch(() => {}).finally(() => { activeJobs.delete(request.jobId); state.listeners.clear() })
+})
+
+const serviceHandlers = new Map<string, ServiceHandler>()
+const activeServiceCalls = new Map<string, { cancelled: boolean; listeners: Set<() => void> }>()
+ipcRenderer.on("pi-subapp:service-cancel", (_event, request: { requestId: string }) => {
+  const state = activeServiceCalls.get(request.requestId)
+  if (state === undefined || state.cancelled) return
+  state.cancelled = true
+  for (const listener of state.listeners) { try { listener() } catch { /* 单个回调不能阻止其他回调。 */ } }
+  state.listeners.clear()
+})
+ipcRenderer.on("pi-subapp:service-request", (_event, request: { requestId: string; method: string; input: unknown }) => {
+  const handler = serviceHandlers.get(request.method)
+  const state = { cancelled: false, listeners: new Set<() => void>() }
+  activeServiceCalls.set(request.requestId, state)
+  const context = {
+    isCancelled: (): boolean => state.cancelled,
+    onCancel: (listener: () => void): (() => void) => {
+      if (state.cancelled) { listener(); return () => {} }
+      state.listeners.add(listener)
+      return () => { state.listeners.delete(listener) }
+    },
+  }
+  void Promise.resolve().then(async () => {
+    if (handler === undefined) return await ipcRenderer.invoke("pi-subapp:service-result", { requestId: request.requestId, ok: false, message: "Service 未注册该方法。" })
+    const value = await handler(request.input, context)
+    return await ipcRenderer.invoke("pi-subapp:service-result", { requestId: request.requestId, ok: true, value })
+  }).catch(async () => await ipcRenderer.invoke("pi-subapp:service-result", { requestId: request.requestId, ok: false, message: "Service 方法执行失败。" }).catch(() => {}))
+    .finally(() => { activeServiceCalls.delete(request.requestId); state.listeners.clear() })
 })
 
 // 拖放可携带本机 File 内容；没有显式 Host capability 的 Subapp 一律不能接收它。
@@ -41,7 +90,8 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.records", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "ai.run"])
+const features = new Set(["storage.kv", "storage.records", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "ai.run", "service.call"])
+let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
   supports: (feature: string): boolean => features.has(feature),
@@ -71,6 +121,47 @@ const api = Object.freeze({
   ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt }) }),
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
   jobs: Object.freeze({ handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) } }),
+  service: Object.freeze({
+    handle: (name: string, handler: ServiceHandler): void => {
+      if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || typeof handler !== "function") throw new Error("Subapp Service 方法无效。")
+      if (serviceHandlers.has(name)) throw new Error("Subapp Service 方法已注册。")
+      serviceHandlers.set(name, handler)
+    },
+    start: (method: string, input: unknown, timeoutMs?: number): { result: Promise<unknown>; cancel: () => void } => {
+      const callId = String(++nextServiceCall)
+      const cancel = (): void => { void ipcRenderer.invoke("pi-subapp:service-cancel", { callId }).catch(() => {}) }
+      const result = (async () => {
+        const response = await invoke<{ ok: true; value: unknown } | { ok: false; code: string; message: string }>("service.call", { callId, method, input, timeoutMs })
+        if (!response.ok) throw new Error(`${response.code}: ${response.message}`)
+        return response.value
+      })()
+      return { result, cancel }
+    },
+  }),
 })
 
-contextBridge.exposeInMainWorld("piSubapp", api)
+// AbortSignal 不能直接跨 contextBridge；监听器留在页面世界，桥接只接收取消函数。
+contextBridge.exposeInMainWorld("__piSubappBridge", api)
+contextBridge.executeInMainWorld({ func: () => {
+  const bridge = (globalThis as unknown as { __piSubappBridge: typeof api }).__piSubappBridge
+  const serviceError = (message: string): Error & { code: string } => {
+    const error = new Error(message) as Error & { code: string }
+    error.name = "SubappServiceError"
+    error.code = /^([a-z_]+):/.exec(message)?.[1] ?? "runtime_unavailable"
+    return error
+  }
+  const service = Object.freeze({
+    handle: bridge.service.handle,
+    call: async (method: string, input: unknown, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> => {
+      const signal = options.signal
+      if (signal?.aborted) throw serviceError("cancelled: Service 调用已取消。")
+      const pending = bridge.service.start(method, input, options.timeoutMs)
+      signal?.addEventListener("abort", pending.cancel, { once: true })
+      if (signal?.aborted) pending.cancel()
+      try { return await pending.result }
+      catch (error) { throw serviceError(error instanceof Error ? error.message : String(error)) }
+      finally { signal?.removeEventListener("abort", pending.cancel) }
+    },
+  })
+  Object.defineProperty(globalThis, "piSubapp", { value: Object.freeze({ ...bridge, service }), writable: false, configurable: false })
+} })
