@@ -183,7 +183,15 @@ export class DesktopRuntime {
       models: resolveModels,
       // 创建了 node 环境，用于执行 bash 命令
       env: createNodeEnvFactory({ workspace: paths.workspace }),
-      settings: () => ({ progress: { partialIntervalMs: 100 } }),
+      settings: () => ({
+        progress: { partialIntervalMs: 100 },
+        compaction: {
+          enabled: true,
+          reserveTokens: 16_384,
+          keepRecentTokens: 20_000,
+          backgroundTokens: 32_768,
+        },
+      }),
       log,
     })
 
