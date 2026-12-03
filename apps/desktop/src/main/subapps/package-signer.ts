@@ -12,6 +12,7 @@ export class SubappPackageSigner {
     if (!/^[a-zA-Z0-9._-]{1,128}$/.test(input.keyId) || input.privateKeyPem.trim() === "") throw new SubappPackageError("package signing key 配置无效。")
     this.#keyId = input.keyId; this.#privateKeyPem = input.privateKeyPem
   }
+  get keyId(): string { return this.#keyId }
   sign(packageHash: string): SubappPackageSignature {
     try {
       return { keyId: this.#keyId, algorithm: "ed25519", signature: sign(null, Buffer.from(`pi-subapp-package-v1:${packageHash}`), createPrivateKey(this.#privateKeyPem)).toString("base64") }
