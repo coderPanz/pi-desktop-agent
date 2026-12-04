@@ -6,7 +6,9 @@ import type { SubappInstallCandidate, SubappPackageManifest, SubappPackageSignat
 
 import { validateSubappExtensionManifest } from "./extension-manifest.ts"
 import { SubappPackageTrustStore } from "./package-trust.ts"
-import { validateServiceMethods } from "./service-schema.ts"
+import { validateJsonSchema, validateServiceMethods } from "./service-schema.ts"
+import { validateRecordModels } from "./record-models.ts"
+import { validateMigrationPlan } from "./migration-plan.ts"
 
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
@@ -152,9 +154,29 @@ export class SubappInstallCandidateStore {
 }
 
 const validateManifest = (manifest: SubappPackageManifest): void => {
-  if ((manifest.formatVersion !== 1 && manifest.formatVersion !== 2) || manifest.apiVersion !== 1) throw new SubappPackageError("不支持的 Subapp package / API 版本。")
+  if ((manifest.formatVersion !== 1 && manifest.formatVersion !== 2 && manifest.formatVersion !== 3) || manifest.apiVersion !== 1) throw new SubappPackageError("不支持的 Subapp package / API 版本。")
   if (manifest.minimumHostVersion !== undefined && !versionPattern.test(manifest.minimumHostVersion)) throw new SubappPackageError("minimumHostVersion 必须是 semver。")
-  if (manifest.storageSchemaVersion !== undefined && (!Number.isInteger(manifest.storageSchemaVersion) || manifest.storageSchemaVersion < 1)) throw new SubappPackageError("storageSchemaVersion 必须为正整数。")
+  if (manifest.storageSchemaVersion !== undefined && (!Number.isSafeInteger(manifest.storageSchemaVersion) || manifest.storageSchemaVersion < 1)) throw new SubappPackageError("storageSchemaVersion 必须为正整数。")
+  if (manifest.recordModels !== undefined) {
+    if (manifest.formatVersion !== 3 || manifest.storageSchemaVersion === undefined || !manifest.capabilities.some(capability => capability.name === "storage.records")) throw new SubappPackageError("记录模型需要 v3、storageSchemaVersion 和 storage.records。")
+    try { validateRecordModels(manifest.recordModels) }
+    catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "记录模型无效。") }
+  }
+  if (manifest.storageMigrations !== undefined) {
+    if (manifest.formatVersion !== 3 || manifest.storageSchemaVersion === undefined || !manifest.capabilities.some(capability => capability.name === "storage.records")) throw new SubappPackageError("数据迁移需要 v3、storageSchemaVersion 和 storage.records。")
+    try { validateMigrationPlan(manifest.storageMigrations, manifest.storageSchemaVersion) }
+    catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "数据迁移声明无效。") }
+  }
+  if (manifest.jobEvents !== undefined) {
+    if (manifest.formatVersion !== 3 || !manifest.capabilities.some(capability => capability.name === "jobs.manage") || !Array.isArray(manifest.jobEvents) || manifest.jobEvents.length === 0 || manifest.jobEvents.length > 32) throw new SubappPackageError("任务事件需要 v3、jobs.manage 和 1 至 32 个声明。")
+    const events = new Set<string>()
+    for (const event of manifest.jobEvents) {
+      if (typeof event !== "object" || event === null || Array.isArray(event) || Object.keys(event).some(key => !["name", "inputSchema"].includes(key)) || typeof event.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(event.name) || events.has(event.name)) throw new SubappPackageError("任务事件名称无效或重复。")
+      try { validateJsonSchema(event.inputSchema) } catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "任务事件 schema 无效。") }
+      if (event.inputSchema["type"] !== "object") throw new SubappPackageError("任务事件输入 schema 必须是 object。")
+      events.add(event.name)
+    }
+  }
   if (!idPattern.test(manifest.packageId) || !versionPattern.test(manifest.packageVersion))
     throw new SubappPackageError("packageId 或 packageVersion 格式无效。")
   if (manifest.name.trim() === "" || manifest.description.trim() === "") throw new SubappPackageError("package 必须包含名称和描述。")

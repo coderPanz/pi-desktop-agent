@@ -48,6 +48,8 @@ const assertSchema = (schema: unknown, depth: number): void => {
   if (type === "number" || type === "integer") checkRange(schema, "minimum", "maximum", false)
 }
 
+export const validateJsonSchema = (schema: unknown): void => { assertSchema(schema, 0) }
+
 const checkRange = (schema: Record<string, unknown>, min: string, max: string, nonnegative: boolean): void => {
   for (const key of [min, max]) {
     const value = schema[key]

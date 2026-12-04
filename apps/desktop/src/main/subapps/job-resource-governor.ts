@@ -1,6 +1,10 @@
 export type SubappJobResource = "aiTokens" | "networkBytes" | "blobBytes"
 
-/** Job 与 installation 双重资源账本；Broker / AI runner 接入时必须先 reserve，再执行副作用。 */
+export class SubappResourceQuotaError extends Error {
+  readonly code = "resource_quota_exceeded"
+}
+
+/** 进程内 Job 与 installation 资源账本；已消耗用量即使超限也会记入。 */
 export class SubappJobResourceGovernor {
   readonly #installation = new Map<string, Map<SubappJobResource, number>>()
   readonly #job = new Map<string, Map<SubappJobResource, number>>()
@@ -16,16 +20,27 @@ export class SubappJobResourceGovernor {
     }
   }
 
-  charge(input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }): void {
+  charge(input: { installationId: string; jobId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }): void {
     if (!Number.isSafeInteger(input.amount) || input.amount < 0) throw new Error("Subapp Job 资源用量无效。")
     const limit = this.#limits[input.resource]
     const installation = this.#usage(this.#installation, input.installationId, input.resource)
-    const job = this.#usage(this.#job, input.jobId, input.resource)
-    if (installation + input.amount > limit.installation) throw new Error(`Subapp installation ${input.resource} 配额不足。`)
-    if (job + input.amount > limit.job) throw new Error(`Subapp Job ${input.resource} 配额不足。`)
+    const job = input.jobId === undefined ? 0 : this.#usage(this.#job, input.jobId, input.resource)
+    const installationExceeded = input.amount === 0 ? installation >= limit.installation : installation + input.amount > limit.installation
+    const jobExceeded = input.jobId !== undefined && (input.amount === 0 ? job >= limit.job : job + input.amount > limit.job)
+    if (!input.consumed && installationExceeded) throw new SubappResourceQuotaError(`Subapp installation ${input.resource} 配额不足。`)
+    if (!input.consumed && jobExceeded) throw new SubappResourceQuotaError(`Subapp Job ${input.resource} 配额不足。`)
     this.#set(this.#installation, input.installationId, input.resource, installation + input.amount)
-    this.#set(this.#job, input.jobId, input.resource, job + input.amount)
-    this.#jobInstallation.set(input.jobId, input.installationId)
+    if (input.jobId !== undefined) {
+      this.#set(this.#job, input.jobId, input.resource, job + input.amount)
+      this.#jobInstallation.set(input.jobId, input.installationId)
+    }
+    if (installationExceeded) throw new SubappResourceQuotaError(`Subapp installation ${input.resource} 配额不足。`)
+    if (jobExceeded) throw new SubappResourceQuotaError(`Subapp Job ${input.resource} 配额不足。`)
+  }
+
+  installationUsage(installationId: string): Readonly<Record<SubappJobResource, number>> {
+    const values = this.#installation.get(installationId)
+    return { aiTokens: values?.get("aiTokens") ?? 0, networkBytes: values?.get("networkBytes") ?? 0, blobBytes: values?.get("blobBytes") ?? 0 }
   }
 
   usage(jobId: string): Readonly<Record<SubappJobResource, number>> {

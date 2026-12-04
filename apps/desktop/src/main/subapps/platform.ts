@@ -23,6 +23,8 @@ import { SubappJobScheduler } from "./job-scheduler.ts"
 import { SubappJobResourceGovernor } from "./job-resource-governor.ts"
 import { SubappDiagnostics } from "./diagnostics.ts"
 import { SubappStorageMigrations } from "./storage-migrations.ts"
+import { SubappStorageUpgrade } from "./storage-upgrade.ts"
+import { migrationSteps } from "./migration-plan.ts"
 import { assertSubappUpgradeCompatibility } from "./upgrade-compatibility.ts"
 import { SubappPackageTrustStore } from "./package-trust.ts"
 
@@ -64,6 +66,7 @@ export class SubappPlatform {
   readonly jobResources: SubappJobResourceGovernor
   readonly diagnostics: SubappDiagnostics
   readonly migrations: SubappStorageMigrations
+  readonly #storageUpgrade: SubappStorageUpgrade
   #visibleInstallationId: string | undefined
   #requestedInstallationId: string | undefined
   #uiGeneration = 0
@@ -95,6 +98,7 @@ export class SubappPlatform {
     this.jobResources = input.jobResources
     this.diagnostics = input.diagnostics
     this.migrations = input.migrations
+    this.#storageUpgrade = new SubappStorageUpgrade(input.dataRoot, input.migrations)
     this.#resizeListener = () => {
       if (this.#visibleInstallationId === undefined) return
       void this.runtimes.resizeUi(this.#visibleInstallationId, subappWorkspaceBounds(this.#host, this.#sidebarCollapsed)).catch(error => {
@@ -124,6 +128,7 @@ export class SubappPlatform {
         return runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && (job.origin !== "subapp" || installation.grant.capabilities.includes("jobs.manage"))
       },
       onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
+      onOccurrenceFinished: event => { jobResources.releaseJob(event.jobId) },
     })
     const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal, readWorkspace: async (filePath, signal) => {
       const result = await sdk.dispatch({ installation: request.installation, source: "service", request: { operation: "workspace.read", payload: { path: filePath } }, signal })
@@ -194,7 +199,7 @@ export class SubappPlatform {
     return platform
   }
 
-  /** 数据迁移尚未实现时只允许兼容的升级；权限扩大必须重新确认。 */
+  /** 权限扩大必须重新确认，数据变化只使用 Host 支持的声明式迁移。 */
   async upgradeFromCandidate(input: { installationId: string; candidateId: string; trustedSenderId: number }): Promise<SubappInstallation> {
     return await this.#withInstallationOperation(input.installationId, async () => await this.#upgradeFromCandidate(input))
   }
@@ -210,16 +215,23 @@ export class SubappPlatform {
     if (candidate.manifest.packageId !== current.packageId) throw new SubappPackageError("升级 candidate packageId 不匹配。")
     if ((current.state !== "ready" && current.state !== "disabled") || current.upgrade !== undefined || current.recovery !== undefined) throw new SubappPackageError("当前安装状态不允许升级。")
     if ((input.reviewToken === undefined) !== (input.grantedCapabilities === undefined)) throw new SubappPackageError("升级审核参数不完整。")
-    if (input.reviewToken !== undefined && input.reviewToken !== this.#upgradeReviewToken(candidate, current)) throw new SubappPackageError("安装状态或授权已改变，请重新审核升级。")
     const currentManifest = (await this.#resolvePackage(current)).manifest
     await this.#resolvePackage({ packageId: candidate.manifest.packageId, packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash })
     const schema = await this.migrations.version(current.installationId)
+    if (input.reviewToken !== undefined && input.reviewToken !== this.#upgradeReviewToken(candidate, current, schema)) throw new SubappPackageError("安装状态、授权或数据版本已改变，请重新审核升级。")
     assertSubappUpgradeCompatibility({ current: currentManifest, next: candidate.manifest, hostVersion: this.#hostVersion, currentStorageSchemaVersion: schema })
     const currentSchema = Math.max(schema, currentManifest.storageSchemaVersion ?? 0)
     const nextSchema = candidate.manifest.storageSchemaVersion ?? currentSchema
-    if (nextSchema !== currentSchema) throw new SubappPackageError("此升级需要数据迁移；当前 Host 尚不支持实际迁移。")
+    if (nextSchema < currentSchema) throw new SubappPackageError("升级 package 的 storage schema 不能低于当前版本。")
+    if (nextSchema === currentSchema && JSON.stringify(currentManifest.recordModels ?? []) !== JSON.stringify(candidate.manifest.recordModels ?? [])) throw new SubappPackageError("记录模型变化必须提高 schema 版本并声明迁移。")
+    let steps: ReturnType<typeof migrationSteps> = []
+    if (nextSchema > currentSchema) {
+      try { steps = migrationSteps(candidate.manifest.storageMigrations ?? [], currentSchema, nextSchema) }
+      catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "缺少数据迁移。") }
+    }
     if (input.reviewToken === undefined) {
-      if (currentManifest.formatVersion === 2 && candidate.manifest.formatVersion === 1)
+      if (nextSchema > currentSchema) throw new SubappPackageError("数据迁移需要用户审核并确认升级。")
+      if (currentManifest.formatVersion !== 1 && candidate.manifest.formatVersion === 1)
         throw new SubappPackageError("升级会允许 UI 直接写入存储，需要用户重新确认。")
       const previousRequests = new Map(currentManifest.capabilities.map(capability => [capability.name, capability]))
       for (const requested of candidate.manifest.capabilities) {
@@ -241,9 +253,11 @@ export class SubappPlatform {
         .filter(capability => requests.has(capability.name))
         .map(capability => ({ ...capability, scopes: capability.scopes.filter(scope => (requests.get(capability.name)?.scopes ?? []).includes(scope)) })),
       }
+    if (nextSchema > currentSchema && !grant.capabilities.includes("storage.records")) throw new SubappPackageError("数据迁移需要授予 storage.records。")
     // 候选只能被一个安装操作使用；完成全部校验后，在停止 Runtime 前同步消费。
     this.#candidates.consume(input.candidateId, input.trustedSenderId)
-    await this.installations.prepareUpgrade(current.installationId, currentSchema, schema)
+    await this.#storageUpgrade.complete(current.installationId, currentSchema)
+    await this.installations.prepareUpgrade(current.installationId, currentSchema, schema, Date.now(), nextSchema > currentSchema ? nextSchema : undefined)
     try {
       const wasVisible = this.#visibleInstallationId === current.installationId
       this.closeUi(current.installationId)
@@ -252,9 +266,14 @@ export class SubappPlatform {
       await this.runtimes.disable(current.installationId)
       await this.installations.beginUpgrade(current.installationId, { packageVersion: candidate.manifest.packageVersion, packageHash: candidate.packageHash, grant })
       await this.runtimes.disable(current.installationId)
+      if (nextSchema > currentSchema) {
+        await this.#sdk.closeInstallation(current.installationId)
+        await this.#storageUpgrade.apply({ installationId: current.installationId, from: currentSchema, to: nextSchema, markerVersion: schema, steps, models: candidate.manifest.recordModels ?? [] })
+      }
       await this.installations.startUpgrade(current.installationId)
       await this.#startInstallation(current.installationId, { deferJobs: true })
       const completed = await this.installations.finishUpgrade(current.installationId)
+      await this.#storageUpgrade.complete(current.installationId, nextSchema).catch(error => console.error("[subapp] 清理已完成迁移快照失败", error))
       this.#resumeJobs(current.installationId)
       return completed
     } catch (error) {
@@ -299,10 +318,12 @@ export class SubappPlatform {
     const upgradeTargets = (await Promise.all(targets.map(async installation => {
       try {
         const { manifest } = await resolvePackage(this.#dataRoot, installation, trust)
+        const markerVersion = await this.migrations.version(installation.installationId)
         return {
           installation,
-          storageWriteAccess: manifest.formatVersion === 2 ? "service" as const : "ui-and-service" as const,
-          reviewToken: this.#upgradeReviewToken(candidate, installation),
+          storageSchemaVersion: Math.max(markerVersion, manifest.storageSchemaVersion ?? 0),
+          storageWriteAccess: manifest.formatVersion !== 1 ? "service" as const : "ui-and-service" as const,
+          reviewToken: this.#upgradeReviewToken(candidate, installation, markerVersion),
         }
       } catch (error) {
         // 不可信或丢失的旧包不能升级，也不能阻止用户安装新的实例。
@@ -315,8 +336,8 @@ export class SubappPlatform {
     return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest, upgradeTargets, unavailableUpgradeTargets: targets.length - upgradeTargets.length }
   }
 
-  #upgradeReviewToken(candidate: SubappInstallCandidate, installation: StoredInstallation): string {
-    return createHmac("sha256", this.#reviewSecret).update(JSON.stringify([candidate.candidateId, candidate.packageHash, candidate.trustedSenderId, installation])).digest("hex")
+  #upgradeReviewToken(candidate: SubappInstallCandidate, installation: StoredInstallation, markerVersion: number): string {
+    return createHmac("sha256", this.#reviewSecret).update(JSON.stringify([candidate.candidateId, candidate.packageHash, candidate.trustedSenderId, installation, markerVersion])).digest("hex")
   }
 
   async confirmInstall(input: { candidateId: string; trustedSenderId: number; grantedCapabilities: readonly SubappCapabilityName[] }): Promise<SubappInstallation> {
@@ -455,13 +476,18 @@ export class SubappPlatform {
   }
 
   async listDiagnostics(input: { kind: SubappDiagnosticKind; installationId?: string; limit?: number }): Promise<readonly SubappDiagnosticEvent[]> {
-    return (await this.diagnostics.list(input)).map(event => ({
+    const events = (await this.diagnostics.list(input)).map(event => ({
       at: event.at,
       installationId: event.installationId,
       ...(typeof event.state === "string" ? { state: event.state } : {}),
       ...(typeof event.operation === "string" ? { operation: event.operation } : {}),
       ...(typeof event.outcome === "string" ? { outcome: event.outcome } : {}),
+      ...(typeof event.code === "string" ? { code: event.code } : {}),
     }))
+    if (input.kind !== "sdk") return events
+    const installations = await this.installations.list()
+    const usage = installations.filter(installation => input.installationId === undefined || installation.installationId === input.installationId).map(installation => ({ at: Date.now(), installationId: installation.installationId, operation: "resource.usage", usage: this.jobResources.installationUsage(installation.installationId) }))
+    return [...usage, ...events].slice(0, Math.min(Math.max(input.limit ?? 100, 1), 500))
   }
 
   async enableInstallation(installationId: string, confirmedUpgrade?: StoredInstallation): Promise<void> {
@@ -477,13 +503,16 @@ export class SubappPlatform {
           throw new SubappPackageError("重试升级前需要用户确认当前版本。")
         const manifest = (await this.#resolvePackage(installation)).manifest
         this.#assertGrant(installation, manifest)
-        if (await this.migrations.version(installationId) !== installation.upgrade.storageMarkerVersion
-          || (manifest.storageSchemaVersion ?? installation.upgrade.schemaVersion) !== installation.upgrade.schemaVersion)
+        const targetSchema = installation.upgrade.targetSchemaVersion ?? installation.upgrade.schemaVersion
+        const expectedMarker = installation.upgrade.targetSchemaVersion ?? installation.upgrade.storageMarkerVersion
+        if (await this.migrations.version(installationId) !== expectedMarker
+          || (manifest.storageSchemaVersion ?? targetSchema) !== targetSchema)
           throw new SubappPackageError("应用数据 schema 已改变，无法安全继续升级。")
         await this.installations.startUpgrade(installationId)
         try {
           await this.#startInstallation(installationId, { deferJobs: true })
           await this.installations.finishUpgrade(installationId)
+          await this.#storageUpgrade.complete(installationId, targetSchema).catch(error => console.error("[subapp] 清理已完成迁移快照失败", error))
           this.#resumeJobs(installationId)
         } catch (error) {
           await this.#settleUpgradeFailure(installationId)
@@ -575,6 +604,9 @@ export class SubappPlatform {
     try {
       const manifest = (await this.#resolvePackage(installation)).manifest
       this.#assertGrant(installation, manifest)
+      if (installation.upgrade === undefined) await this.#storageUpgrade.complete(installationId, manifest.storageSchemaVersion ?? 0)
+      await this.#sdk.configureRecordModels(installationId, manifest.recordModels ?? [])
+      this.#sdk.configureJobEvents(installationId, manifest.jobEvents ?? [])
       this.#crashedInstallations.delete(installationId)
       await this.runtimes.start(installationId)
       this.#extensions.install({ packageId: installation.packageId, installationId, extension: manifest.extension, grant: installation.grant })
@@ -609,10 +641,12 @@ export class SubappPlatform {
     if (previous === undefined || (upgrade.phase === "prepared" && installation.rollback?.grant === undefined)) throw new SubappPackageError("升级缺少旧版本授权，无法安全回退。")
     const reference = { packageId: installation.packageId, packageVersion: previous.packageVersion, packageHash: previous.packageHash }
     const manifest = (await this.#resolvePackage(reference)).manifest
+    await this.runtimes.disable(installation.installationId)
+    await this.#sdk.closeInstallation(installation.installationId)
+    if (upgrade.targetSchemaVersion !== undefined) await this.#storageUpgrade.rollback(installation.installationId, { from: upgrade.schemaVersion, to: upgrade.targetSchemaVersion, markerVersion: upgrade.storageMarkerVersion })
     const markerVersion = await this.migrations.version(installation.installationId)
     if (markerVersion !== upgrade.storageMarkerVersion || Math.max(markerVersion, manifest.storageSchemaVersion ?? 0) !== upgrade.schemaVersion)
       throw new SubappPackageError("应用数据 schema 已改变，无法安全回退。")
-    await this.runtimes.disable(installation.installationId)
     if (upgrade.phase === "stopping") await this.installations.cancelPreparedUpgrade(installation.installationId)
     else await this.installations.rollback(installation.installationId, Date.now(), "disabled")
     if (upgrade.wasReady) await this.#startInstallation(installation.installationId, { resumeJobs: options.resumeJobs })

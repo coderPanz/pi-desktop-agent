@@ -1,13 +1,13 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappSdkOperation } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation } from "@pi/shared-types"
 
 /** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
   await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
 
 type ToolHandler = (args: unknown) => Promise<{ output: string; structuredOutput: unknown }> | { output: string; structuredOutput: unknown }
-type JobHandler = (input: Record<string, unknown>, job: { id: string; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void>; isCancelled: () => boolean; onCancel: (listener: () => void) => () => void }) => Promise<void> | void
+type JobHandler = (input: Record<string, unknown>, job: { id: string; occurrenceId: string; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void>; isCancelled: () => boolean; onCancel: (listener: () => void) => () => void }) => Promise<void> | void
 type ServiceHandler = (input: unknown, context: { isCancelled: () => boolean; onCancel: (listener: () => void) => () => void }) => Promise<unknown> | unknown
 const toolHandlers = new Map<string, ToolHandler>()
 ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; toolName: string; args: unknown }) => {
@@ -19,20 +19,21 @@ ipcRenderer.on("pi-subapp:tool-request", (_event, request: { requestId: string; 
 })
 const jobHandlers = new Map<string, JobHandler>()
 const activeJobs = new Map<string, { cancelled: boolean; listeners: Set<() => void> }>()
-ipcRenderer.on("pi-subapp:job-cancel", (_event, request: { jobId: string }) => {
-  const state = activeJobs.get(request.jobId)
+ipcRenderer.on("pi-subapp:job-cancel", (_event, request: { jobId: string; executionId: string }) => {
+  const state = activeJobs.get(request.executionId)
   if (state === undefined || state.cancelled) return
   state.cancelled = true
   for (const listener of state.listeners) { try { listener() } catch { /* 单个回调不能阻止其他回调。 */ } }
   state.listeners.clear()
 })
-ipcRenderer.on("pi-subapp:job-request", (_event, request: { jobId: string; input: Record<string, unknown> }) => {
+ipcRenderer.on("pi-subapp:job-request", (_event, request: { jobId: string; executionId: string; occurrenceId?: string; input: Record<string, unknown> }) => {
   const handler = jobHandlers.get("default")
   const state = { cancelled: false, listeners: new Set<() => void>() }
-  activeJobs.set(request.jobId, state)
+  activeJobs.set(request.executionId, state)
   const job = {
     id: request.jobId,
-    reportProgress: async (progress: { current: number; total?: number; message?: string }): Promise<void> => await ipcRenderer.invoke("pi-subapp:job-progress", { jobId: request.jobId, progress }),
+    occurrenceId: request.occurrenceId ?? request.jobId,
+    reportProgress: async (progress: { current: number; total?: number; message?: string }): Promise<void> => await ipcRenderer.invoke("pi-subapp:job-progress", { jobId: request.jobId, executionId: request.executionId, progress }),
     isCancelled: (): boolean => state.cancelled,
     onCancel: (listener: () => void): (() => void) => {
       if (state.cancelled) { listener(); return () => {} }
@@ -41,9 +42,9 @@ ipcRenderer.on("pi-subapp:job-request", (_event, request: { jobId: string; input
     },
   }
   void Promise.resolve().then(async () => await handler?.(request.input, job)).then(
-    () => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: handler !== undefined }),
-    error => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, ok: false, message: error instanceof Error ? error.message : "Subapp Job 执行失败。" }),
-  ).catch(() => {}).finally(() => { activeJobs.delete(request.jobId); state.listeners.clear() })
+    () => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, executionId: request.executionId, ok: handler !== undefined }),
+    error => ipcRenderer.invoke("pi-subapp:job-result", { jobId: request.jobId, executionId: request.executionId, ok: false, message: error instanceof Error ? error.message : "Subapp Job 执行失败。" }),
+  ).catch(() => {}).finally(() => { activeJobs.delete(request.executionId); state.listeners.clear() })
 })
 
 const serviceHandlers = new Map<string, ServiceHandler>()
@@ -90,7 +91,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.kv.delete", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.list", "jobs.delete", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.kv.delete", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -106,6 +107,7 @@ const api = Object.freeze({
       query: async (collection: string, options: SubappRecordQuery = {}): Promise<SubappRecordPage> => await invoke("storage.records.query", { collection, options }),
       batch: async (operations: readonly SubappRecordMutation[]): Promise<void> => await invoke("storage.records.batch", { operations }),
       conditionalBatch: async (conditions: readonly SubappRecordCondition[], operations: readonly SubappRecordMutation[]): Promise<SubappConditionalBatchResult> => await invoke("storage.records.conditionalBatch", { conditions, operations }),
+      transaction: async (actions: readonly SubappRecordTransactionAction[], conditions: readonly SubappRecordCondition[] = []): Promise<SubappRecordTransactionResult> => await invoke("storage.records.transaction", { actions, conditions }),
     }),
     blobs: Object.freeze({
       put: async (bytes: Uint8Array): Promise<{ id: string; bytes: number }> => await invoke("storage.blobs.put", { bytes }),
@@ -127,8 +129,10 @@ const api = Object.freeze({
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
   jobs: Object.freeze({
     handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) },
-    enqueue: async (input: Record<string, unknown> = {}): Promise<{ jobId: string }> => await invoke("jobs.enqueue", { input }),
-    schedule: async (input: Record<string, unknown>, scheduledAt: number): Promise<{ jobId: string }> => await invoke("jobs.schedule", { input, scheduledAt }),
+    enqueue: async (input: Record<string, unknown> = {}, options: { idempotencyKey?: string } = {}): Promise<{ jobId: string }> => await invoke("jobs.enqueue", { input, idempotencyKey: options.idempotencyKey }),
+    schedule: async (input: Record<string, unknown>, scheduledAt: number, options: { idempotencyKey?: string } = {}): Promise<{ jobId: string }> => await invoke("jobs.schedule", { input, scheduledAt, idempotencyKey: options.idempotencyKey }),
+    scheduleRecurring: async (input: Record<string, unknown>, scheduledAt: number, repeatEveryMs: number, options: { idempotencyKey?: string } = {}): Promise<{ jobId: string }> => await invoke("jobs.scheduleRecurring", { input, scheduledAt, repeatEveryMs, idempotencyKey: options.idempotencyKey }),
+    emitEvent: async (name: string, data: Record<string, unknown>, eventId: string): Promise<{ jobId: string }> => await invoke("jobs.emitEvent", { name, data, eventId }),
     get: async (jobId: string): Promise<SubappJobStatus> => await invoke("jobs.get", { jobId }),
     list: async (): Promise<readonly SubappJobStatus[]> => await invoke("jobs.list", {}),
     cancel: async (jobId: string): Promise<void> => await invoke("jobs.cancel", { jobId }),

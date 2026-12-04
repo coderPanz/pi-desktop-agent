@@ -23,7 +23,7 @@ const uiServiceCancellers = new Map<number, (callId: string) => void>()
 const pendingServiceCalls = new Map<string, { senderId: number; resolve: (value: { ok: boolean; value?: unknown }) => void }>()
 const pendingToolCalls = new Map<string, { installationId: string; resolve: (response: SubappToolRpcResponse) => void }>()
 const activeJobByInstallation = new Map<string, { jobId: string; signal: AbortSignal }>()
-const pendingJobs = new Map<string, { installationId: string; cancelled: boolean; finishCancellation: () => Promise<void>; resolve: () => void; reject: (error: Error) => void; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }>()
+const pendingJobs = new Map<string, { installationId: string; executionId: string; cancelled: boolean; finishCancellation: () => Promise<void>; resolve: () => void; reject: (error: Error) => void; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }>()
 const toolTimeoutMs = 60_000
 const jobCancellationGraceMs = 500
 const installedProtocolSessions = new WeakSet<object>()
@@ -80,6 +80,7 @@ export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
     if (service === undefined || service.isDestroyed()) throw new Error("Subapp Service Runtime 未运行。")
     if (signal.aborted) throw new Error("Subapp Job 已取消。")
     await new Promise<void>((resolve, reject) => {
+      const executionId = randomUUID()
       let graceTimer: ReturnType<typeof setTimeout> | undefined
       let cancellation: Promise<void> | undefined
       const cleanup = (): void => {
@@ -104,13 +105,13 @@ export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
         pending.cancelled = true
         // 即使 handler 忽略取消，旧 sender 也不能再发起 Broker 操作。
         sdkSenders.delete(service.id)
-        try { service.send("pi-subapp:job-cancel", { jobId: job.jobId }) } catch { /* Service 已退出，仍需收敛。 */ }
+        try { service.send("pi-subapp:job-cancel", { jobId: job.jobId, executionId }) } catch { /* Service 已退出，仍需收敛。 */ }
         graceTimer = setTimeout(() => { void finishCancellation().catch(() => {}) }, jobCancellationGraceMs)
       }
       signal.addEventListener("abort", abort, { once: true })
-      pendingJobs.set(job.jobId, { installationId: job.installationId, cancelled: false, finishCancellation, reportProgress, resolve: () => { cleanup(); resolve() }, reject: error => { cleanup(); reject(error) } })
+      pendingJobs.set(job.jobId, { installationId: job.installationId, executionId, cancelled: false, finishCancellation, reportProgress, resolve: () => { cleanup(); resolve() }, reject: error => { cleanup(); reject(error) } })
       activeJobByInstallation.set(job.installationId, { jobId: job.jobId, signal })
-      try { service.send("pi-subapp:job-request", { jobId: job.jobId, input: job.input }) }
+      try { service.send("pi-subapp:job-request", { jobId: job.jobId, executionId, occurrenceId: job.recurrence === undefined ? job.jobId : `${job.jobId}:${job.scheduledAt}`, input: job.input }) }
       catch (error) {
         const pending = pendingJobs.get(job.jobId)
         pendingJobs.delete(job.jobId)
@@ -158,13 +159,13 @@ export const installSubappProtocol = (): void => {
   ipcMain.handle("pi-subapp:job-progress", async (event, input: unknown) => {
     if (!isJobProgress(input)) throw new SubappPackageError("无效 Subapp Job progress。")
     const pending = pendingJobs.get(input.jobId)
-    if (pending === undefined || pending.cancelled || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job progress。")
+    if (pending === undefined || pending.executionId !== input.executionId || pending.cancelled || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job progress。")
     await pending.reportProgress(input.progress)
   })
   ipcMain.handle("pi-subapp:job-result", async (event, input: unknown) => {
     if (!isJobResult(input)) throw new SubappPackageError("无效 Subapp Job 响应。")
     const pending = pendingJobs.get(input.jobId)
-    if (pending === undefined || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job 响应。")
+    if (pending === undefined || pending.executionId !== input.executionId || serviceSenders.get(pending.installationId)?.id !== event.sender.id) throw new SubappPackageError("不受信任的 Subapp Job 响应。")
     if (pending.cancelled) { await pending.finishCancellation(); return }
     pendingJobs.delete(input.jobId)
     if (input.ok) pending.resolve(); else pending.reject(new Error(input.message ?? "Subapp Job 执行失败。"))
@@ -253,11 +254,11 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   }
 }
 
-const isJobProgress = (value: unknown): value is { jobId: string; progress: { current: number; total?: number; message?: string } } =>
-  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { progress?: unknown }).progress === "object" && (value as { progress?: unknown }).progress !== null
+const isJobProgress = (value: unknown): value is { jobId: string; executionId: string; progress: { current: number; total?: number; message?: string } } =>
+  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { executionId?: unknown }).executionId === "string" && typeof (value as { progress?: unknown }).progress === "object" && (value as { progress?: unknown }).progress !== null
 
-const isJobResult = (value: unknown): value is { jobId: string; ok: boolean; message?: string } =>
-  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { ok?: unknown }).ok === "boolean"
+const isJobResult = (value: unknown): value is { jobId: string; executionId: string; ok: boolean; message?: string } =>
+  typeof value === "object" && value !== null && typeof (value as { jobId?: unknown }).jobId === "string" && typeof (value as { executionId?: unknown }).executionId === "string" && typeof (value as { ok?: unknown }).ok === "boolean"
 
 const isToolResult = (value: unknown): value is { requestId: string; response: SubappToolRpcResponse } =>
   typeof value === "object" && value !== null && typeof (value as { requestId?: unknown }).requestId === "string"

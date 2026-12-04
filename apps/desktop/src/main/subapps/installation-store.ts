@@ -10,7 +10,7 @@ const installationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 
 export interface StoredInstallation extends SubappInstallation {
   rollback?: { packageVersion: string; packageHash: string; grant?: SubappGrant }
-  upgrade?: { phase: "stopping" | "prepared" | "starting" | "recovery"; wasReady: boolean; schemaVersion: number; storageMarkerVersion: number }
+  upgrade?: { phase: "stopping" | "prepared" | "starting" | "recovery"; wasReady: boolean; schemaVersion: number; storageMarkerVersion: number; targetSchemaVersion?: number }
 }
 
 const transitions: Readonly<Record<SubappInstallationState, readonly SubappInstallationState[]>> = {
@@ -99,12 +99,12 @@ export class SubappInstallationStore {
   }
 
   /** 在停止旧 Runtime 之前记录意图，重启后可以恢复原来的运行状态。 */
-  async prepareUpgrade(installationId: string, schemaVersion: number, storageMarkerVersion: number, now: number = Date.now()): Promise<StoredInstallation> {
+  async prepareUpgrade(installationId: string, schemaVersion: number, storageMarkerVersion: number, now: number = Date.now(), targetSchemaVersion?: number): Promise<StoredInstallation> {
     const current = await this.#required(installationId)
     if ((current.state !== "ready" && current.state !== "disabled") || current.upgrade !== undefined || !Number.isInteger(schemaVersion) || schemaVersion < 0
-      || !Number.isInteger(storageMarkerVersion) || storageMarkerVersion < 0 || storageMarkerVersion > schemaVersion)
+      || !Number.isInteger(storageMarkerVersion) || storageMarkerVersion < 0 || storageMarkerVersion > schemaVersion || (targetSchemaVersion !== undefined && (!Number.isSafeInteger(targetSchemaVersion) || targetSchemaVersion <= schemaVersion)))
       throw new SubappPackageError("当前 installation 不允许开始升级。")
-    const prepared: StoredInstallation = { ...current, upgrade: { phase: "stopping", wasReady: current.state === "ready", schemaVersion, storageMarkerVersion }, updatedAt: now }
+    const prepared: StoredInstallation = { ...current, upgrade: { phase: "stopping", wasReady: current.state === "ready", schemaVersion, storageMarkerVersion, ...(targetSchemaVersion === undefined ? {} : { targetSchemaVersion }) }, updatedAt: now }
     await writeAtomic(this.#metadataFile(installationId), prepared)
     return prepared
   }

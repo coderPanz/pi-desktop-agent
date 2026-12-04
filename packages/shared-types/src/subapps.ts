@@ -54,14 +54,44 @@ export interface SubappServiceMethod {
   requiredCapabilities: readonly SubappCapabilityName[]
 }
 
+/** 记录约束由 Host 在整个写入事务结束前执行。引用字段指向目标集合的记录 key。 */
+export interface SubappRecordModel {
+  collection: string
+  schema: Record<string, unknown>
+  keyField?: string
+  indexes?: readonly string[]
+  references?: readonly { field: string; collection: string }[]
+}
+
+/** 本地界面可以发布声明过的业务事件，每个事件触发一条应用任务。 */
+export interface SubappJobEvent {
+  name: string
+  inputSchema: Record<string, unknown>
+}
+
+export type SubappStorageMigrationOperation =
+  | { type: "renameField"; collection: string; from: string; to: string }
+  | { type: "removeField"; collection: string; field: string }
+  | { type: "setDefault"; collection: string; field: string; value: string | number | boolean | null }
+
+export interface SubappStorageMigration {
+  from: number
+  to: number
+  operations: readonly SubappStorageMigrationOperation[]
+}
+
 export interface SubappPackageManifest {
   /** v2 将存储写入限定为 Service；旧 Host 必须拒绝未知的格式版本。 */
-  formatVersion: 1 | 2
+  formatVersion: 1 | 2 | 3
   apiVersion: 1
   /** 可选的宿主最低 semver；Host 在 build / install 前失败关闭。 */
   minimumHostVersion?: string
   /** package 自己的 storage namespace schema 版本；迁移只能由 Host 调度。 */
   storageSchemaVersion?: number
+  /** v3 才能声明；旧 Host 必须拒绝 v3，避免静默跳过数据约束。 */
+  recordModels?: readonly SubappRecordModel[]
+  storageMigrations?: readonly SubappStorageMigration[]
+  jobEvents?: readonly SubappJobEvent[]
   packageId: string
   packageVersion: string
   name: string
@@ -140,6 +170,8 @@ export interface SubappDiagnosticEvent {
   state?: string
   operation?: string
   outcome?: string
+  code?: string
+  usage?: { aiTokens: number; networkBytes: number; blobBytes: number }
 }
 
 export type SubappJobTrigger = "manual" | "schedule" | "event"
@@ -165,6 +197,8 @@ export interface SubappJobStatus {
   createdAt: number
   updatedAt: number
   scheduledAt?: number
+  repeatEveryMs?: number
+  lastSucceededAt?: number
   attempt: number
   progress?: { current: number; total?: number; message?: string }
   error?: { code: string }
@@ -179,8 +213,14 @@ export interface SubappJob {
   state: SubappJobState
   createdAt: number
   updatedAt: number
-  /** 持久化的一次性计划时间，Unix 毫秒；宿主关闭期间不执行。 */
+  /** 下一次计划时间，Unix 毫秒；宿主关闭期间不执行。 */
   scheduledAt?: number
+  /** 周期任务的间隔与初始时间；重启时恢复当前 scheduledAt。 */
+  recurrence?: { everyMs: number; firstAt: number }
+  lastSucceededAt?: number
+  /** 提交去重键的摘要；只在该任务记录保留期间有效。 */
+  idempotencyKeyHash?: string
+  idempotencyNamespace?: "event"
   input: Record<string, unknown>
   /** 已启动次数；retry 由 Host Scheduler 记录，Subapp 不可伪造。 */
   attempt: number
@@ -188,7 +228,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }
@@ -218,6 +258,14 @@ export interface SubappRecordPage {
   nextCursor?: string
 }
 
+export type SubappRecordTransactionAction = SubappRecordMutation
+  | { type: "get"; collection: string; key: string }
+  | { type: "query"; collection: string; options?: SubappRecordQuery }
+
+export type SubappRecordTransactionResult =
+  | { ok: true; results: readonly (null | { record: { key: string; value: unknown } | null } | { page: SubappRecordPage })[] }
+  | { ok: false; conflictIndex: number }
+
 export interface SubappSdkRequest {
   operation: SubappSdkOperation
   payload: Record<string, unknown>
@@ -236,6 +284,7 @@ export interface SubappInstallReview {
 
 export interface SubappUpgradeTarget {
   installation: SubappInstallation
+  storageSchemaVersion: number
   /** 来自已验证的当前 package，用于审核存储写入边界的变化。 */
   storageWriteAccess: "service" | "ui-and-service"
   /** Host 绑定候选、调用方和安装实例当前状态的审核凭据。 */

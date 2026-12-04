@@ -1,34 +1,39 @@
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappInstallation, SubappJob, SubappJobStatus, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappInstallation, SubappJob, SubappJobEvent, SubappJobStatus, SubappRecordModel, SubappSdkRequest } from "@pi/shared-types"
 import type { SubappJobResource } from "./job-resource-governor.ts"
 
 import { constants } from "node:fs"
+import { createHash } from "node:crypto"
 import { appendFile, lstat, mkdir, open, opendir, realpath } from "node:fs/promises"
 import path from "node:path"
 
-import { StorageBroker } from "./storage-broker.ts"
+import { StorageBroker, StorageDeniedError, StorageQuotaError } from "./storage-broker.ts"
 import type { SubappAiProfile } from "./ai-session-manager.ts"
 import type { SubappSdkDispatcher } from "./electron-runtime-adapter.ts"
 import type { SubappJobScheduler } from "./job-scheduler.ts"
+import { SubappResourceQuotaError } from "./job-resource-governor.ts"
 import { SubappPackageError } from "./package-store.ts"
-import { isServiceJson } from "./service-schema.ts"
+import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
 
 const maxWorkspaceFileBytes = 1_048_576
 const maxWorkspaceEntries = 5_000
 const maxNetworkRequestsPerInstallation = 8
+const maxRequestsPerInstallation = 64
 
 /** M2 低风险 SDK dispatcher：每次按 installation grant 重新授权，不缓存 grant 判定。 */
 export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #dataRoot: string
   readonly #storage = new Map<string, Promise<StorageBroker>>()
+  readonly #jobEvents = new Map<string, readonly SubappJobEvent[]>()
   readonly #networkRequests = new Map<string, number>()
+  readonly #requests = new Map<string, number>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
   readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>
-  readonly #charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void
+  readonly #charge?: (input: { installationId: string; jobId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void
   readonly #jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean> }
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId: string; resource: SubappJobResource; amount: number }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean> }) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean> }) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
@@ -38,34 +43,64 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   }
 
   async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
+    const installationId = input.installation.installationId
+    const active = this.#requests.get(installationId) ?? 0
+    if (active >= maxRequestsPerInstallation) {
+      await this.#audit(input, "denied", "resource_quota_exceeded")
+      throw new SubappResourceQuotaError("当前应用的并发 SDK 请求已达到上限。")
+    }
+    this.#requests.set(installationId, active + 1)
     try {
       const result = await this.#dispatch(input)
       await this.#audit(input, "allowed")
       return result
     } catch (error) {
-      await this.#audit(input, error instanceof SubappPackageError ? "denied" : "failed")
+      const denied = error instanceof SubappPackageError || error instanceof StorageDeniedError || error instanceof StorageQuotaError || error instanceof SubappResourceQuotaError
+      const code = error instanceof StorageDeniedError || error instanceof StorageQuotaError || error instanceof SubappResourceQuotaError ? error.code : undefined
+      await this.#audit(input, denied ? "denied" : "failed", code)
       throw error
+    } finally {
+      const remaining = (this.#requests.get(installationId) ?? 1) - 1
+      if (remaining === 0) this.#requests.delete(installationId)
+      else this.#requests.set(installationId, remaining)
     }
   }
 
   async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
     input.signal?.throwIfAborted()
     const { installation, request } = input
-    if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel" || request.operation === "jobs.delete") {
+    if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.scheduleRecurring" || request.operation === "jobs.emitEvent" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel" || request.operation === "jobs.delete") {
       // Service Job 不能等待自身取消，调用入口限定为本地 UI。
       if (input.source !== "ui") throw new SubappPackageError("Job 管理仅允许本地 Subapp UI 请求。")
       if (!installation.grant.capabilities.includes("jobs.manage")) throw new SubappPackageError("用户未授予 jobs.manage capability。")
       if (this.#jobs === undefined) throw new SubappPackageError("Host 未配置 Subapp Job Scheduler。")
       const { scheduler, canEnqueue } = this.#jobs
-      if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule") {
+      if (request.operation === "jobs.emitEvent") {
+        const name = request.payload["name"]
+        const eventId = request.payload["eventId"]
+        const data = request.payload["data"]
+        if (typeof name !== "string" || typeof eventId !== "string" || eventId.length === 0 || Buffer.byteLength(eventId, "utf8") > 128 || typeof data !== "object" || data === null || Array.isArray(data)) throw new SubappPackageError("任务事件参数无效。")
+        const event = this.#jobEvents.get(installation.installationId)?.find(item => item.name === name)
+        if (event === undefined || !isServiceJson(data) || !matchesServiceSchema(data, event.inputSchema)) throw new SubappPackageError("任务事件未声明或输入不符合 schema。")
+        if (!await canEnqueue(installation.installationId)) throw new SubappPackageError("仅 ready 的 Subapp 可以发布任务事件。")
+        input.signal?.throwIfAborted()
+        const idempotencyKey = createHash("sha256").update(JSON.stringify([name, eventId])).digest("hex")
+        const job = await scheduler.enqueue({ installationId: installation.installationId, trigger: "event", origin: "subapp", input: { event: { name, eventId, data } }, idempotencyKey, idempotencyNamespace: "event" })
+        return { jobId: job.jobId }
+      }
+      if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.scheduleRecurring") {
         const value = request.payload["input"]
         if (typeof value !== "object" || value === null || Array.isArray(value) || !isServiceJson(value)) throw new SubappPackageError("Job 输入必须是 64 KiB 以内的 JSON 对象。")
-        const scheduledAt = request.operation === "jobs.schedule" ? request.payload["scheduledAt"] : undefined
-        if (request.operation === "jobs.schedule" && (typeof scheduledAt !== "number" || !Number.isSafeInteger(scheduledAt) || scheduledAt <= Date.now() || scheduledAt > Date.now() + 365 * 24 * 60 * 60 * 1_000))
+        const scheduledAt = request.operation === "jobs.enqueue" ? undefined : request.payload["scheduledAt"]
+        if (request.operation !== "jobs.enqueue" && (typeof scheduledAt !== "number" || !Number.isSafeInteger(scheduledAt) || scheduledAt < 0))
           throw new SubappPackageError("Job 计划时间必须在未来一年内，以 Unix 毫秒表示。")
+        const repeatEveryMs = request.operation === "jobs.scheduleRecurring" ? request.payload["repeatEveryMs"] : undefined
+        if (request.operation === "jobs.scheduleRecurring" && (typeof repeatEveryMs !== "number" || !Number.isSafeInteger(repeatEveryMs) || repeatEveryMs < 60_000 || repeatEveryMs > 30 * 24 * 60 * 60 * 1_000)) throw new SubappPackageError("Job 周期间隔必须为 1 分钟至 30 天的整数毫秒。")
+        const idempotencyKey = request.payload["idempotencyKey"]
+        if (idempotencyKey !== undefined && (typeof idempotencyKey !== "string" || idempotencyKey.length === 0 || Buffer.byteLength(idempotencyKey, "utf8") > 128)) throw new SubappPackageError("Job 幂等键必须是 1–128 字节的字符串。")
         if (!await canEnqueue(installation.installationId)) throw new SubappPackageError("仅 ready 的 Subapp 可以创建后台 Job。")
         input.signal?.throwIfAborted()
-        const job = await scheduler.enqueue({ installationId: installation.installationId, trigger: request.operation === "jobs.schedule" ? "schedule" : "manual", origin: "subapp", input: value as Record<string, unknown>, ...(typeof scheduledAt === "number" ? { scheduledAt } : {}) })
+        const job = await scheduler.enqueue({ installationId: installation.installationId, trigger: request.operation === "jobs.enqueue" ? "manual" : "schedule", origin: "subapp", input: value as Record<string, unknown>, ...(typeof scheduledAt === "number" ? { scheduledAt } : {}), ...(typeof repeatEveryMs === "number" ? { repeatEveryMs } : {}), ...(typeof idempotencyKey === "string" ? { idempotencyKey } : {}) })
         return { jobId: job.jobId }
       }
       if (request.operation === "jobs.list") {
@@ -90,9 +125,10 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const prompt = request.payload["prompt"]
       if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
       if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
+      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: 0 })
       const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt, signal: input.signal })
       input.signal?.throwIfAborted()
-      if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: result.chargedTokens })
+      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: result.chargedTokens, consumed: true })
       return { output: result.output }
     }
     if (request.operation === "network.fetch") {
@@ -108,6 +144,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (scope === undefined || !scope.scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scope.scopes.includes(`method:${normalizedMethod}`))
         throw new SubappPackageError("网络 host 或 method 不在最终 grant scope 中。")
       const installationId = installation.installationId
+      this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount: 0 })
       const active = this.#networkRequests.get(installationId) ?? 0
       if (active >= maxNetworkRequestsPerInstallation) throw new SubappPackageError("当前应用的并发网络请求已达到上限。")
       this.#networkRequests.set(installationId, active + 1)
@@ -124,8 +161,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
           await response.body?.cancel().catch(() => {})
           throw new SubappPackageError("网络响应超过 1 MiB 限制。")
         }
-        const bytes = await readNetworkBody(response)
-        if (input.jobId !== undefined) this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount: bytes.byteLength })
+        const bytes = await readNetworkBody(response, amount => this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount, consumed: true }))
         return { status: response.status, body: new TextDecoder().decode(bytes) }
       } finally {
         const remaining = (this.#networkRequests.get(installationId) ?? 1) - 1
@@ -158,11 +194,11 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     // 打开 Storage Broker 会创建数据目录和数据库，必须先拒绝未授权或未知操作。
     const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete" ? "storage.kv"
       : request.operation === "storage.blobs.put" || request.operation === "storage.blobs.get" || request.operation === "storage.blobs.delete" ? "storage.blobs"
-        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" ? "storage.records"
+        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" || request.operation === "storage.records.transaction" ? "storage.records"
           : undefined
     if (storageCapability === undefined) throw new SubappPackageError("该 Subapp SDK capability 尚未启用。")
     if (!installation.grant.capabilities.includes(storageCapability)) throw new SubappPackageError(`用户未授予 ${storageCapability} capability。`)
-    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
+    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
       throw new SubappPackageError("当前应用只允许 Service 写入存储。")
     const storage = await this.#storageFor(installation.installationId)
     input.signal?.throwIfAborted()
@@ -180,7 +216,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (request.operation === "storage.blobs.put") {
         const bytes = request.payload["bytes"]
         if (!(bytes instanceof Uint8Array)) throw new SubappPackageError("blob bytes 必须是 Uint8Array。")
-        if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "blobBytes", amount: bytes.byteLength })
+        this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "blobBytes", amount: bytes.byteLength })
         return await storage.putBlob({ installationId: installation.installationId }, "installation", bytes)
       }
       const id = request.payload["id"]
@@ -194,6 +230,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
     if (request.operation === "storage.records.conditionalBatch")
       return storage.conditionalBatchRecords({ installationId: installation.installationId }, "installation", request.payload["conditions"], request.payload["operations"])
+    if (request.operation === "storage.records.transaction")
+      return storage.transactionRecords({ installationId: installation.installationId }, "installation", request.payload["conditions"], request.payload["actions"])
     if (request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query") {
       const collection = request.payload["collection"]
       if (typeof collection !== "string") throw new SubappPackageError("storage collection 必须是字符串。")
@@ -217,18 +255,28 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     this.#storage.clear()
   }
 
+  async configureRecordModels(installationId: string, models: readonly SubappRecordModel[]): Promise<void> {
+    const existing = this.#storage.get(installationId)
+    if (models.length === 0 && existing === undefined) return
+    const storage = existing === undefined ? await this.#storageFor(installationId) : await existing
+    storage.configureModels(models)
+  }
+
+  configureJobEvents(installationId: string, events: readonly SubappJobEvent[]): void { this.#jobEvents.set(installationId, events) }
+
   async closeInstallation(installationId: string): Promise<void> {
+    this.#jobEvents.delete(installationId)
     const opening = this.#storage.get(installationId)
     if (opening === undefined) return
     this.#storage.delete(installationId)
     await (await opening).close()
   }
 
-  async #audit(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }, outcome: "allowed" | "denied" | "failed"): Promise<void> {
+  async #audit(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest }, outcome: "allowed" | "denied" | "failed", code?: string): Promise<void> {
     try {
       await mkdir(path.dirname(this.#auditFile), { recursive: true })
       // 只记录 operation 与 payload 的键名，避免把文件内容、Blob、URL query 或密钥写入审计日志。
-      const event = { at: Date.now(), installationId: input.installation.installationId, source: input.source, operation: input.request.operation, payloadKeys: Object.keys(input.request.payload).sort(), outcome }
+      const event = { at: Date.now(), installationId: input.installation.installationId, source: input.source, operation: input.request.operation, payloadKeys: Object.keys(input.request.payload).sort(), outcome, ...(code === undefined ? {} : { code }) }
       await appendFile(this.#auditFile, `${JSON.stringify(event)}\n`, "utf8")
     } catch (error) {
       // 操作可能已经产生副作用；审计失败不能覆盖其结果或原始错误。
@@ -313,11 +361,13 @@ const listWorkspaceDirectory = async (target: string, signal?: AbortSignal): Pro
 const jobStatus = (job: SubappJob): SubappJobStatus => ({
   jobId: job.jobId, state: job.state, createdAt: job.createdAt, updatedAt: job.updatedAt, attempt: job.attempt,
   ...(job.scheduledAt === undefined ? {} : { scheduledAt: job.scheduledAt }),
+  ...(job.recurrence === undefined ? {} : { repeatEveryMs: job.recurrence.everyMs }),
+  ...(job.lastSucceededAt === undefined ? {} : { lastSucceededAt: job.lastSucceededAt }),
   ...(job.progress === undefined ? {} : { progress: job.progress }),
   ...(job.error === undefined ? {} : { error: { code: job.error.code } }),
 })
 
-const readNetworkBody = async (response: Response): Promise<Uint8Array> => {
+const readNetworkBody = async (response: Response, charge: (amount: number) => void): Promise<Uint8Array> => {
   if (response.body === null) return new Uint8Array()
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
@@ -329,6 +379,7 @@ const readNetworkBody = async (response: Response): Promise<Uint8Array> => {
       if (part.done) { done = true; break }
       size += part.value.byteLength
       if (size > 1_048_576) throw new SubappPackageError("网络响应超过 1 MiB 限制。")
+      charge(part.value.byteLength)
       chunks.push(part.value)
     }
     return Buffer.concat(chunks, size)

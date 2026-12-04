@@ -86,7 +86,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 <dt className="text-tertiary">确认截止</dt>
                 <dd className="m-0 text-primary">{expires}</dd>
                 <dt className="text-tertiary">存储写入</dt>
-                <dd className="m-0 text-primary">{review.manifest.formatVersion === 2 ? "仅 Service" : "界面和 Service"}</dd>
+                <dd className="m-0 text-primary">{review.manifest.formatVersion !== 1 ? "仅 Service" : "界面和 Service"}</dd>
                 {review.manifest.externalUi === undefined ? null : (
                   <>
                     <dt className="text-tertiary">打开页面</dt>
@@ -116,6 +116,15 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                   <p className="font-semibold text-primary">当前已授予的权限</p>
                   <p>当前存储写入：{target.storageWriteAccess === "service" ? "仅 Service" : "界面和 Service"}</p>
                   {target.storageWriteAccess === "service" && review.manifest.formatVersion === 1 ? <p className="text-danger">升级后界面可直接写入存储。</p> : null}
+                  {(review.manifest.storageSchemaVersion ?? target.storageSchemaVersion) <= target.storageSchemaVersion ? null : (
+                    <div className="mt-2 text-primary">
+                      <p className="font-semibold">数据迁移：{target.storageSchemaVersion} → {review.manifest.storageSchemaVersion}</p>
+                      <p>迁移会改变应用数据；新版本启动后不能自动恢复旧快照。</p>
+                      {(review.manifest.storageMigrations ?? []).filter(step => step.from >= target.storageSchemaVersion && step.to <= (review.manifest.storageSchemaVersion ?? target.storageSchemaVersion)).map(step => (
+                        <p key={step.from} className="break-all">版本 {step.from} → {step.to}：{step.operations.length === 0 ? "校验现有数据" : step.operations.map(operation => operation.type === "renameField" ? `${operation.collection}.${operation.from} 重命名为 ${operation.to}` : operation.type === "removeField" ? `删除 ${operation.collection}.${operation.field}` : `为 ${operation.collection}.${operation.field} 设置默认值 ${JSON.stringify(operation.value)}`).join("；")}</p>
+                      ))}
+                    </div>
+                  )}
                   {target.installation.grant.capabilities.length === 0 ? <p>无</p> : target.installation.grant.capabilities.map(name => (
                     <p key={name} className="break-all font-mono">{name}{(() => {
                       const scopes = target.installation.grant.scopedCapabilities.find(item => item.name === name)?.scopes ?? []
