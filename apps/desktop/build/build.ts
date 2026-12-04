@@ -87,6 +87,15 @@ async function buildSubappWorker(): Promise<void> {
   const directory = path.join(outDir, "build")
   await mkdir(directory, { recursive: true })
   await copyFile(path.join(appRoot, "build/subapp-build-worker.mjs"), path.join(directory, "subapp-build-worker.mjs"))
+  if (process.platform === "darwin") {
+    // Ship a descriptor-relative snapshot helper; never compile native code at application runtime.
+    const result = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn("/usr/bin/clang", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64", path.join(appRoot, "build/subapp-snapshot.c"), "-o", path.join(directory, "subapp-snapshot")], { stdio: "inherit" })
+      child.once("error", reject)
+      child.once("exit", resolve)
+    })
+    if (result !== 0) throw new Error("无法编译 Subapp 安全快照程序，请安装 macOS 命令行开发工具。")
+  }
   // electron-builder 的 pnpm 依赖扫描可能遗漏 esbuild；worker 使用显式打包的固定版本。
   const require = createRequire(import.meta.url)
   const esbuildRoot = path.dirname(require.resolve("esbuild/package.json"))

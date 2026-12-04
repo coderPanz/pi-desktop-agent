@@ -20,27 +20,32 @@ const workerErrors = [
   "Subapp 源码在构建时发生变化。",
   "Subapp 源码超过大小上限。",
   "Subapp 源码包含不支持的文件类型。",
+  "Subapp 源码目录层级超过上限。",
+  "无法读取 Subapp 源码。",
+  "无法创建 Subapp 源码快照。",
+  "Service 依赖必须位于源码快照内。",
+  "Service 构建产物无效。",
+  "Subapp 构建产物超过大小上限。",
   "本地应用源码必须包含 ui/index.html",
   "Service 源码须使用 service/index.ts；service/index.js 是构建产物",
   "声明工具、Service 方法或后台任务的应用必须包含 service/index.ts",
 ] as const
 
-// file-read-metadata is needed for module resolution; file contents and directory listings
-// remain restricted to the system runtime, pinned toolchain and this build's inputs.
-const buildSandboxProfile = `
+// The runtime needs to inspect ancestors of allowed paths, but not unrelated files.
+const buildSandboxProfile = (ancestorKeys: readonly string[]): string => `
 (version 1)
 (allow default)
 (deny file-read*)
-(allow file-read-metadata)
+(allow file-read-metadata ${ancestorKeys.map(key => `(literal (param "${key}"))`).join(" ")})
 (allow file-read*
   (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/dev")
-  (literal (param "WORKER")) (literal (param "WORKER_ARCHIVE")) (literal (param "ESBUILD"))
+  (literal (param "WORKER")) (literal (param "WORKER_ARCHIVE")) (literal (param "ESBUILD")) (literal (param "SNAPSHOT"))
   (subpath (param "RUNTIME")) (subpath (param "DEPENDENCY"))
   (subpath (param "JOB")) (subpath (param "SOURCE")))
 (deny file-write*)
 (allow file-write* (subpath (param "JOB")) (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))
 (deny process-exec)
-(allow process-exec (literal (param "EXECUTABLE")) (literal (param "ESBUILD")))
+(allow process-exec (literal (param "EXECUTABLE")) (literal (param "ESBUILD")) (literal (param "SNAPSHOT")))
 (deny network*)
 `
 
@@ -63,9 +68,11 @@ export class SubappPackageBuilder {
     const job = await realpath(await mkdtemp(path.join(this.#buildRoot, "job-")))
     try {
       const sourcePath = path.resolve(source)
-      const root = await lstat(sourcePath)
+      const root = await lstat(sourcePath, { bigint: true })
       if (!root.isDirectory() || root.isSymbolicLink()) throw new SubappPackageError("Subapp 源码目录不能是符号链接。")
       const sourceRoot = await realpath(sourcePath)
+      const resolvedRoot = await lstat(sourceRoot, { bigint: true })
+      if (!resolvedRoot.isDirectory() || root.dev !== resolvedRoot.dev || root.ino !== resolvedRoot.ino) throw new SubappPackageError("Subapp 源码目录在构建时发生变化。")
       if (job.startsWith(`${sourceRoot}${path.sep}`)) throw new SubappPackageError("Subapp 构建目录不能位于源码目录内。")
       if (options.sourceBoundary !== undefined) {
         const relative = path.relative(path.resolve(options.sourceBoundary), sourceRoot)
@@ -74,7 +81,7 @@ export class SubappPackageBuilder {
       }
       const input = path.join(job, "input")
       const output = path.join(job, "output")
-      await this.#runWorker(job, sourceRoot, ["snapshot", sourceRoot, input])
+      await this.#runWorker(job, sourceRoot, ["snapshot", sourceRoot, input, String(root.dev), String(root.ino)])
       const manifestFile = path.join(input, "manifest.json")
       const manifestStat = await lstat(manifestFile).catch(error => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
@@ -106,6 +113,14 @@ export class SubappPackageBuilder {
   async #runWorker(job: string, source: string, args: readonly string[]): Promise<void> {
     if (process.platform !== "darwin") throw new SubappPackageError("当前平台无法提供所需的 Subapp 构建沙箱。")
     const worker = await realpath(this.#worker)
+    const helperPath = path.join(path.dirname(worker), "subapp-snapshot").replace(/\.asar\//, ".asar.unpacked/")
+    const snapshot = await realpath(helperPath).catch(async error => {
+      // Only the repository's source worker may use the development build output.
+      if (worker !== path.resolve(process.cwd(), "apps/desktop/build/subapp-build-worker.mjs")) throw error
+      return await realpath(path.resolve(process.cwd(), "apps/desktop/dist/build/subapp-snapshot"))
+    }).catch(() => {
+      throw new SubappPackageError("缺少 Subapp 安全快照程序，请重新构建应用。")
+    })
     const executable = await realpath(process.execPath)
     const vendor = path.join(path.dirname(worker), "vendor", "esbuild")
     const packagedVendor = vendor.replace(/\.asar\//, ".asar.unpacked/")
@@ -120,12 +135,28 @@ export class SubappPackageBuilder {
     const appIndex = executable.indexOf(appMarker)
     const runtime = appIndex >= 0 && executable.slice(0, appIndex).endsWith(".app") ? executable.slice(0, appIndex) : executable
     const archive = worker.match(/^(.+?\.asar)(?:\/|$)/)?.[1] ?? worker
+    const parameters: Record<string, string> = { WORKER: worker, WORKER_ARCHIVE: archive, ESBUILD: binary, SNAPSHOT: snapshot, RUNTIME: runtime, DEPENDENCY: dependency, JOB: job, SOURCE: source, EXECUTABLE: executable }
+    const ancestors = new Set<string>()
+    for (const value of Object.values(parameters)) {
+      let current = path.dirname(value)
+      while (!ancestors.has(current)) {
+        ancestors.add(current)
+        const parent = path.dirname(current)
+        if (parent === current) break
+        current = parent
+      }
+    }
+    const ancestorKeys = [...ancestors].map((ancestor, index) => {
+      const key = `ANCESTOR_${index}`
+      parameters[key] = ancestor
+      return key
+    })
     const profile = path.join(job, "build-sandbox.sb")
-    await writeFile(profile, buildSandboxProfile, { mode: 0o600 })
-    const parameters = { WORKER: worker, WORKER_ARCHIVE: archive, ESBUILD: binary, RUNTIME: runtime, DEPENDENCY: dependency, JOB: job, SOURCE: source, EXECUTABLE: executable }
+    await writeFile(profile, buildSandboxProfile(ancestorKeys), { mode: 0o600 })
     const prefix = Object.entries(parameters).flatMap(([key, value]) => ["-D", `${key}=${value}`])
     const result = await new Promise<{ code: number | null; stderr: string; timedOut: boolean }>((resolve, reject) => {
-      const child = spawn(sandboxExec, [...prefix, "-f", profile, executable, worker, ...args], {
+      const command = args[0] === "snapshot" ? [snapshot, ...args.slice(1)] : [executable, worker, ...args]
+      const child = spawn(sandboxExec, [...prefix, "-f", profile, ...command], {
         cwd: job,
         stdio: ["ignore", "ignore", "pipe"],
         env: { PATH: process.env.PATH ?? "", ELECTRON_RUN_AS_NODE: "1", ESBUILD_BINARY_PATH: binary, SUBAPP_ESBUILD_MODULE: path.join(dependency, "lib", "main.js"), TMPDIR: job },

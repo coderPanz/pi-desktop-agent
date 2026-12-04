@@ -39,6 +39,8 @@ export const createReviewedGrant = (manifest: SubappPackageManifest, installatio
   const granted = [...new Set(capabilities)]
   if (granted.some(capability => !requested.has(capability))) throw new SubappPackageError("不能授予 package 未声明的 capability。")
   if ([...requested.values()].some(capability => capability.required && !granted.includes(capability.name))) throw new SubappPackageError("必须授予 package 声明为必需的 capability。")
+  if (manifest.externalUi !== undefined && !granted.includes("external.embed"))
+    throw new SubappPackageError("外部页面需要 external.embed 授权，无法在未授权时安装或升级。")
   return {
     installationId, packageId: manifest.packageId, packageVersion: manifest.packageVersion, grantedAt: now, capabilities: granted,
     scopedCapabilities: manifest.capabilities.filter(capability => granted.includes(capability.name))

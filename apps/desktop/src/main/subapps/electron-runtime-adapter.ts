@@ -247,6 +247,8 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
     const { directory: packageRoot, manifest } = await this.#resolvePackage(installation)
     const externalUi = manifest.externalUi?.url
+    if (externalUi !== undefined && !allowedEmbedOrigins(installation).has(normalizedOrigin(externalUi) ?? ""))
+      throw new SubappPackageError("外部页面的 origin 未获 external.embed 授权。")
     return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, methods: manifest.service.methods ?? [], uiStorageWritesAllowed: manifest.formatVersion === 1, externalUi, allowedOrigins: externalUi === undefined ? new Set() : externalUiAllowedOrigins(externalUi, allowedEmbedRedirectOrigins(installation)), onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
   }
 }

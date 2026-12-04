@@ -188,14 +188,18 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
     const externalOrigin = normalizedHttpsOrigin(externalUi.url)
     const testOrigin = process.env.NODE_ENV === "test" && normalLocalTestUrl(externalUi.url)
     if ((externalOrigin === undefined && !testOrigin) || (!testOrigin && !embedOrigins.includes(externalOrigin!))) throw new SubappPackageError("externalUi 必须是 embedOrigins 中声明的 HTTPS origin。")
-    if ((redirectOrigins.length === 0 && manifest.capabilities.some(capability => capability.name === "external.embed" && (capability.scopes ?? []).filter(scope => scope.startsWith("redirect:")).length > 0))) throw new SubappPackageError("externalUi 的 redirect scope 必须声明在 embedRedirectOrigins。")
   }
   const embed = manifest.capabilities.find(capability => capability.name === "external.embed")
   if (embedOrigins.length > 0 && embed === undefined) throw new SubappPackageError("声明 embedOrigins 时必须请求 external.embed capability。")
   if (embed !== undefined) {
-    const scopes = (embed.scopes ?? []).map(scope => scope.replace(/^origin:/, "").replace(/^redirect:/, ""))
-    if (embedOrigins.length === 0 || scopes.length !== embedOrigins.length + redirectOrigins.length || embedOrigins.some(origin => !scopes.includes(origin)) || redirectOrigins.some(origin => !scopes.includes(origin)))
-      throw new SubappPackageError("external.embed capability 的 origin scope 必须与 embedOrigins 完全一致。")
+    const scopes = embed.scopes ?? []
+    // Keep legacy unprefixed origins, but never treat a redirect as a normal origin or vice versa.
+    const origins = scopes.filter(scope => !scope.startsWith("redirect:")).map(scope => scope.replace(/^origin:/, ""))
+    const redirects = scopes.filter(scope => scope.startsWith("redirect:")).map(scope => scope.slice("redirect:".length))
+    if (embedOrigins.length === 0 || origins.length !== embedOrigins.length || redirects.length !== redirectOrigins.length ||
+        new Set(origins).size !== origins.length || new Set(redirects).size !== redirects.length ||
+        embedOrigins.some(origin => !origins.includes(origin)) || redirectOrigins.some(origin => !redirects.includes(origin)))
+      throw new SubappPackageError("external.embed 的 origin 和 redirect scope 必须分别与声明完全一致。")
   }
 }
 
