@@ -1,8 +1,8 @@
 {
-  "formatVersion": 2,
+  "formatVersion": 3,
   "apiVersion": 1,
   "packageId": "task-board",
-  "packageVersion": "1.6.0",
+  "packageVersion": "1.8.0",
   "name": "任务清单",
   "description": "使用 Service 和托管数据管理任务、标签及后台统计。",
   "ui": {
@@ -294,6 +294,106 @@
       "name": "jobs.manage",
       "required": true,
       "reason": "在后台计算任务统计。"
+    }
+  ],
+  "storageSchemaVersion": 1,
+  "recordModels": [
+    {
+      "collection": "tasks",
+      "keyField": "id",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            },
+            "maxItems": 5
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "collection": "task_labels",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            },
+            "maxItems": 5
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "label"
+        ],
+        "additionalProperties": false
+      },
+      "indexes": [
+        "label"
+      ],
+      "references": [
+        {
+          "field": "id",
+          "collection": "tasks"
+        }
+      ]
+    }
+  ],
+  "jobEvents": [
+    {
+      "name": "summary_requested",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  ],
+  "storageMigrations": [
+    {
+      "from": 0,
+      "to": 1,
+      "operations": []
     }
   ]
 }

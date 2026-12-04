@@ -183,13 +183,23 @@ Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` p
 
 隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
 
-任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 批量写入同时保存任务与标签关系；编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。旧的无标签 `create_task` 和 `list_tasks` 接口及其数据格式仍可使用；缺少对应能力的旧宿主会禁用标签、分页或编辑功能，带标签的 Service 请求不会退化为非原子写入。示例自行维护标签关系，平台目前不提供关系约束。
+任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 事务同时保存任务与标签关系并读取刚写入的任务；编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。示例的 v3 模型还要求标签记录引用存在的任务键。
 
-示例使用 `formatVersion: 2`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。旧的 `formatVersion: 1` 保留界面写入行为，旧 Host 会拒绝 v2 包。将 v2 升级为 v1 会扩大界面写入范围，必须在审核中确认。
+示例使用 `formatVersion: 3`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。v3 在 v2 的写入边界上增加模型和事件声明；旧 Host 会拒绝不认识的格式。旧的 `formatVersion: 1` 保留界面写入行为，从 v2 或 v3 升级为 v1 必须重新确认。
+
+v3 应用可声明 `recordModels`、`storageSchemaVersion` 和 `storage.records`：每个模型包含集合名、受支持的 JSON Schema、可选的记录键字段 `keyField`、标量字段 `indexes` 和引用 `references`（引用字段指向目标集合的记录键）。Host 启动前检查已有数据，在单次写入或整批 records 事务提交前检查模型和引用；未声明的集合不受模型约束。删除被引用的记录需要在同一批中删除引用。索引字段限小写字母、数字和下划线，查询支持使用对应的标量条件。
+
+模型变更需提高 `storageSchemaVersion`，并在 `storageMigrations` 中声明从旧版本到新版本连续的单版本步骤。每步的 `operations` 可为空，也可使用 `{ type: "renameField", collection, from, to }`、`{ type: "removeField", collection, field }` 或 `{ type: "setDefault", collection, field, value }`；默认值仅支持 JSON 标量。迁移需要用户审核升级并授予 `storage.records`。Host 停止应用及任务后快照并校验 SQLite 和 Blob，执行记录迁移并检查目标模型；新代码启动前失败或进程中断时尝试恢复快照、旧包及授权。新代码可能执行后不会自动恢复旧快照，需要检查数据并明确重试当前版本。迁移状态和结果保存在安装实例目录；该流程针对进程中断，不保证系统断电时的磁盘写入持久性。暂不支持应用脚本、任意 SQL、Blob 内容变换或 KV 迁移；缺失迁移步骤会拒绝升级。
 
 本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例由应用提交的后台任务；宿主提交的任务不能通过应用 SDK 查询或取消，需由宿主管理。通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
 
-一次性定时任务可用 `supports("jobs.schedule")` 检查，并通过 `piSubapp.jobs.schedule(input, scheduledAt)` 提交：时间为未来一年内的 Unix 毫秒，返回的 Job ID 可用于查询和取消。任务在到期且宿主及应用运行、授权有效时进入执行；宿主关闭或应用停用期间不会运行，恢复后已到期的任务会补跑。时间受系统时钟、宿主负载和队列限制影响，不保证精确触发；任务恢复与重试仍是至少一次语义，业务副作用需要幂等。定时任务与普通任务共享队列配额。任务清单示例可以设置延后统计秒数；周期性调度和事件触发尚未实现。
+一次性定时任务可用 `supports("jobs.schedule")` 检查，并通过 `piSubapp.jobs.schedule(input, scheduledAt)` 提交：时间为未来一年内的 Unix 毫秒，返回的 Job ID 可用于查询和取消。任务在到期且宿主及应用运行、授权有效时进入执行；宿主关闭或应用停用期间不会运行，恢复后已到期的任务会补跑。时间受系统时钟、宿主负载和队列限制影响，不保证精确触发；任务恢复与重试仍是至少一次语义，业务副作用需要幂等。定时任务与普通任务共享队列配额。任务清单示例可以设置延后统计秒数。
+
+`supports("jobs.scheduleRecurring")` 表示支持 `piSubapp.jobs.scheduleRecurring(input, scheduledAt, repeatEveryMs)`。首次时间为未来一年内的 Unix 毫秒，间隔为 1 分钟至 30 天的整数毫秒；同一周期任务始终使用同一个 Job ID，成功后安排下一周期，重试耗尽、超时或取消后停止。宿主恢复后最多补跑一个已到期周期，其他错过的周期会跳过；运行时间超过间隔也会跳过已经错过的周期。状态中 `scheduledAt` 是下一次计划时间，`repeatEveryMs` 为周期，`lastSucceededAt` 是最近一次成功完成时间。Service 的 `job.occurrenceId` 在同一周期的重试或恢复中保持不变，在不同周期变化；它只能帮助业务去重，不保证外部副作用恰好执行一次。周期任务使用现有队列及资源配额；每轮结束释放任务用量，但 installation 用量在宿主进程内累计，超限可导致后续周期失败。
+
+v3 应用可在 `jobEvents` 中声明事件名和 `inputSchema`。获 `jobs.manage` 授权的本地 UI 使用 `jobs.emitEvent(name, data, eventId)` 发布，生成的任务输入为 `{ event: { name, eventId, data } }`，由 Service 的 `jobs.handle` 处理。相同安装实例、事件名和 ID 在任务记录保留期间去重；相同 ID 配不同数据会被拒绝。事件 ID 须为 1–128 字节且不含敏感信息。返回成功前宿主已持久化任务，恢复与执行仍是至少一次；记录删除后去重失效。发布与存储写入不是同一事务，宿主关闭或应用停用期间不接收事件，也不提供外部事件订阅。
+
+`supports("jobs.idempotency")` 表示应用可在 `jobs.enqueue(input, { idempotencyKey })`、`jobs.schedule(input, scheduledAt, { idempotencyKey })` 或 `jobs.scheduleRecurring(input, scheduledAt, repeatEveryMs, { idempotencyKey })` 中提供 1–128 字节的字符串键。同一安装实例内，同一键和相同请求返回原 Job ID，参数不同则拒绝；不同安装实例互不影响。调用方须在重试时保留原键和全部参数；不要将密钥或其他敏感信息作为幂等键。任务记录删除后键即失效，之后可以创建新任务。此机制只去重提交，不阻止任务在恢复或重试时重复执行。
 
 本地 UI 获得 `jobs.manage` 授权后，可使用 `supports("jobs.list")` 检查并通过 `piSubapp.jobs.list()` 查找本安装实例由应用提交的任务，重开页面后可继续查看和取消。最多返回 50 条，排队及运行中任务优先，其余按更新时间倒序；不返回任务输入或宿主提交的任务。任务清单示例在后台任务变化时显示状态，兼容缺少列表接口的旧宿主。
 
@@ -197,17 +207,19 @@ Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` p
 
 获授权的应用可通过 `supports("storage.kv.delete")` 检查并使用 `piSubapp.storage.delete(key)` 删除本安装实例的 KV 数据；删除已有键返回 `true`，键不存在返回 `false`，删除后释放相应的逻辑配额。v2 应用只有 Service 可删除，v1 应用的 UI 保留写入权限。删除不保证从数据库文件或备份中物理擦除。
 
-每个安装实例通过 Network Broker 同时最多发起 8 个请求，UI、Service 和后台任务共享此上限；超限请求会立即失败，不会排队。请求完成、失败或取消后释放名额；这不是带宽、总请求次数或全局连接数限制。
+每个安装实例最多并发 64 个 SDK 请求，其中 Network Broker 最多并发 8 个；超限请求会立即失败。UI、Service 和后台任务共享进程内用量账本：网络响应内容 20 MiB、Blob 写入 50 MiB，AI 成功返回时按报告 token 计量；Job 另有单任务限制。网络响应按接收块记账，超限会停止读取，但已经接收的数据和外部副作用无法撤回；Blob 写入前计入请求量，失败也不退款。AI 可能在运行结束后才得知实际用量，失败或取消的消耗可能无法统计。账本随宿主重启清零，不是物理磁盘、带宽或 AI 费用硬配额；工坊审计中可查看用量和部分配额拒绝原因。
 
 托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
 
-可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引和复杂条件；原有 `list` 行为不变。
+可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。v3 声明的索引可用于对应字段的查询，其他过滤可能扫描集合；原有 `list` 行为不变。
 
 支持 `storage.records.query.numeric-range` 的宿主还可使用 `{ field, gt }`、`{ field, gte }`、`{ field, lt }` 或 `{ field, lte }` 按顶层数字字段过滤。每条条件仅能指定一个运算符，组合多个条件可表达区间；非数字字段不会匹配，结果仍按记录键分页。
 
 可通过 `supports("storage.records.batch")` 检查原子批量写入支持；`piSubapp.storage.records.batch(operations)` 接受 1–100 个 `{ type: "put", collection, key, value }` 或 `{ type: "delete", collection, key }` 操作，整个请求限 64 KiB JSON。操作依次执行并检查配额，失败时回滚整批；若回滚本身失败，Broker 会停止并提示提交状态需要检查。删除不存在的记录是无操作。只支持当前安装实例的 records，不包含读取、KV、Blob 或外部副作用。v2 应用仅 Service 可调用，v1 应用的 UI 保留写入权限。
 
-可通过 `supports("storage.records.get")` 检查按键读取支持；`piSubapp.storage.records.get(collection, key)` 返回 `{ key, value }`，不存在时返回 `undefined`，因此可以区分存储的 `null`。`supports("storage.records.conditionalBatch")` 表示支持 `conditionalBatch(conditions, operations)`：每个条件可要求记录不存在，或要求记录存在且 JSON 值与给定值相同；对象属性顺序不影响比较，数组顺序影响比较。所有条件在同一批写入事务中先检查，成功返回 `{ ok: true }`；首个条件不满足时返回 `{ ok: false, conflictIndex }`（从 0 开始），不执行任何写入。条件和操作各至少一项、合计最多 100 项，整个请求限 64 KiB JSON；配额失败也会回滚。适用原有 records 授权及 v2 UI 写入限制。这是按值比较，不包含版本号，无法检测值先改变后恢复的情况；也不提供任意事务内读取、关系约束或跨存储事务。
+可通过 `supports("storage.records.get")` 检查按键读取支持；`piSubapp.storage.records.get(collection, key)` 返回 `{ key, value }`，不存在时返回 `undefined`，因此可以区分存储的 `null`。`supports("storage.records.conditionalBatch")` 表示支持 `conditionalBatch(conditions, operations)`：每个条件可要求记录不存在，或要求记录存在且 JSON 值与给定值相同；对象属性顺序不影响比较，数组顺序影响比较。所有条件在同一批写入事务中先检查，成功返回 `{ ok: true }`；首个条件不满足时返回 `{ ok: false, conflictIndex }`（从 0 开始），不执行任何写入。条件和操作各至少一项、合计最多 100 项，整个请求限 64 KiB JSON；配额失败也会回滚。适用原有 records 授权及 v2/v3 UI 写入限制。这是按值比较，不包含版本号，无法检测值先改变后恢复的情况。
+
+`supports("storage.records.transaction")` 表示支持 `transaction(actions, conditions = [])`：在同一 records 事务中依次执行 `get`、`query`、`put` 和 `delete`，读取能看到该事务此前的写入，返回结果与操作顺序对应；条件冲突不执行操作。条件和操作合计最多 100 项，请求限 64 KiB，读取结果各项 JSON 合计限 1 MiB。失败会回滚整批，v2/v3 仅允许 Service 调用。操作须预先声明，不能在事务中运行应用回调，也不包含 KV、Blob 或外部副作用。
 
 Service 方法目前支持有限的 JSON Schema 子集：对象、数组、字符串、数字、整数、布尔值、null、基础范围与标量枚举；引用、正则和组合 Schema 尚不支持。同一安装实例一次只执行一个 UI–Service 调用，单次输入和输出分别不超过 64 KiB。
 

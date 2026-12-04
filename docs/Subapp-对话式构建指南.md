@@ -60,7 +60,9 @@ Service 的模块和依赖必须包含在源码目录内；构建时只加载源
 
 有业务逻辑或持久化需求时，可参照仓库中的 `subapps/task-board/`：在 manifest 的 `service.methods` 声明方法、输入和输出 Schema、UI 调用来源及所需权限；UI 通过 `piSubapp.service.call` 调用，Service 通过 `piSubapp.service.handle` 注册处理。新应用可使用 `formatVersion: 2`，将托管存储写入放在 Service 中。每次调用使用独立执行环境，跨调用状态应保存在托管存储中。
 
-后台任务按需启用：声明 `jobs.manage`，Service 注册 `jobs.handle`，由 UI 提交任务。宿主关闭期间不执行，恢复时任务可能重复，外部副作用需要幂等。平台当前不提供真实数据迁移、周期任务或关系约束。
+后台任务按需启用：声明 `jobs.manage`，Service 注册 `jobs.handle`，由 UI 提交任务。可用 `supports("jobs.scheduleRecurring")` 检查周期任务支持，间隔为 1 分钟至 30 天；恢复时仅补跑一个到期周期并跳过其余错过的周期。可用 `supports("jobs.idempotency")` 检查提交去重支持。宿主关闭期间不执行，恢复时任务可能重复，周期任务的每次执行可使用 `job.occurrenceId` 处理业务幂等。
+
+需要数据约束或业务事件时可使用 `formatVersion: 3`，参考任务清单示例中的 `recordModels`、`storageSchemaVersion`、`storageMigrations` 和 `jobEvents`。记录模型可校验字段、键与同实例记录引用；模型变化需提高版本并提供连续的声明式字段迁移。事件由本地 UI 显式发布，不能与数据写入视为一个原子操作。迁移及事件恢复的实际行为尚未在本轮验证；不要假设支持任意 SQL、KV/Blob 变换或外部事件订阅。
 
 ```js
 // 需要后台任务时才调用 window.piSubapp.jobs.handle(...)。

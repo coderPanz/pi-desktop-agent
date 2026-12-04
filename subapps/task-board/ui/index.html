@@ -29,6 +29,7 @@
   <button id="next" type="button" disabled>下一页</button>
   <p id="page" role="status"></p>
   <label>延后统计秒数（可选，最多一天）<input id="schedule-delay" type="number" min="1" max="86400" step="1"></label>
+  <label>重复间隔分钟（可选，最多 30 天）<input id="schedule-interval" type="number" min="1" max="43200" step="1"></label>
   <button id="summarize" type="button">后台统计</button>
   <button id="cancel-job" type="button" disabled>取消统计</button>
   <p id="summary" role="status"></p>
@@ -48,6 +49,7 @@
     const page = document.getElementById("page")
     const summarize = document.getElementById("summarize")
     const scheduleDelay = document.getElementById("schedule-delay")
+    const scheduleInterval = document.getElementById("schedule-interval")
     const cancelJob = document.getElementById("cancel-job")
     const summary = document.getElementById("summary")
     const backgroundJobs = document.getElementById("background-jobs")
@@ -56,9 +58,11 @@
     const canEdit = canBatch && canQuery && window.piSubapp.supports("storage.records.get") && window.piSubapp.supports("storage.records.conditionalBatch")
     const canSchedule = window.piSubapp.supports("jobs.schedule")
     const canListJobs = window.piSubapp.supports("jobs.list")
+    const canRepeat = window.piSubapp.supports("jobs.scheduleRecurring") && canListJobs
     const canDeleteJob = window.piSubapp.supports("jobs.delete")
     cancelJob.hidden = canListJobs
     scheduleDelay.disabled = !canSchedule
+    scheduleInterval.disabled = !canRepeat
     let currentJob
     let editingTask
     let busy = false
@@ -167,7 +171,7 @@
             const row = document.createElement("li")
             const text = document.createElement("span")
             const states = { queued: "等待中", running: "运行中", succeeded: "已完成", failed: "失败", cancelled: "已取消" }
-            text.textContent = `统计任务 ${job.jobId}：${states[job.state] ?? job.state}` + (job.state === "queued" && job.scheduledAt ? `，计划时间：${new Date(job.scheduledAt).toLocaleString()}` : "") + (job.progress ? `，进度：${job.progress.current}${job.progress.total === undefined ? "" : ` / ${job.progress.total}`}` : "") + (job.error ? `（${job.error.code}）` : "")
+            text.textContent = `统计任务 ${job.jobId}：${states[job.state] ?? job.state}` + (job.repeatEveryMs ? `，每 ${job.repeatEveryMs / 60000} 分钟` : "") + (job.state === "queued" && job.scheduledAt ? `，计划时间：${new Date(job.scheduledAt).toLocaleString()}` : "") + (job.progress ? `，进度：${job.progress.current}${job.progress.total === undefined ? "" : ` / ${job.progress.total}`}` : "") + (job.error ? `（${job.error.code}）` : "")
             row.append(text)
             if (job.state === "queued" || job.state === "running") {
               const cancel = document.createElement("button")
@@ -195,8 +199,8 @@
             return row
           }))
         }
-        const lastSuccess = jobs.find(job => job.state === "succeeded")
-        const version = lastSuccess ? `${lastSuccess.jobId}:${lastSuccess.updatedAt}` : ""
+        const lastSuccess = jobs.filter(job => job.state === "succeeded" || job.lastSucceededAt).sort((a, b) => (b.lastSucceededAt ?? b.updatedAt) - (a.lastSucceededAt ?? a.updatedAt))[0]
+        const version = lastSuccess ? `${lastSuccess.jobId}:${lastSuccess.lastSucceededAt ?? lastSuccess.updatedAt}` : ""
         if (version && version !== lastSummaryVersion) {
           const records = await window.piSubapp.storage.records.list("summary")
           if (generation !== jobsGeneration || !jobsVisible) return
@@ -221,14 +225,17 @@
     }
     summarize.addEventListener("click", async () => {
       const seconds = scheduleDelay.value === "" ? undefined : Number(scheduleDelay.value)
+      const minutes = scheduleInterval.value === "" ? undefined : Number(scheduleInterval.value)
       if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400)) { summary.textContent = "请输入 1 至 86400 的整数秒。"; return }
+      if (minutes !== undefined && (!canRepeat || !Number.isInteger(minutes) || minutes < 1 || minutes > 43200)) { summary.textContent = "请输入 1 至 43200 的整数分钟。"; return }
       summarize.disabled = true
       scheduleDelay.disabled = true
+      scheduleInterval.disabled = true
       summary.textContent = ""
       try {
-        const job = seconds === undefined
-          ? await window.piSubapp.jobs.enqueue({ action: "summarize" })
-          : await window.piSubapp.jobs.schedule({ action: "summarize" }, Date.now() + seconds * 1000)
+        const job = minutes !== undefined
+          ? await window.piSubapp.jobs.scheduleRecurring({ action: "summarize" }, Date.now() + (seconds === undefined ? minutes * 60000 : seconds * 1000), minutes * 60000)
+          : seconds === undefined ? await window.piSubapp.jobs.emitEvent("summary_requested", {}, crypto.randomUUID()) : await window.piSubapp.jobs.schedule({ action: "summarize" }, Date.now() + seconds * 1000)
         if (canListJobs) { await refreshJobs(); return }
         currentJob = job.jobId
         cancelJob.disabled = false
@@ -246,7 +253,7 @@
           await new Promise(resolve => setTimeout(resolve, seconds === undefined ? 250 : 1000))
         }
       } catch (error) { summary.textContent = error.message }
-      finally { currentJob = undefined; cancelJob.disabled = true; summarize.disabled = false; scheduleDelay.disabled = !canSchedule }
+      finally { currentJob = undefined; cancelJob.disabled = true; summarize.disabled = false; scheduleDelay.disabled = !canSchedule; scheduleInterval.disabled = !canRepeat }
     })
     cancelJob.addEventListener("click", async () => {
       if (!currentJob) return

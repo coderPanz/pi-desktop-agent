@@ -4,17 +4,17 @@ window.piSubapp.service.handle("create_task", async ({ title, labels = [] }: { t
   const normalizedLabels = [...new Set(labels.map(label => label.trim()).filter(Boolean))]
   const task: Task = { id: crypto.randomUUID(), title: title.trim() }
   if (task.title.length === 0) throw new Error("任务名称不能为空。")
-  if (normalizedLabels.length > 0) {
-    if (!window.piSubapp.supports("storage.records.batch")) throw new Error("当前宿主不支持原子保存标签，请升级宿主。")
-    task.labels = normalizedLabels
-    await window.piSubapp.storage.records.batch([
-      { type: "put", collection: "tasks", key: task.id, value: task },
-      ...normalizedLabels.map((label, index) => ({ type: "put", collection: "task_labels", key: `${task.id}:${index}`, value: { ...task, label } })),
-    ])
-  } else {
-    await window.piSubapp.storage.records.put("tasks", task.id, task)
-  }
-  return { id: task.id, title: task.title }
+  if (normalizedLabels.length > 0) task.labels = normalizedLabels
+  if (!window.piSubapp.supports("storage.records.transaction")) throw new Error("当前宿主不支持记录事务，请升级宿主。")
+  const result = await window.piSubapp.storage.records.transaction([
+    { type: "put", collection: "tasks", key: task.id, value: task },
+    ...normalizedLabels.map((label, index) => ({ type: "put", collection: "task_labels", key: `${task.id}:${index}`, value: { ...task, label } })),
+    { type: "get", collection: "tasks", key: task.id },
+  ], [{ collection: "tasks", key: task.id, exists: false }])
+  if (!result.ok) throw new Error("任务编号已存在，请重试。")
+  const saved = result.results[result.results.length - 1]?.record as Task | undefined
+  if (saved === undefined || saved === null) throw new Error("事务没有返回已保存的任务。")
+  return { id: saved.id, title: saved.title }
 })
 
 window.piSubapp.service.handle("list_tasks", async () => {
@@ -66,7 +66,8 @@ window.piSubapp.service.handle("delete_task", async ({ expected }: { expected: T
 })
 
 window.piSubapp.jobs.handle(async (input: Record<string, unknown>, job: { id: string; reportProgress: (progress: { current: number; total?: number }) => Promise<void>; isCancelled: () => boolean }) => {
-  if (input["action"] !== "summarize") throw new Error("不支持的后台任务。")
+  const event = input["event"] as { name?: unknown } | undefined
+  if (input["action"] !== "summarize" && event?.name !== "summary_requested") throw new Error("不支持的后台任务。")
   const records = await window.piSubapp.storage.records.list("tasks")
   if (job.isCancelled()) return
   await job.reportProgress({ current: 0, total: 1 })
