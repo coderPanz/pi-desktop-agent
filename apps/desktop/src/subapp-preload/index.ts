@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-import type { SubappJobStatus, SubappRecordPage, SubappRecordQuery, SubappSdkOperation } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappSdkOperation } from "@pi/shared-types"
 
 /** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
@@ -90,7 +90,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.records", "storage.records.query", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.records", "storage.records.get", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -99,9 +99,12 @@ const api = Object.freeze({
     get: async (key: string): Promise<unknown> => await invoke("storage.kv.get", { key }),
     set: async (key: string, value: unknown): Promise<void> => await invoke("storage.kv.set", { key, value }),
     records: Object.freeze({
+      get: async (collection: string, key: string): Promise<{ key: string; value: unknown } | undefined> => await invoke("storage.records.get", { collection, key }),
       put: async (collection: string, key: string, value: unknown): Promise<void> => await invoke("storage.records.put", { collection, key, value }),
       list: async (collection: string): Promise<readonly { key: string; value: unknown }[]> => await invoke("storage.records.list", { collection }),
       query: async (collection: string, options: SubappRecordQuery = {}): Promise<SubappRecordPage> => await invoke("storage.records.query", { collection, options }),
+      batch: async (operations: readonly SubappRecordMutation[]): Promise<void> => await invoke("storage.records.batch", { operations }),
+      conditionalBatch: async (conditions: readonly SubappRecordCondition[], operations: readonly SubappRecordMutation[]): Promise<SubappConditionalBatchResult> => await invoke("storage.records.conditionalBatch", { conditions, operations }),
     }),
     blobs: Object.freeze({
       put: async (bytes: Uint8Array): Promise<{ id: string; bytes: number }> => await invoke("storage.blobs.put", { bytes }),

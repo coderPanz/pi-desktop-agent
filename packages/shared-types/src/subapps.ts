@@ -184,7 +184,17 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.get" | "jobs.cancel"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.get" | "jobs.cancel"
+
+export type SubappRecordMutation =
+  | { type: "put"; collection: string; key: string; value: unknown }
+  | { type: "delete"; collection: string; key: string }
+
+export type SubappRecordCondition =
+  | { collection: string; key: string; exists: false }
+  | { collection: string; key: string; exists: true; value: unknown }
+
+export type SubappConditionalBatchResult = { ok: true } | { ok: false; conflictIndex: number }
 
 export interface SubappRecordQuery {
   limit?: number

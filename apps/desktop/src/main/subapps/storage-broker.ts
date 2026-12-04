@@ -2,9 +2,12 @@ import { randomUUID } from "node:crypto"
 import { mkdir, open, readFile, rm, unlink } from "node:fs/promises"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { isDeepStrictEqual } from "node:util"
 
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappRecordQuery } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordMutation, SubappRecordQuery } from "@pi/shared-types"
+
+import { isServiceJson } from "./service-schema.ts"
 
 export type StorageScope = "installation" | "workspace" | "conversation" | "ephemeral"
 
@@ -58,6 +61,7 @@ export class StorageBroker {
   readonly #ephemeralRecords = new Map<string, Map<string, Map<string, string>>>()
   readonly #ephemeralBlobs = new Map<string, Map<string, Uint8Array>>()
   readonly #pendingBlobBytes = new Map<string, number>()
+  #failed = false
 
   private constructor(input: {
     installationId: string
@@ -151,6 +155,16 @@ export class StorageBroker {
     this.#database.prepare("INSERT OR REPLACE INTO kv (scope, key, value) VALUES (?, ?, ?)").run(namespace, key, encoded)
   }
 
+  getRecord(context: StorageContext, scope: StorageScope, collection: string, key: string): { key: string; value: JsonValue } | undefined {
+    const namespace = this.#namespace(context, scope)
+    assertKey(collection)
+    assertKey(key)
+    const encoded = scope === "ephemeral"
+      ? this.#ephemeralRecords.get(namespace)?.get(collection)?.get(key)
+      : (this.#database.prepare("SELECT value FROM records WHERE scope = ? AND collection = ? AND key = ?").get(namespace, collection, key) as { value: string } | undefined)?.value
+    return encoded === undefined ? undefined : { key, value: parseValue(encoded) }
+  }
+
   putRecord(context: StorageContext, scope: StorageScope, collection: string, key: string, value: JsonValue): void {
     const namespace = this.#namespace(context, scope)
     assertKey(collection)
@@ -175,6 +189,61 @@ export class StorageBroker {
     this.#checkRecordBytes(Number(used.used), current?.value, encoded)
     this.#database.prepare("INSERT OR REPLACE INTO records (scope, collection, key, value) VALUES (?, ?, ?, ?)")
       .run(namespace, collection, key, encoded)
+  }
+
+  batchRecords(context: StorageContext, scope: StorageScope, input: unknown): void {
+    const namespace = this.#namespace(context, scope)
+    const operations = parseRecordMutations(input)
+    this.#withRecordTransaction(scope, namespace, () => this.#applyRecordMutations(context, scope, namespace, operations))
+  }
+
+  conditionalBatchRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, operationsInput: unknown): SubappConditionalBatchResult {
+    const namespace = this.#namespace(context, scope)
+    if (!isServiceJson({ conditions: conditionsInput, operations: operationsInput })) throw new StorageDeniedError("Records 条件批量请求必须为不超过 64 KiB 的 JSON。")
+    const conditions = parseRecordConditions(conditionsInput)
+    const operations = parseRecordMutations(operationsInput)
+    if (conditions.length + operations.length > 100) throw new StorageDeniedError("Records 条件和操作合计不能超过 100 项。")
+    return this.#withRecordTransaction(scope, namespace, () => {
+      for (const [index, condition] of conditions.entries()) {
+        const record = this.getRecord(context, scope, condition.collection, condition.key)
+        if (condition.exists ? record === undefined || !isDeepStrictEqual(record.value, parseValue(JSON.stringify(condition.value))) : record !== undefined)
+          return { ok: false, conflictIndex: index }
+      }
+      this.#applyRecordMutations(context, scope, namespace, operations)
+      return { ok: true }
+    })
+  }
+
+  #applyRecordMutations(context: StorageContext, scope: StorageScope, namespace: string, operations: readonly SubappRecordMutation[]): void {
+    for (const operation of operations) {
+      if (operation.type === "put") this.putRecord(context, scope, operation.collection, operation.key, operation.value as JsonValue)
+      else if (scope === "ephemeral") this.#ephemeralRecords.get(namespace)?.get(operation.collection)?.delete(operation.key)
+      else this.#database.prepare("DELETE FROM records WHERE scope = ? AND collection = ? AND key = ?").run(namespace, operation.collection, operation.key)
+    }
+  }
+
+  #withRecordTransaction<T>(scope: StorageScope, namespace: string, apply: () => T): T {
+    if (scope === "ephemeral") {
+      const previous = this.#ephemeralRecords.get(namespace)
+      const copy = new Map([...previous ?? []].map(([collection, records]) => [collection, new Map(records)]))
+      this.#ephemeralRecords.set(namespace, copy)
+      try { return apply() }
+      catch (error) {
+        if (previous === undefined) this.#ephemeralRecords.delete(namespace)
+        else this.#ephemeralRecords.set(namespace, previous)
+        throw error
+      }
+    }
+    this.#database.exec("BEGIN IMMEDIATE")
+    try { const result = apply(); this.#database.exec("COMMIT"); return result }
+    catch (error) {
+      try { this.#database.exec("ROLLBACK") }
+      catch (rollbackError) {
+        this.#failed = true
+        throw new AggregateError([error, rollbackError], "Records 事务回滚失败，存储已停用；提交状态需要检查。")
+      }
+      throw error
+    }
   }
 
   listRecords(context: StorageContext, scope: StorageScope, collection: string): ReadonlyArray<{ key: string; value: JsonValue }> {
@@ -278,6 +347,7 @@ export class StorageBroker {
   }
 
   #namespace(context: StorageContext, scope: StorageScope): string {
+    if (this.#failed) throw new StorageDeniedError("Storage Broker 已失效，请重新启动宿主。")
     if (context.installationId !== this.#installationId)
       throw new StorageDeniedError("Storage context 不属于当前 installation。")
     switch (scope) {
@@ -354,6 +424,34 @@ const assertBlobId = (value: string): void => {
 }
 
 const parseValue = (value: string): JsonValue => JSON.parse(value) as JsonValue
+
+const parseRecordConditions = (input: unknown): readonly SubappRecordCondition[] => {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new StorageDeniedError("Records 条件须为 1 至 100 项。")
+  for (const item of input) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) throw new StorageDeniedError("Records 条件无效。")
+    const { collection, key, exists } = item as Record<string, unknown>
+    if (typeof collection !== "string" || typeof key !== "string" || typeof exists !== "boolean") throw new StorageDeniedError("Records 条件无效。")
+    const fields = exists ? ["collection", "key", "exists", "value"] : ["collection", "key", "exists"]
+    if (Object.keys(item).some(field => !fields.includes(field)) || (exists && !Object.hasOwn(item, "value"))) throw new StorageDeniedError("Records 条件字段无效。")
+    assertKey(collection)
+    assertKey(key)
+  }
+  return input as SubappRecordCondition[]
+}
+
+const parseRecordMutations = (input: unknown): readonly SubappRecordMutation[] => {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 100 || !isServiceJson(input)) throw new StorageDeniedError("Records 批量操作须为 1 至 100 项，总大小不超过 64 KiB 的 JSON。")
+  for (const item of input) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) throw new StorageDeniedError("Records 批量操作无效。")
+    const { type, collection, key } = item as Record<string, unknown>
+    if ((type !== "put" && type !== "delete") || typeof collection !== "string" || typeof key !== "string") throw new StorageDeniedError("Records 批量操作无效。")
+    const fields = type === "put" ? ["type", "collection", "key", "value"] : ["type", "collection", "key"]
+    if (Object.keys(item).some(field => !fields.includes(field)) || (type === "put" && !Object.hasOwn(item, "value"))) throw new StorageDeniedError("Records 批量操作字段无效。")
+    assertKey(collection)
+    assertKey(key)
+  }
+  return input as SubappRecordMutation[]
+}
 
 const parseRecordQuery = (input: unknown): SubappRecordQuery => {
   if (input === undefined) return {}

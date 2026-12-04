@@ -132,11 +132,11 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     // 打开 Storage Broker 会创建数据目录和数据库，必须先拒绝未授权或未知操作。
     const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" ? "storage.kv"
       : request.operation === "storage.blobs.put" || request.operation === "storage.blobs.get" || request.operation === "storage.blobs.delete" ? "storage.blobs"
-        : request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" ? "storage.records"
+        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" ? "storage.records"
           : undefined
     if (storageCapability === undefined) throw new SubappPackageError("该 Subapp SDK capability 尚未启用。")
     if (!installation.grant.capabilities.includes(storageCapability)) throw new SubappPackageError(`用户未授予 ${storageCapability} capability。`)
-    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.records.put", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
+    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
       throw new SubappPackageError("当前应用只允许 Service 写入存储。")
     const storage = await this.#storageFor(installation.installationId)
     input.signal?.throwIfAborted()
@@ -161,12 +161,22 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (request.operation === "storage.blobs.get") return await storage.getBlob({ installationId: installation.installationId }, "installation", id)
       return await storage.deleteBlob({ installationId: installation.installationId }, "installation", id)
     }
-    if (request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query") {
+    if (request.operation === "storage.records.batch") {
+      storage.batchRecords({ installationId: installation.installationId }, "installation", request.payload["operations"])
+      return undefined
+    }
+    if (request.operation === "storage.records.conditionalBatch")
+      return storage.conditionalBatchRecords({ installationId: installation.installationId }, "installation", request.payload["conditions"], request.payload["operations"])
+    if (request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query") {
       const collection = request.payload["collection"]
       if (typeof collection !== "string") throw new SubappPackageError("storage collection 必须是字符串。")
       if (request.operation === "storage.records.list") return storage.listRecords({ installationId: installation.installationId }, "installation", collection)
       if (request.operation === "storage.records.query") return storage.queryRecords({ installationId: installation.installationId }, "installation", collection, request.payload["options"])
       const key = request.payload["key"]
+      if (request.operation === "storage.records.get") {
+        if (typeof key !== "string") throw new SubappPackageError("record key 无效。")
+        return storage.getRecord({ installationId: installation.installationId }, "installation", collection, key)
+      }
       const value = request.payload["value"]
       if (typeof key !== "string" || !isJsonValue(value)) throw new SubappPackageError("record key 与 value 无效。")
       storage.putRecord({ installationId: installation.installationId }, "installation", collection, key, value)

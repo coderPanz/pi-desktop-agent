@@ -1,13 +1,68 @@
-window.piSubapp.service.handle("create_task", async ({ title }: { title: string }) => {
-  const task = { id: crypto.randomUUID(), title: title.trim() }
+type Task = { id: string; title: string; labels?: string[] }
+
+window.piSubapp.service.handle("create_task", async ({ title, labels = [] }: { title: string; labels?: string[] }) => {
+  const normalizedLabels = [...new Set(labels.map(label => label.trim()).filter(Boolean))]
+  const task: Task = { id: crypto.randomUUID(), title: title.trim() }
   if (task.title.length === 0) throw new Error("任务名称不能为空。")
-  await window.piSubapp.storage.records.put("tasks", task.id, task)
-  return task
+  if (normalizedLabels.length > 0) {
+    if (!window.piSubapp.supports("storage.records.batch")) throw new Error("当前宿主不支持原子保存标签，请升级宿主。")
+    task.labels = normalizedLabels
+    await window.piSubapp.storage.records.batch([
+      { type: "put", collection: "tasks", key: task.id, value: task },
+      ...normalizedLabels.map((label, index) => ({ type: "put", collection: "task_labels", key: `${task.id}:${index}`, value: { ...task, label } })),
+    ])
+  } else {
+    await window.piSubapp.storage.records.put("tasks", task.id, task)
+  }
+  return { id: task.id, title: task.title }
 })
 
 window.piSubapp.service.handle("list_tasks", async () => {
   const records = await window.piSubapp.storage.records.list("tasks")
-  return records.map((record: { value: unknown }) => record.value)
+  return records.map((record: { value: Task }) => ({ id: record.value.id, title: record.value.title }))
+})
+
+window.piSubapp.service.handle("query_tasks", async ({ label, after }: { label?: string; after?: string }) => {
+  if (!window.piSubapp.supports("storage.records.query")) throw new Error("当前宿主不支持分页查询，请升级宿主。")
+  const selectedLabel = label?.trim()
+  const page = await window.piSubapp.storage.records.query(selectedLabel ? "task_labels" : "tasks", {
+    limit: 10,
+    ...(after ? { after } : {}),
+    ...(selectedLabel ? { filters: [{ field: "label", equals: selectedLabel }] } : {}),
+  })
+  const items = page.records.map((record: { value: Task }) => ({
+    id: record.value.id,
+    title: record.value.title,
+    ...(record.value.labels ? { labels: record.value.labels } : {}),
+  }))
+  return { items, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) }
+})
+
+window.piSubapp.service.handle("update_task", async ({ expected, title, labels }: { expected: Task; title: string; labels: string[] }) => {
+  if (!window.piSubapp.supports("storage.records.conditionalBatch")) throw new Error("当前宿主不支持条件批量写入。")
+  const normalizedLabels = [...new Set(labels.map(label => label.trim()).filter(Boolean))]
+  const task: Task = { id: expected.id, title: title.trim() }
+  if (!task.title) throw new Error("任务名称不能为空。")
+  if (normalizedLabels.length) task.labels = normalizedLabels
+  const oldRelations = (expected.labels ?? []).map((_label, index) => ({ type: "delete", collection: "task_labels", key: `${task.id}:${index}` }))
+  const newRelations = normalizedLabels.map((label, index) => ({ type: "put", collection: "task_labels", key: `${task.id}:${index}`, value: { ...task, label } }))
+  const result = await window.piSubapp.storage.records.conditionalBatch(
+    [{ collection: "tasks", key: task.id, exists: true, value: expected }],
+    [...oldRelations, { type: "put", collection: "tasks", key: task.id, value: task }, ...newRelations],
+  )
+  return { ok: result.ok }
+})
+
+window.piSubapp.service.handle("delete_task", async ({ expected }: { expected: Task }) => {
+  if (!window.piSubapp.supports("storage.records.conditionalBatch")) throw new Error("当前宿主不支持条件批量写入。")
+  const result = await window.piSubapp.storage.records.conditionalBatch(
+    [{ collection: "tasks", key: expected.id, exists: true, value: expected }],
+    [
+      ...((expected.labels ?? []).map((_label, index) => ({ type: "delete", collection: "task_labels", key: `${expected.id}:${index}` }))),
+      { type: "delete", collection: "tasks", key: expected.id },
+    ],
+  )
+  return { ok: result.ok }
 })
 
 window.piSubapp.jobs.handle(async (input: Record<string, unknown>, job: { id: string; reportProgress: (progress: { current: number; total?: number }) => Promise<void>; isCancelled: () => boolean }) => {

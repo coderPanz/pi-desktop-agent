@@ -179,13 +179,19 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 `subapps/task-board/` 展示了 UI 调用 Service 并使用托管 records 保存数据：在 manifest 中声明方法、输入输出 Schema 和所需能力，UI 使用 `piSubapp.service.call` 调用，Service 使用 `piSubapp.service.handle` 注册。每次调用使用独立 Service 环境，跨调用状态应保存在获授权的存储中。调用可用 `timeoutMs` 或 `AbortSignal` 取消；失败时可读取错误的 `code`。
 
+任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 批量写入同时保存任务与标签关系；编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。旧的无标签 `create_task` 和 `list_tasks` 接口及其数据格式仍可使用；缺少对应能力的旧宿主会禁用标签、分页或编辑功能，带标签的 Service 请求不会退化为非原子写入。示例自行维护标签关系，平台目前不提供关系约束。
+
 示例使用 `formatVersion: 2`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。旧的 `formatVersion: 1` 保留界面写入行为，旧 Host 会拒绝 v2 包。将 v2 升级为 v1 会扩大界面写入范围，必须在审核中确认。
 
 本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例的后台任务；通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
 
 托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
 
-可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引、复杂条件和事务；原有 `list` 行为不变。
+可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引和复杂条件；原有 `list` 行为不变。
+
+可通过 `supports("storage.records.batch")` 检查原子批量写入支持；`piSubapp.storage.records.batch(operations)` 接受 1–100 个 `{ type: "put", collection, key, value }` 或 `{ type: "delete", collection, key }` 操作，整个请求限 64 KiB JSON。操作依次执行并检查配额，失败时回滚整批；若回滚本身失败，Broker 会停止并提示提交状态需要检查。删除不存在的记录是无操作。只支持当前安装实例的 records，不包含读取、KV、Blob 或外部副作用。v2 应用仅 Service 可调用，v1 应用的 UI 保留写入权限。
+
+可通过 `supports("storage.records.get")` 检查按键读取支持；`piSubapp.storage.records.get(collection, key)` 返回 `{ key, value }`，不存在时返回 `undefined`，因此可以区分存储的 `null`。`supports("storage.records.conditionalBatch")` 表示支持 `conditionalBatch(conditions, operations)`：每个条件可要求记录不存在，或要求记录存在且 JSON 值与给定值相同；对象属性顺序不影响比较，数组顺序影响比较。所有条件在同一批写入事务中先检查，成功返回 `{ ok: true }`；首个条件不满足时返回 `{ ok: false, conflictIndex }`（从 0 开始），不执行任何写入。条件和操作各至少一项、合计最多 100 项，整个请求限 64 KiB JSON；配额失败也会回滚。适用原有 records 授权及 v2 UI 写入限制。这是按值比较，不包含版本号，无法检测值先改变后恢复的情况；也不提供任意事务内读取、关系约束或跨存储事务。
 
 Service 方法目前支持有限的 JSON Schema 子集：对象、数组、字符串、数字、整数、布尔值、null、基础范围与标量枚举；引用、正则和组合 Schema 尚不支持。同一安装实例一次只执行一个 UI–Service 调用，单次输入和输出分别不超过 64 KiB。
 
