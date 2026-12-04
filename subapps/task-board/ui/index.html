@@ -15,11 +15,18 @@
   <form id="task-form"><input id="title" aria-label="任务名称" maxlength="120" required><button type="submit">添加</button></form>
   <p id="message" role="status"></p>
   <ul id="tasks"></ul>
+  <button id="summarize" type="button">后台统计</button>
+  <button id="cancel-job" type="button" disabled>取消统计</button>
+  <p id="summary" role="status"></p>
   <script>
     const form = document.getElementById("task-form")
     const title = document.getElementById("title")
     const message = document.getElementById("message")
     const tasks = document.getElementById("tasks")
+    const summarize = document.getElementById("summarize")
+    const cancelJob = document.getElementById("cancel-job")
+    const summary = document.getElementById("summary")
+    let currentJob
     const refresh = async () => {
       const items = await window.piSubapp.service.call("list_tasks", {})
       tasks.replaceChildren(...items.map(item => { const row = document.createElement("li"); row.textContent = item.title; return row }))
@@ -33,6 +40,35 @@
       try { await window.piSubapp.service.call("create_task", { title: value }); title.value = ""; await refresh() }
       catch (error) { message.textContent = error.message }
       finally { form.querySelector("button").disabled = false }
+    })
+    summarize.addEventListener("click", async () => {
+      summarize.disabled = true
+      summary.textContent = ""
+      try {
+        const job = await window.piSubapp.jobs.enqueue({ action: "summarize" })
+        currentJob = job.jobId
+        cancelJob.disabled = false
+        for (;;) {
+          const status = await window.piSubapp.jobs.get(job.jobId)
+          summary.textContent = `统计任务：${status.state}`
+          if (["succeeded", "failed", "cancelled"].includes(status.state)) {
+            if (status.state === "succeeded") {
+              const records = await window.piSubapp.storage.records.list("summary")
+              const latest = records.find(record => record.key === "latest")
+              if (latest) summary.textContent = `任务总数：${latest.value.count}`
+            }
+            break
+          }
+          await new Promise(resolve => setTimeout(resolve, 250))
+        }
+      } catch (error) { summary.textContent = error.message }
+      finally { currentJob = undefined; cancelJob.disabled = true; summarize.disabled = false }
+    })
+    cancelJob.addEventListener("click", async () => {
+      if (!currentJob) return
+      cancelJob.disabled = true
+      try { await window.piSubapp.jobs.cancel(currentJob) }
+      catch (error) { summary.textContent = error.message }
     })
     refresh().catch(error => { message.textContent = error.message })
   </script>

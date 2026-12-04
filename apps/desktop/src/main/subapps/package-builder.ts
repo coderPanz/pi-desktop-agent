@@ -93,7 +93,7 @@ export class SubappPackageBuilder {
       if (effectiveManifest === undefined) throw new SubappPackageError("无法读取 subapp manifest.json。")
       options.validateManifest?.(effectiveManifest)
       const mode = effectiveManifest.externalUi === undefined ? "local-ui" : "external-ui"
-      const service = (effectiveManifest.extension?.tools.length ?? 0) > 0 || (effectiveManifest.service.methods?.length ?? 0) > 0 ? "service-required" : "service-optional"
+      const service = (effectiveManifest.extension?.tools.length ?? 0) > 0 || (effectiveManifest.service.methods?.length ?? 0) > 0 || effectiveManifest.capabilities.some(capability => capability.name === "jobs.manage") ? "service-required" : "service-optional"
       // 编译阶段不再允许读取原源码目录，确保 esbuild 只使用快照。
       await this.#runWorker(job, job, ["build", input, output, mode, service])
       const published = await this.#store.publish(effectiveManifest, output, this.#sign)

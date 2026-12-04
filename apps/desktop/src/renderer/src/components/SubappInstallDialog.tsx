@@ -85,6 +85,8 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 </dd>
                 <dt className="text-tertiary">确认截止</dt>
                 <dd className="m-0 text-primary">{expires}</dd>
+                <dt className="text-tertiary">存储写入</dt>
+                <dd className="m-0 text-primary">{review.manifest.formatVersion === 2 ? "仅 Service" : "界面和 Service"}</dd>
                 {review.manifest.externalUi === undefined ? null : (
                   <>
                     <dt className="text-tertiary">打开页面</dt>
@@ -93,6 +95,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 )}
               </dl>
 
+              {review.unavailableUpgradeTargets > 0 ? <p className="mt-4 text-[12px] text-danger">有 {review.unavailableUpgradeTargets} 个现有实例的安装包无法验证，暂不能升级。</p> : null}
               {review.upgradeTargets.length === 0 ? null : (
                 <fieldset className="mt-4 rounded-lg border border-control-border px-3 py-2 text-[12px] text-primary" disabled={busy}>
                   <legend className="px-1 text-secondary">安装方式</legend>
@@ -111,6 +114,8 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
               {target === undefined ? null : (
                 <div className="mt-4 rounded-xl border border-divider bg-subtle/60 px-4 py-3 text-[11px] leading-5 text-secondary">
                   <p className="font-semibold text-primary">当前已授予的权限</p>
+                  <p>当前存储写入：{target.storageWriteAccess === "service" ? "仅 Service" : "界面和 Service"}</p>
+                  {target.storageWriteAccess === "service" && review.manifest.formatVersion === 1 ? <p className="text-danger">升级后界面可直接写入存储。</p> : null}
                   {target.installation.grant.capabilities.length === 0 ? <p>无</p> : target.installation.grant.capabilities.map(name => (
                     <p key={name} className="break-all font-mono">{name}{(() => {
                       const scopes = target.installation.grant.scopedCapabilities.find(item => item.name === name)?.scopes ?? []

@@ -23,6 +23,7 @@ export class SubappJobScheduler {
   readonly #runningTasks = new Map<string, Promise<void>>()
   readonly #runningInstallations = new Map<string, string>()
   readonly #mutations = new Map<string, Promise<void>>()
+  readonly #enqueues = new Map<string, Promise<void>>()
   readonly #removedInstallations = new Set<string>()
   readonly #suspendedInstallations = new Set<string>()
   readonly #cancelled = new Set<string>()
@@ -33,12 +34,12 @@ export class SubappJobScheduler {
   readonly #maxAttempts: number
   readonly #runningByInstallation = new Map<string, number>()
   readonly #onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void
-  readonly #canExecute?: (installationId: string) => Promise<boolean>
+  readonly #canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>
   #draining = false
   #drainAgain = false
   #shuttingDown = false
 
-  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
+  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
     this.#root = path.join(path.resolve(input.dataRoot), "subapps", "jobs")
     this.#auditFile = path.join(path.resolve(input.dataRoot), "subapps", "audit", "jobs.jsonl")
     this.#executor = input.executor
@@ -51,19 +52,29 @@ export class SubappJobScheduler {
     this.#canExecute = input.canExecute
   }
 
-  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown> }): Promise<SubappJob> {
+  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown>; origin?: "subapp" }): Promise<SubappJob> {
     if (!installationIdPattern.test(input.installationId)) throw new Error("Subapp Job installationId 无效。")
-    if (this.#shuttingDown) throw new Error("Subapp Host 正在关闭，无法创建 Job。")
-    if (this.#removedInstallations.has(input.installationId)) throw new Error("Subapp 正在卸载，无法创建 Job。")
-    const payload = input.input ?? {}
-    const queued = await this.#queued()
-    if (queued.filter(job => job.installationId === input.installationId).length >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
-    if (Buffer.byteLength(JSON.stringify(payload), "utf8") > maxInputBytes) throw new Error("Subapp Job 输入超过 64 KiB。")
-    const now = Date.now()
-    const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: payload, attempt: 0 }
-    await this.#write(job)
-    void this.drain()
-    return job
+    // 同一 installation 的数量检查和写入必须串行，否则并发提交会同时越过配额。
+    const previous = this.#enqueues.get(input.installationId) ?? Promise.resolve()
+    const operation = previous.then(async () => {
+      if (this.#shuttingDown) throw new Error("Subapp Host 正在关闭，无法创建 Job。")
+      if (this.#removedInstallations.has(input.installationId)) throw new Error("Subapp 正在卸载，无法创建 Job。")
+      if (this.#suspendedInstallations.has(input.installationId)) throw new Error("Subapp 已暂停，无法创建 Job。")
+      const payload = input.input ?? {}
+      const queued = await this.#queued()
+      if (this.#shuttingDown || this.#removedInstallations.has(input.installationId) || this.#suspendedInstallations.has(input.installationId)) throw new Error("Subapp 已停止接受新 Job。")
+      if (queued.filter(job => job.installationId === input.installationId).length >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
+      if (Buffer.byteLength(JSON.stringify(payload), "utf8") > maxInputBytes) throw new Error("Subapp Job 输入超过 64 KiB。")
+      const now = Date.now()
+      const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: payload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }) }
+      await this.#write(job)
+      void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
+      return job
+    })
+    const settled = operation.then(() => {}, () => {})
+    this.#enqueues.set(input.installationId, settled)
+    try { return await operation }
+    finally { if (this.#enqueues.get(input.installationId) === settled) this.#enqueues.delete(input.installationId) }
   }
 
   async get(jobId: string): Promise<SubappJob | undefined> { return await readFile(this.#file(jobId), "utf8").then(value => JSON.parse(value) as SubappJob).catch(error => (isMissing(error) ? undefined : Promise.reject(error))) }
@@ -77,7 +88,7 @@ export class SubappJobScheduler {
   }
 
   async reportProgress(jobId: string, progress: NonNullable<SubappJob["progress"]>): Promise<void> {
-    if (!Number.isFinite(progress.current) || progress.current < 0 || (progress.total !== undefined && (!Number.isFinite(progress.total) || progress.total < progress.current)) || (progress.message !== undefined && progress.message.length > 500)) throw new Error("Subapp Job progress 无效。")
+    if (!Number.isFinite(progress.current) || progress.current < 0 || (progress.total !== undefined && (!Number.isFinite(progress.total) || progress.total < progress.current)) || (progress.message !== undefined && (typeof progress.message !== "string" || progress.message.length > 500))) throw new Error("Subapp Job progress 无效。")
     await this.#mutate(jobId, job => {
       if (job?.state !== "running" || this.#running.get(jobId)?.signal.aborted || this.#cancelled.has(jobId)) throw new Error("仅运行中的 Subapp Job 可更新 progress。")
       return { ...job, progress, updatedAt: Date.now() }
@@ -98,6 +109,8 @@ export class SubappJobScheduler {
   async removeInstallation(installationId: string): Promise<void> {
     if (!installationIdPattern.test(installationId)) throw new Error("Subapp Job installationId 无效。")
     this.#removedInstallations.add(installationId)
+    // 已经开始写入的提交需先收敛，之后扫描才能删除所有遗留任务。
+    await this.#enqueues.get(installationId)
     const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
     const jobs = (await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5)))))
       .filter((job): job is SubappJob => job?.installationId === installationId)
@@ -109,6 +122,7 @@ export class SubappJobScheduler {
   /** 暂停派发并等待运行中的任务停止；排队任务留待显式重新启用。 */
   async suspendInstallation(installationId: string): Promise<void> {
     this.pauseInstallation(installationId)
+    await this.#enqueues.get(installationId)
     const running = [...this.#runningInstallations].filter(([, id]) => id === installationId).map(([jobId]) => jobId)
     await Promise.all(running.map(async jobId => await this.cancel(jobId)))
   }
@@ -134,7 +148,7 @@ export class SubappJobScheduler {
       const job = await this.get(entry.name.slice(0, -5))
       if (job?.state === "running") await this.#mutate(job.jobId, current => current?.state === "running" ? { ...current, state: "queued", updatedAt: Date.now() } : undefined)
     }
-    void this.drain()
+    void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
   }
 
   async drain(): Promise<void> {
@@ -150,7 +164,7 @@ export class SubappJobScheduler {
           if (this.#running.size >= this.#concurrency) break
           if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
           if ((this.#runningByInstallation.get(job.installationId) ?? 0) >= this.#perInstallationConcurrency) continue
-          if (this.#canExecute !== undefined && !await this.#canExecute(job.installationId)) continue
+          if (this.#canExecute !== undefined && !await this.#canExecute(job.installationId, job)) continue
           if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
           const task = this.#run(job)
           this.#runningTasks.set(job.jobId, task)
@@ -194,7 +208,7 @@ export class SubappJobScheduler {
       const remaining = (this.#runningByInstallation.get(job.installationId) ?? 1) - 1
       if (remaining <= 0) this.#runningByInstallation.delete(job.installationId)
       else this.#runningByInstallation.set(job.installationId, remaining)
-      void this.drain()
+      void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
     }
   }
 
@@ -220,12 +234,21 @@ export class SubappJobScheduler {
     const target = this.#file(job.jobId)
     await mkdir(path.dirname(target), { recursive: true })
     const temporary = `${target}.${randomUUID()}.tmp`
-    await writeFile(temporary, `${JSON.stringify(job)}\n`, "utf8")
-    await rename(temporary, target)
+    try {
+      await writeFile(temporary, `${JSON.stringify(job)}\n`, "utf8")
+      await rename(temporary, target)
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {})
+      throw error
+    }
+    // rename 后状态已经提交，通知或审计失败不能再向调用方报告写入失败。
     const event = { jobId: job.jobId, installationId: job.installationId, state: job.state }
-    this.#onEvent?.(event)
-    await mkdir(path.dirname(this.#auditFile), { recursive: true })
-    await appendFile(this.#auditFile, `${JSON.stringify({ at: Date.now(), ...event })}\n`, "utf8")
+    try { this.#onEvent?.(event) }
+    catch (error) { console.error("[subapp] Job 状态通知失败", error) }
+    try {
+      await mkdir(path.dirname(this.#auditFile), { recursive: true })
+      await appendFile(this.#auditFile, `${JSON.stringify({ at: Date.now(), ...event })}\n`, "utf8")
+    } catch (error) { console.error("[subapp] Job 审计记录写入失败", error) }
   }
 
   #file(jobId: string): string {

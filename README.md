@@ -179,9 +179,19 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 `subapps/task-board/` 展示了 UI 调用 Service 并使用托管 records 保存数据：在 manifest 中声明方法、输入输出 Schema 和所需能力，UI 使用 `piSubapp.service.call` 调用，Service 使用 `piSubapp.service.handle` 注册。每次调用使用独立 Service 环境，跨调用状态应保存在获授权的存储中。调用可用 `timeoutMs` 或 `AbortSignal` 取消；失败时可读取错误的 `code`。
 
+示例使用 `formatVersion: 2`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。旧的 `formatVersion: 1` 保留界面写入行为，旧 Host 会拒绝 v2 包。将 v2 升级为 v1 会扩大界面写入范围，必须在审核中确认。
+
+本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例的后台任务；通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
+
+托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
+
+可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引、复杂条件和事务；原有 `list` 行为不变。
+
 Service 方法目前支持有限的 JSON Schema 子集：对象、数组、字符串、数字、整数、布尔值、null、基础范围与标量枚举；引用、正则和组合 Schema 尚不支持。同一安装实例一次只执行一个 UI–Service 调用，单次输入和输出分别不超过 64 KiB。
 
 后台 Job 的 handler 可用 `job.id` 作为幂等键，并通过 `job.isCancelled()`、`job.onCancel()` 响应取消。中断后的 Job 可能使用同一 ID 再次执行；应用需要自行保证副作用幂等，取消不会撤回已经发生的副作用。
+
+Job 状态以任务文件为准。Job 和 SDK 的审计日志写入失败时不会改变已完成操作的结果，宿主会记录错误；该情况下审计日志可能缺少事件。
 
 约定：**存储失败不降级**到内存库——失败必须显式可见，否则「数据没写入库」会被误当成「功能正常」。
 一个库文件只允许一个 Harness（单写者），这里不做跨进程锁。

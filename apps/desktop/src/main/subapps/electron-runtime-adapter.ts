@@ -32,9 +32,6 @@ const normalizedOrigin = (value: string): string | undefined => {
   try { return new URL(value).origin } catch { return undefined }
 }
 
-const readManifest = async (root: string): Promise<SubappPackageManifest> =>
-  JSON.parse(await readFile(path.join(root, "manifest.json"), "utf8")) as SubappPackageManifest
-
 /** Host allows only the declared app origin and its auth redirect origins for top-level UI navigation. */
 const externalUiAllowedOrigins = (manifestUrl: string, redirectOrigins: ReadonlySet<string>): ReadonlySet<string> => {
   const origin = normalizedOrigin(manifestUrl)
@@ -138,7 +135,7 @@ export const createElectronSubappToolRpc = (): SubappToolRpc => ({
 })
 
 export interface SubappSdkDispatcher {
-  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; jobId?: string; signal?: AbortSignal }): Promise<unknown>
+  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown>
 }
 
 /** 必须在 app.whenReady() 前调用；否则 Electron 不会把自定义 scheme 当成安全标准 origin。 */
@@ -233,12 +230,12 @@ const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">)
 export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   readonly #host: BrowserWindow
   readonly #preload: string
-  readonly #resolvePackage: (installation: SubappInstallation) => Promise<string>
+  readonly #resolvePackage: (installation: SubappInstallation) => Promise<{ directory: string; manifest: SubappPackageManifest }>
   readonly #dispatcher: SubappSdkDispatcher
   readonly #onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void
   readonly #onUiClose?: (installationId: string) => void
 
-  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<string>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; resolvePackage: (installation: SubappInstallation) => Promise<{ directory: string; manifest: SubappPackageManifest }>; dispatcher: SubappSdkDispatcher; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#resolvePackage = input.resolvePackage
@@ -248,10 +245,9 @@ export class ElectronSubappRuntimeFactory implements SubappRuntimeFactory {
   }
 
   async create(installation: SubappInstallation): Promise<SubappRuntimeHandle> {
-    const packageRoot = await this.#resolvePackage(installation)
-    const manifest = await readManifest(packageRoot)
+    const { directory: packageRoot, manifest } = await this.#resolvePackage(installation)
     const externalUi = manifest.externalUi?.url
-    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, methods: manifest.service.methods ?? [], externalUi, allowedOrigins: externalUi === undefined ? new Set() : externalUiAllowedOrigins(externalUi, allowedEmbedRedirectOrigins(installation)), onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
+    return new ElectronSubappRuntime({ host: this.#host, preload: this.#preload, installation, packageRoot, dispatcher: this.#dispatcher, methods: manifest.service.methods ?? [], uiStorageWritesAllowed: manifest.formatVersion === 1, externalUi, allowedOrigins: externalUi === undefined ? new Set() : externalUiAllowedOrigins(externalUi, allowedEmbedRedirectOrigins(installation)), onServiceCrash: this.#onServiceCrash, onUiClose: this.#onUiClose })
   }
 }
 
@@ -284,6 +280,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #packageRoot: string
   readonly #dispatcher: SubappSdkDispatcher
   readonly #methods: ReadonlyMap<string, SubappServiceMethod>
+  readonly #uiStorageWritesAllowed: boolean
   readonly #onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void
   readonly #onUiClose?: (installationId: string) => void
   readonly #externalUi: string | undefined
@@ -293,16 +290,18 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   #stopping = false
   #activeServiceCall: ActiveServiceCall | undefined
   readonly #inflightSdk = new Set<Promise<unknown>>()
+  readonly #inflightServiceSdk = new Set<Promise<unknown>>()
   #stopThemeListener: (() => void) | undefined
   #stopFrameHeaders: (() => void) | undefined
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; methods: readonly SubappServiceMethod[]; externalUi?: string; allowedOrigins: ReadonlySet<string>; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; methods: readonly SubappServiceMethod[]; uiStorageWritesAllowed: boolean; externalUi?: string; allowedOrigins: ReadonlySet<string>; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
     this.#packageRoot = input.packageRoot
     this.#dispatcher = input.dispatcher
     this.#methods = new Map(input.methods.map(method => [method.name, method]))
+    this.#uiStorageWritesAllowed = input.uiStorageWritesAllowed
     this.#onServiceCrash = input.onServiceCrash
     this.#onUiClose = input.onUiClose
     this.#externalUi = input.externalUi
@@ -380,9 +379,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
         return await this.#callService(view, request.payload)
       }
       const job = source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined
-      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, jobId: job?.jobId, signal: job?.signal })
+      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, jobId: job?.jobId, signal: job?.signal })
       this.#inflightSdk.add(pending)
-      try { return await pending } finally { this.#inflightSdk.delete(pending) }
+      if (source === "service") this.#inflightServiceSdk.add(pending)
+      try { return await pending } finally { this.#inflightSdk.delete(pending); this.#inflightServiceSdk.delete(pending) }
     })
     if (source === "service") {
       serviceRestarters.set(view.webContents.id, async () => await this.#restartService(view))
@@ -479,7 +479,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       const installation = { ...this.#installation, grant }
       sdkSenders.set(contents.id, async request => {
         if (cancellation !== undefined || this.#stopping || request.operation === "service.call") throw new SubappPackageError("Service 调用已结束。")
-        const pending = this.#dispatcher.dispatch({ installation, source: "service", request, signal: controller.signal })
+        const pending = this.#dispatcher.dispatch({ installation, source: "service", request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, signal: controller.signal })
         pendingSdk.add(pending)
         this.#inflightSdk.add(pending)
         try { return await pending } finally { pendingSdk.delete(pending); this.#inflightSdk.delete(pending) }
@@ -529,7 +529,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#service = undefined
     this.#detachService(previous)
     // 已经进入 Broker 的操作必须先收敛，终态不能承诺撤回其外部副作用。
-    await Promise.allSettled([...this.#inflightSdk])
+    await Promise.allSettled([...this.#inflightServiceSdk])
     if (this.#stopping || this.#host.isDestroyed()) return
     const view = new WebContentsView({ webPreferences: { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false } })
     this.#service = view

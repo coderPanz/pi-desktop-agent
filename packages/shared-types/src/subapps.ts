@@ -14,6 +14,7 @@ export type SubappCapabilityName =
   | "ai.run"
   | "knowledge.query"
   | "system.notify"
+  | "jobs.manage"
 
 export interface SubappCapabilityRequest {
   name: SubappCapabilityName
@@ -54,7 +55,8 @@ export interface SubappServiceMethod {
 }
 
 export interface SubappPackageManifest {
-  formatVersion: 1
+  /** v2 将存储写入限定为 Service；旧 Host 必须拒绝未知的格式版本。 */
+  formatVersion: 1 | 2
   apiVersion: 1
   /** 可选的宿主最低 semver；Host 在 build / install 前失败关闭。 */
   minimumHostVersion?: string
@@ -155,10 +157,23 @@ export interface SubappJobSummary {
   error?: { code: string }
 }
 
+/** 子应用仅能读取自身任务的状态，不返回任务输入或其他安装实例的标识。 */
+export interface SubappJobStatus {
+  jobId: string
+  state: SubappJobState
+  createdAt: number
+  updatedAt: number
+  attempt: number
+  progress?: { current: number; total?: number; message?: string }
+  error?: { code: string }
+}
+
 export interface SubappJob {
   jobId: string
   installationId: string
   trigger: SubappJobTrigger
+  /** 应用 UI 提交的任务需继续拥有 jobs.manage 授权才能派发。旧记录缺省为宿主任务。 */
+  origin?: "subapp"
   state: SubappJobState
   createdAt: number
   updatedAt: number
@@ -169,7 +184,18 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.get" | "jobs.cancel"
+
+export interface SubappRecordQuery {
+  limit?: number
+  after?: string
+  filters?: readonly { field: string; equals: string | number | boolean | null }[]
+}
+
+export interface SubappRecordPage {
+  records: readonly { key: string; value: unknown }[]
+  nextCursor?: string
+}
 
 export interface SubappSdkRequest {
   operation: SubappSdkOperation
@@ -183,10 +209,14 @@ export interface SubappInstallReview {
   expiresAt: number
   manifest: SubappPackageManifest
   upgradeTargets: readonly SubappUpgradeTarget[]
+  /** 当前 package 无法验证，因而不能作为升级目标的安装实例数。 */
+  unavailableUpgradeTargets: number
 }
 
 export interface SubappUpgradeTarget {
   installation: SubappInstallation
+  /** 来自已验证的当前 package，用于审核存储写入边界的变化。 */
+  storageWriteAccess: "service" | "ui-and-service"
   /** Host 绑定候选、调用方和安装实例当前状态的审核凭据。 */
   reviewToken: string
 }

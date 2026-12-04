@@ -98,7 +98,11 @@ export const verifySubappPackage = async (
       throw error
     })
   } catch { throw new SubappPackageError("package 元数据缺失或无效。") }
-  validateManifest(manifest)
+  try { validateManifest(manifest) }
+  catch (error) {
+    if (error instanceof TypeError) throw new SubappPackageError("package manifest 结构无效。")
+    throw error
+  }
   if (manifest.packageId !== expected.packageId || manifest.packageVersion !== expected.packageVersion || await readExistingHash(directory) !== expected.packageHash)
     throw new SubappPackageError("installation 引用的 package 版本或 hash 不匹配。")
   if (hashVersion !== undefined && hashVersion !== "2") throw new SubappPackageError("不支持的 package hash 版本。")
@@ -148,7 +152,7 @@ export class SubappInstallCandidateStore {
 }
 
 const validateManifest = (manifest: SubappPackageManifest): void => {
-  if (manifest.formatVersion !== 1 || manifest.apiVersion !== 1) throw new SubappPackageError("不支持的 Subapp package / API 版本。")
+  if ((manifest.formatVersion !== 1 && manifest.formatVersion !== 2) || manifest.apiVersion !== 1) throw new SubappPackageError("不支持的 Subapp package / API 版本。")
   if (manifest.minimumHostVersion !== undefined && !versionPattern.test(manifest.minimumHostVersion)) throw new SubappPackageError("minimumHostVersion 必须是 semver。")
   if (manifest.storageSchemaVersion !== undefined && (!Number.isInteger(manifest.storageSchemaVersion) || manifest.storageSchemaVersion < 1)) throw new SubappPackageError("storageSchemaVersion 必须为正整数。")
   if (!idPattern.test(manifest.packageId) || !versionPattern.test(manifest.packageVersion))

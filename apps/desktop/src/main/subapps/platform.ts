@@ -115,25 +115,31 @@ export class SubappPlatform {
     const diagnostics = new SubappDiagnostics(input.dataRoot)
     const migrations = new SubappStorageMigrations(input.dataRoot)
     const loadPackageTrust = input.loadPackageTrust ?? (async () => input.packageTrust ?? new SubappPackageTrustStore())
-    const sdk = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal }), usage => jobResources.charge(usage))
     const extensions = new SubappExtensionRegistry(input.registry ?? createPiRegistry(), createElectronSubappToolRpc())
-    const jobs = new SubappJobScheduler({
+    const jobs: SubappJobScheduler = new SubappJobScheduler({
       dataRoot: input.dataRoot,
       executor: createElectronSubappJobExecutor(),
-      canExecute: async installationId => {
+      canExecute: async (installationId, job): Promise<boolean> => {
         const installation = await installations.get(installationId)
-        return runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined
+        return runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && (job.origin !== "subapp" || installation.grant.capabilities.includes("jobs.manage"))
       },
       onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
     })
+    const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal }), usage => jobResources.charge(usage), {
+      scheduler: jobs,
+      canEnqueue: async (installationId): Promise<boolean> => {
+        const installation = await installations.get(installationId)
+        return installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && runtimes.status(installationId)?.service === "ready"
+      },
+    })
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
-    const runtimes = new SubappRuntimeManager({
+    const runtimes: SubappRuntimeManager = new SubappRuntimeManager({
       installations,
       onStopped: installationId => extensions.uninstall(installationId),
       factory: new ElectronSubappRuntimeFactory({
         host: input.host,
         preload: input.preload,
-        resolvePackage: async installation => (await resolvePackage(input.dataRoot, installation, await loadPackageTrust())).directory,
+        resolvePackage: async installation => await resolvePackage(input.dataRoot, installation, await loadPackageTrust()),
         dispatcher: sdk,
         // 只为获授权的子页面放宽嵌入限制，其余 CSP 仍由 Chromium 执行。
         onServiceCrash: (installationId, message, runtime) => {
@@ -202,6 +208,8 @@ export class SubappPlatform {
     const nextSchema = candidate.manifest.storageSchemaVersion ?? currentSchema
     if (nextSchema !== currentSchema) throw new SubappPackageError("此升级需要数据迁移；当前 Host 尚不支持实际迁移。")
     if (input.reviewToken === undefined) {
+      if (currentManifest.formatVersion === 2 && candidate.manifest.formatVersion === 1)
+        throw new SubappPackageError("升级会允许 UI 直接写入存储，需要用户重新确认。")
       const previousRequests = new Map(currentManifest.capabilities.map(capability => [capability.name, capability]))
       for (const requested of candidate.manifest.capabilities) {
         const previous = previousRequests.get(requested.name)
@@ -274,10 +282,26 @@ export class SubappPlatform {
     const candidate = this.#candidates.inspect(input.candidateId, input.trustedSenderId)
     const installations = await this.installations.list()
     this.#candidates.inspect(input.candidateId, input.trustedSenderId)
-    const upgradeTargets = installations.filter(installation => installation.packageId === candidate.manifest.packageId
+    const targets = installations.filter(installation => installation.packageId === candidate.manifest.packageId
       && (installation.state === "ready" || installation.state === "disabled") && installation.upgrade === undefined && installation.recovery === undefined)
-      .map(installation => ({ installation, reviewToken: this.#upgradeReviewToken(candidate, installation) }))
-    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest, upgradeTargets }
+    const trust = await this.#loadPackageTrust()
+    const upgradeTargets = (await Promise.all(targets.map(async installation => {
+      try {
+        const { manifest } = await resolvePackage(this.#dataRoot, installation, trust)
+        return {
+          installation,
+          storageWriteAccess: manifest.formatVersion === 2 ? "service" as const : "ui-and-service" as const,
+          reviewToken: this.#upgradeReviewToken(candidate, installation),
+        }
+      } catch (error) {
+        // 不可信或丢失的旧包不能升级，也不能阻止用户安装新的实例。
+        if (!(error instanceof SubappPackageError) && (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error
+        console.warn("[subapp] 无法验证升级目标", installation.installationId, error)
+        return undefined
+      }
+    }))).filter(target => target !== undefined)
+    this.#candidates.inspect(input.candidateId, input.trustedSenderId)
+    return { candidateId: candidate.candidateId, packageHash: candidate.packageHash, trust: candidate.trust, expiresAt: candidate.expiresAt, manifest: candidate.manifest, upgradeTargets, unavailableUpgradeTargets: targets.length - upgradeTargets.length }
   }
 
   #upgradeReviewToken(candidate: SubappInstallCandidate, installation: StoredInstallation): string {

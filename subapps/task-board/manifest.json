@@ -1,8 +1,8 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "apiVersion": 1,
   "packageId": "task-board",
-  "packageVersion": "1.0.0",
+  "packageVersion": "1.2.0",
   "name": "任务清单",
   "description": "使用 Service 和托管数据创建与查看任务。",
   "ui": { "entry": "ui/index.html" },
@@ -44,6 +44,7 @@
     ]
   },
   "capabilities": [
-    { "name": "storage.records", "required": true, "reason": "保存任务清单。" }
+    { "name": "storage.records", "required": true, "reason": "保存任务清单和统计结果。" },
+    { "name": "jobs.manage", "required": true, "reason": "在后台计算任务统计。" }
   ]
 }

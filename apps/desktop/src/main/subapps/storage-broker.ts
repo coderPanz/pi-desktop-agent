@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises"
+import { mkdir, open, readFile, rm, unlink } from "node:fs/promises"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 
 import type { JsonValue } from "@earendil-works/chord"
+import type { SubappRecordQuery } from "@pi/shared-types"
 
 export type StorageScope = "installation" | "workspace" | "conversation" | "ephemeral"
 
@@ -16,6 +17,7 @@ export interface StorageContext {
 export interface StorageBrokerQuotas {
   maxKvBytesPerScope: number
   maxRecordsPerScope: number
+  maxRecordBytesPerScope: number
   maxBlobBytesPerScope: number
 }
 
@@ -39,6 +41,7 @@ const installationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 const defaultQuotas: StorageBrokerQuotas = {
   maxKvBytesPerScope: 256 * 1024,
   maxRecordsPerScope: 1_000,
+  maxRecordBytesPerScope: 10 * 1024 * 1024,
   maxBlobBytesPerScope: 10 * 1024 * 1024,
 }
 
@@ -51,9 +54,10 @@ export class StorageBroker {
   readonly #blobDirectory: string
   readonly #database: DatabaseSync
   readonly #quotas: StorageBrokerQuotas
-  readonly #ephemeralKv = new Map<string, Map<string, JsonValue>>()
-  readonly #ephemeralRecords = new Map<string, Map<string, Map<string, JsonValue>>>()
+  readonly #ephemeralKv = new Map<string, Map<string, string>>()
+  readonly #ephemeralRecords = new Map<string, Map<string, Map<string, string>>>()
   readonly #ephemeralBlobs = new Map<string, Map<string, Uint8Array>>()
+  readonly #pendingBlobBytes = new Map<string, number>()
 
   private constructor(input: {
     installationId: string
@@ -118,7 +122,10 @@ export class StorageBroker {
   getKv(context: StorageContext, scope: StorageScope, key: string): JsonValue | undefined {
     const namespace = this.#namespace(context, scope)
     assertKey(key)
-    if (scope === "ephemeral") return this.#ephemeralKv.get(namespace)?.get(key)
+    if (scope === "ephemeral") {
+      const value = this.#ephemeralKv.get(namespace)?.get(key)
+      return value === undefined ? undefined : parseValue(value)
+    }
     const row = this.#database.prepare("SELECT value FROM kv WHERE scope = ? AND key = ?").get(namespace, key) as { value: string } | undefined
     return row === undefined ? undefined : parseValue(row.value)
   }
@@ -126,13 +133,16 @@ export class StorageBroker {
   setKv(context: StorageContext, scope: StorageScope, key: string, value: JsonValue): void {
     const namespace = this.#namespace(context, scope)
     assertKey(key)
+    const encoded = JSON.stringify(value)
     if (scope === "ephemeral") {
-      const values = this.#ephemeralKv.get(namespace) ?? new Map<string, JsonValue>()
-      values.set(key, value)
+      const values = this.#ephemeralKv.get(namespace) ?? new Map<string, string>()
+      const used = [...values.values()].reduce((sum, item) => sum + Buffer.byteLength(item, "utf8"), 0)
+      const next = used - Buffer.byteLength(values.get(key) ?? "", "utf8") + Buffer.byteLength(encoded, "utf8")
+      if (next > this.#quotas.maxKvBytesPerScope) throw new StorageQuotaError("KV 写入超过当前 scope 的配额。")
+      values.set(key, encoded)
       this.#ephemeralKv.set(namespace, values)
       return
     }
-    const encoded = JSON.stringify(value)
     const current = this.#database.prepare("SELECT value FROM kv WHERE scope = ? AND key = ?").get(namespace, key) as { value: string } | undefined
     const used = this.#sumBytes("kv", namespace)
     const next = used - Buffer.byteLength(current?.value ?? "", "utf8") + Buffer.byteLength(encoded, "utf8")
@@ -145,19 +155,26 @@ export class StorageBroker {
     const namespace = this.#namespace(context, scope)
     assertKey(collection)
     assertKey(key)
+    const encoded = JSON.stringify(value)
     if (scope === "ephemeral") {
-      const collections = this.#ephemeralRecords.get(namespace) ?? new Map<string, Map<string, JsonValue>>()
-      const records = collections.get(collection) ?? new Map<string, JsonValue>()
-      records.set(key, value)
+      const collections = this.#ephemeralRecords.get(namespace) ?? new Map<string, Map<string, string>>()
+      const records = collections.get(collection) ?? new Map<string, string>()
+      const count = [...collections.values()].reduce((sum, items) => sum + items.size, 0)
+      if (!records.has(key) && count >= this.#quotas.maxRecordsPerScope) throw new StorageQuotaError("Records 数量超过当前 scope 的配额。")
+      const used = [...collections.values()].reduce((sum, items) => sum + [...items.values()].reduce((total, item) => total + Buffer.byteLength(item, "utf8"), 0), 0)
+      this.#checkRecordBytes(used, records.get(key), encoded)
+      records.set(key, encoded)
       collections.set(collection, records)
       this.#ephemeralRecords.set(namespace, collections)
       return
     }
-    const exists = this.#database.prepare("SELECT 1 AS found FROM records WHERE scope = ? AND collection = ? AND key = ?").get(namespace, collection, key) !== undefined
-    if (!exists && this.#recordCount(namespace) >= this.#quotas.maxRecordsPerScope)
+    const current = this.#database.prepare("SELECT value FROM records WHERE scope = ? AND collection = ? AND key = ?").get(namespace, collection, key) as { value: string } | undefined
+    if (current === undefined && this.#recordCount(namespace) >= this.#quotas.maxRecordsPerScope)
       throw new StorageQuotaError("Records 数量超过当前 scope 的配额。")
+    const used = this.#database.prepare("SELECT COALESCE(SUM(length(CAST(value AS BLOB))), 0) AS used FROM records WHERE scope = ?").get(namespace) as { used: number | bigint }
+    this.#checkRecordBytes(Number(used.used), current?.value, encoded)
     this.#database.prepare("INSERT OR REPLACE INTO records (scope, collection, key, value) VALUES (?, ?, ?, ?)")
-      .run(namespace, collection, key, JSON.stringify(value))
+      .run(namespace, collection, key, encoded)
   }
 
   listRecords(context: StorageContext, scope: StorageScope, collection: string): ReadonlyArray<{ key: string; value: JsonValue }> {
@@ -165,11 +182,41 @@ export class StorageBroker {
     assertKey(collection)
     if (scope === "ephemeral") {
       return [...(this.#ephemeralRecords.get(namespace)?.get(collection) ?? new Map())]
-        .map(([key, value]) => ({ key, value }))
+        .map(([key, value]) => ({ key, value: parseValue(value) }))
     }
     const rows = this.#database.prepare("SELECT key, value FROM records WHERE scope = ? AND collection = ? ORDER BY key")
       .all(namespace, collection) as unknown as ReadonlyArray<{ key: string; value: string }>
     return rows.map(row => ({ key: row.key, value: parseValue(row.value) }))
+  }
+
+  queryRecords(context: StorageContext, scope: StorageScope, collection: string, input: unknown): { records: ReadonlyArray<{ key: string; value: JsonValue }>; nextCursor?: string } {
+    const namespace = this.#namespace(context, scope)
+    assertKey(collection)
+    const { limit = 50, after, filters = [] } = parseRecordQuery(input)
+    let rows: ReadonlyArray<{ key: string; value: string }>
+    if (scope === "ephemeral") {
+      rows = [...(this.#ephemeralRecords.get(namespace)?.get(collection) ?? new Map())]
+        .filter(([key, value]) => (after === undefined || Buffer.compare(Buffer.from(key), Buffer.from(after)) > 0) && matchesRecordFilters(parseValue(value), filters))
+        .sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)))
+        .slice(0, limit + 1).map(([key, value]) => ({ key, value }))
+    } else {
+      const conditions = ["scope = ?", "collection = ?"]
+      const parameters: (string | number)[] = [namespace, collection]
+      if (after !== undefined) { conditions.push("key > ?"); parameters.push(after) }
+      if (filters.length > 0) conditions.push("json_type(value) = 'object'")
+      for (const filter of filters) {
+        const value = filter.equals
+        const type = value === null ? "null" : typeof value === "boolean" ? (value ? "true" : "false") : typeof value === "string" ? "text" : "number"
+        const comparison = type === "number" ? "item.type IN ('integer', 'real') AND item.value = ?" : type === "text" ? "item.type = 'text' AND item.value = ?" : `item.type = '${type}'`
+        conditions.push(`EXISTS (SELECT 1 FROM json_each(records.value) AS item WHERE item.key = ? AND ${comparison})`)
+        parameters.push(filter.field)
+        if (typeof value === "string" || typeof value === "number") parameters.push(value)
+      }
+      rows = this.#database.prepare(`SELECT key, value FROM records WHERE ${conditions.join(" AND ")} ORDER BY key LIMIT ?`)
+        .all(...parameters, limit + 1) as unknown as ReadonlyArray<{ key: string; value: string }>
+    }
+    const records = rows.slice(0, limit).map(row => ({ key: row.key, value: parseValue(row.value) }))
+    return rows.length > limit ? { records, nextCursor: records[records.length - 1]!.key } : { records }
   }
 
   async putBlob(context: StorageContext, scope: StorageScope, bytes: Uint8Array): Promise<{ id: string; bytes: number }> {
@@ -178,16 +225,36 @@ export class StorageBroker {
     if (scope === "ephemeral") {
       const id = randomUUID()
       const blobs = this.#ephemeralBlobs.get(namespace) ?? new Map<string, Uint8Array>()
+      const used = [...blobs.values()].reduce((sum, blob) => sum + blob.byteLength, 0)
+      if (used + bytes.byteLength > this.#quotas.maxBlobBytesPerScope) throw new StorageQuotaError("Blob 写入超过当前 scope 的配额。")
       blobs.set(id, bytes.slice())
       this.#ephemeralBlobs.set(namespace, blobs)
       return { id, bytes: bytes.byteLength }
     }
-    if (this.#sumBytes("blobs", namespace) + bytes.byteLength > this.#quotas.maxBlobBytesPerScope)
+    const pending = this.#pendingBlobBytes.get(namespace) ?? 0
+    if (this.#sumBytes("blobs", namespace) + pending + bytes.byteLength > this.#quotas.maxBlobBytesPerScope)
       throw new StorageQuotaError("Blob 写入超过当前 scope 的配额。")
+    const contents = bytes.slice()
+    const size = contents.byteLength
+    // 异步文件写入前预留配额，避免同一 installation 的并发请求同时越过上限。
+    this.#pendingBlobBytes.set(namespace, pending + size)
     const id = randomUUID()
-    await writeFile(path.join(this.#blobDirectory, id), bytes)
-    this.#database.prepare("INSERT INTO blobs (scope, id, bytes) VALUES (?, ?, ?)").run(namespace, id, bytes.byteLength)
-    return { id, bytes: bytes.byteLength }
+    const filename = path.join(this.#blobDirectory, id)
+    let created = false
+    try {
+      const file = await open(filename, "wx")
+      created = true
+      try { await file.writeFile(contents) } finally { await file.close() }
+      this.#database.prepare("INSERT INTO blobs (scope, id, bytes) VALUES (?, ?, ?)").run(namespace, id, size)
+      return { id, bytes: size }
+    } catch (error) {
+      if (created) await unlink(filename).catch(() => undefined)
+      throw error
+    } finally {
+      const remaining = (this.#pendingBlobBytes.get(namespace) ?? 0) - size
+      if (remaining === 0) this.#pendingBlobBytes.delete(namespace)
+      else this.#pendingBlobBytes.set(namespace, remaining)
+    }
   }
 
   async getBlob(context: StorageContext, scope: StorageScope, id: string): Promise<Uint8Array | undefined> {
@@ -219,21 +286,47 @@ export class StorageBroker {
       case "workspace":
         if (context.workspaceId === undefined || context.workspaceId === "")
           throw new StorageDeniedError("workspace scope 需要可信 workspaceId。")
+        assertScopeId(context.workspaceId)
         return `workspace:${context.workspaceId}`
       case "conversation":
         if (context.workspaceId === undefined || context.conversationId === undefined || context.workspaceId === "" || context.conversationId === "")
           throw new StorageDeniedError("conversation scope 需要可信 workspaceId 与 conversationId。")
-        return `conversation:${context.workspaceId}:${context.conversationId}`
+        assertScopeId(context.workspaceId)
+        assertScopeId(context.conversationId)
+        if (!context.workspaceId.includes(":") && !context.conversationId.includes(":"))
+          return `conversation:${context.workspaceId}:${context.conversationId}`
+        return this.#ambiguousConversationNamespace(context.workspaceId, context.conversationId)
       case "ephemeral":
-        return `ephemeral:${context.workspaceId ?? "-"}:${context.conversationId ?? "-"}`
+        if (context.workspaceId !== undefined) assertScopeId(context.workspaceId)
+        if (context.conversationId !== undefined) assertScopeId(context.conversationId)
+        return `ephemeral:${JSON.stringify([context.workspaceId ?? null, context.conversationId ?? null])}`
     }
+  }
+
+  #ambiguousConversationNamespace(workspaceId: string, conversationId: string): string {
+    const legacy = `conversation:${workspaceId}:${conversationId}`
+    // 旧格式无法判断冒号属于哪个 ID；发现已有数据时不能自动归属或覆盖。
+    const existing = this.#database.prepare(`
+      SELECT 1 FROM kv WHERE scope = ?
+      UNION ALL SELECT 1 FROM records WHERE scope = ?
+      UNION ALL SELECT 1 FROM blobs WHERE scope = ? LIMIT 1
+    `).get(legacy, legacy, legacy)
+    if (existing !== undefined) throw new StorageDeniedError("旧版 conversation scope 存在歧义数据，需要人工迁移。")
+    return `conversation-v2:${JSON.stringify([workspaceId, conversationId])}`
   }
 
   #sumBytes(table: "kv" | "blobs", namespace: string): number {
     const field = table === "kv" ? "value" : "bytes"
-    const row = this.#database.prepare(`SELECT COALESCE(SUM(${field === "value" ? "length(value)" : "bytes"}), 0) AS used FROM ${table} WHERE scope = ?`)
+    const row = this.#database.prepare(`SELECT COALESCE(SUM(${field === "value" ? "length(CAST(value AS BLOB))" : "bytes"}), 0) AS used FROM ${table} WHERE scope = ?`)
       .get(namespace) as { used: number | bigint }
     return Number(row.used)
+  }
+
+  #checkRecordBytes(used: number, current: string | undefined, next: string): void {
+    const size = used - Buffer.byteLength(current ?? "", "utf8") + Buffer.byteLength(next, "utf8")
+    // 历史数据可能已经超过新限制；允许缩减已有记录，不能继续扩大占用。
+    if (size > this.#quotas.maxRecordBytesPerScope && size >= used)
+      throw new StorageQuotaError("Records 内容超过当前 scope 的字节配额。")
   }
 
   #recordCount(namespace: string): number {
@@ -246,6 +339,11 @@ const assertInstallationId = (value: string): void => {
   if (!installationIdPattern.test(value)) throw new StorageDeniedError("无效 installationId。")
 }
 
+const assertScopeId = (value: string): void => {
+  if (typeof value !== "string" || value.includes("\u0000") || Buffer.from(value, "utf8").toString("utf8") !== value)
+    throw new StorageDeniedError("Storage scope ID 无效。")
+}
+
 const assertKey = (value: string): void => {
   if (value.length === 0 || value.length > 256 || value.includes("\u0000"))
     throw new StorageDeniedError("Storage key 无效。")
@@ -256,3 +354,35 @@ const assertBlobId = (value: string): void => {
 }
 
 const parseValue = (value: string): JsonValue => JSON.parse(value) as JsonValue
+
+const parseRecordQuery = (input: unknown): SubappRecordQuery => {
+  if (input === undefined) return {}
+  if (typeof input !== "object" || input === null || Array.isArray(input) || Object.keys(input).some(key => !["limit", "after", "filters"].includes(key)))
+    throw new StorageDeniedError("Records 查询参数无效。")
+  const { limit, after, filters } = input as Record<string, unknown>
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100)) throw new StorageDeniedError("Records 查询 limit 必须为 1 至 100。")
+  if (after !== undefined) {
+    if (typeof after !== "string") throw new StorageDeniedError("Records 查询游标无效。")
+    assertKey(after)
+    if (Buffer.from(after, "utf8").toString("utf8") !== after) throw new StorageDeniedError("Records 查询游标无效。")
+  }
+  if (filters !== undefined) {
+    if (!Array.isArray(filters) || filters.length > 8) throw new StorageDeniedError("Records 查询最多支持 8 个过滤条件。")
+    for (const filter of filters) {
+      if (typeof filter !== "object" || filter === null || Array.isArray(filter) || Object.keys(filter).some(key => key !== "field" && key !== "equals") || !Object.hasOwn(filter, "equals")) throw new StorageDeniedError("Records 查询过滤条件无效。")
+      const { field, equals } = filter as Record<string, unknown>
+      if (typeof field !== "string") throw new StorageDeniedError("Records 查询字段无效。")
+      assertKey(field)
+      if (Buffer.from(field, "utf8").toString("utf8") !== field) throw new StorageDeniedError("Records 查询字段无效。")
+      if (equals !== null && typeof equals !== "string" && typeof equals !== "boolean" && (typeof equals !== "number" || !Number.isFinite(equals))) throw new StorageDeniedError("Records 查询仅支持标量等值条件。")
+      if (typeof equals === "string" && (Buffer.byteLength(equals, "utf8") > 4096 || Buffer.from(equals, "utf8").toString("utf8") !== equals)) throw new StorageDeniedError("Records 查询字符串无效或过长。")
+    }
+  }
+  return input as SubappRecordQuery
+}
+
+const matchesRecordFilters = (value: JsonValue, filters: NonNullable<SubappRecordQuery["filters"]>): boolean => {
+  if (filters.length === 0) return true
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  return filters.every(filter => Object.hasOwn(value, filter.field) && value[filter.field] === filter.equals)
+}

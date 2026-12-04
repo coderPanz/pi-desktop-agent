@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-import type { SubappSdkOperation } from "@pi/shared-types"
+import type { SubappJobStatus, SubappRecordPage, SubappRecordQuery, SubappSdkOperation } from "@pi/shared-types"
 
 /** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
@@ -90,7 +90,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.records", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.records", "storage.records.query", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -101,6 +101,7 @@ const api = Object.freeze({
     records: Object.freeze({
       put: async (collection: string, key: string, value: unknown): Promise<void> => await invoke("storage.records.put", { collection, key, value }),
       list: async (collection: string): Promise<readonly { key: string; value: unknown }[]> => await invoke("storage.records.list", { collection }),
+      query: async (collection: string, options: SubappRecordQuery = {}): Promise<SubappRecordPage> => await invoke("storage.records.query", { collection, options }),
     }),
     blobs: Object.freeze({
       put: async (bytes: Uint8Array): Promise<{ id: string; bytes: number }> => await invoke("storage.blobs.put", { bytes }),
@@ -120,7 +121,12 @@ const api = Object.freeze({
   network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
   ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt }) }),
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
-  jobs: Object.freeze({ handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) } }),
+  jobs: Object.freeze({
+    handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) },
+    enqueue: async (input: Record<string, unknown> = {}): Promise<{ jobId: string }> => await invoke("jobs.enqueue", { input }),
+    get: async (jobId: string): Promise<SubappJobStatus> => await invoke("jobs.get", { jobId }),
+    cancel: async (jobId: string): Promise<void> => await invoke("jobs.cancel", { jobId }),
+  }),
   service: Object.freeze({
     handle: (name: string, handler: ServiceHandler): void => {
       if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || typeof handler !== "function") throw new Error("Subapp Service 方法无效。")
