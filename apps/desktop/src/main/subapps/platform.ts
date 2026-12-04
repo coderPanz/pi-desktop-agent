@@ -417,6 +417,7 @@ export class SubappPlatform {
       state: job.state,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
+      ...(job.scheduledAt === undefined ? {} : { scheduledAt: job.scheduledAt }),
       attempt: job.attempt,
       ...(job.progress === undefined ? {} : { progress: { current: job.progress.current, ...(job.progress.total === undefined ? {} : { total: job.progress.total }) } }),
       ...(job.error === undefined ? {} : { error: { code: job.error.code } }),

@@ -7,6 +7,7 @@ import type { SubappJob, SubappJobTrigger } from "@pi/shared-types"
 const installationIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/
 const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const maxInputBytes = 64 * 1024
+const maxWakeDelayMs = 60_000
 
 export interface SubappJobExecutor {
   /** Electron 执行器会先销毁旧 Service 并等待在途操作，再结束被取消的任务。 */
@@ -38,6 +39,7 @@ export class SubappJobScheduler {
   #draining = false
   #drainAgain = false
   #shuttingDown = false
+  #wakeTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
     this.#root = path.join(path.resolve(input.dataRoot), "subapps", "jobs")
@@ -52,8 +54,9 @@ export class SubappJobScheduler {
     this.#canExecute = input.canExecute
   }
 
-  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown>; origin?: "subapp" }): Promise<SubappJob> {
+  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown>; origin?: "subapp"; scheduledAt?: number }): Promise<SubappJob> {
     if (!installationIdPattern.test(input.installationId)) throw new Error("Subapp Job installationId 无效。")
+    if (input.scheduledAt !== undefined && (input.trigger !== "schedule" || !Number.isSafeInteger(input.scheduledAt) || input.scheduledAt < 0)) throw new Error("Subapp Job 计划时间无效。")
     // 同一 installation 的数量检查和写入必须串行，否则并发提交会同时越过配额。
     const previous = this.#enqueues.get(input.installationId) ?? Promise.resolve()
     const operation = previous.then(async () => {
@@ -66,7 +69,7 @@ export class SubappJobScheduler {
       if (queued.filter(job => job.installationId === input.installationId).length >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
       if (Buffer.byteLength(JSON.stringify(payload), "utf8") > maxInputBytes) throw new Error("Subapp Job 输入超过 64 KiB。")
       const now = Date.now()
-      const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: payload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }) }
+      const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: payload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }), ...(input.scheduledAt === undefined ? {} : { scheduledAt: input.scheduledAt }) }
       await this.#write(job)
       void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
       return job
@@ -79,12 +82,13 @@ export class SubappJobScheduler {
 
   async get(jobId: string): Promise<SubappJob | undefined> { return await readFile(this.#file(jobId), "utf8").then(value => JSON.parse(value) as SubappJob).catch(error => (isMissing(error) ? undefined : Promise.reject(error))) }
 
-  /** 运营面板仅取 metadata；绝不把 Job input 或 progress message 返回给 Renderer。 */
-  async list(input: { installationId?: string; limit?: number } = {}): Promise<readonly SubappJob[]> {
+  /** 调用方负责限制返回字段；运营面板不得返回 input 或 progress message。 */
+  async list(input: { installationId?: string; limit?: number; origin?: "subapp"; activeFirst?: boolean } = {}): Promise<readonly SubappJob[]> {
     const limit = Math.min(Math.max(input.limit ?? 100, 1), 500)
     const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
     const jobs = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5))))
-    return jobs.filter((job): job is SubappJob => job !== undefined && (input.installationId === undefined || job.installationId === input.installationId)).sort((left, right) => right.updatedAt - left.updatedAt).slice(0, limit)
+    return jobs.filter((job): job is SubappJob => job !== undefined && (input.installationId === undefined || job.installationId === input.installationId) && (input.origin === undefined || job.origin === input.origin))
+      .sort((left, right) => (input.activeFirst ? Number(isActive(right)) - Number(isActive(left)) : 0) || right.updatedAt - left.updatedAt || left.jobId.localeCompare(right.jobId)).slice(0, limit)
   }
 
   async reportProgress(jobId: string, progress: NonNullable<SubappJob["progress"]>): Promise<void> {
@@ -102,7 +106,10 @@ export class SubappJobScheduler {
     try {
       if (active !== undefined && this.#executor.settlesCancellation === true) await this.#runningTasks.get(jobId)
       await this.#mutate(jobId, job => job === undefined || job.state === "succeeded" || job.state === "failed" || job.state === "cancelled" ? undefined : { ...job, state: "cancelled", updatedAt: Date.now() })
-    } finally { this.#cancelled.delete(jobId) }
+    } finally {
+      this.#cancelled.delete(jobId)
+      void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
+    }
   }
 
   /** 阻止新任务，取消并等待运行中的任务，然后删除该安装实例的任务记录。 */
@@ -137,7 +144,11 @@ export class SubappJobScheduler {
   }
 
   /** 正常关闭时保存未完成的任务，供下一次启动恢复。 */
-  beginShutdown(): void { this.#shuttingDown = true }
+  beginShutdown(): void {
+    this.#shuttingDown = true
+    if (this.#wakeTimer !== undefined) clearTimeout(this.#wakeTimer)
+    this.#wakeTimer = undefined
+  }
   async waitForRunning(): Promise<void> { await Promise.allSettled([...this.#runningTasks.values()]) }
 
   /** 重启恢复：原来 running 的任务收敛为 queued；Host 决定何时 drain。 */
@@ -155,14 +166,25 @@ export class SubappJobScheduler {
     if (this.#shuttingDown) return
     if (this.#draining) { this.#drainAgain = true; return }
     this.#draining = true
+    if (this.#wakeTimer !== undefined) clearTimeout(this.#wakeTimer)
+    this.#wakeTimer = undefined
     try {
+      let nextWakeAt: number | undefined
       do {
         this.#drainAgain = false
+        nextWakeAt = undefined
         if (this.#running.size >= this.#concurrency) continue
         const queued = await this.#queued()
         for (const job of queued) {
-          if (this.#running.size >= this.#concurrency) break
           if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
+          if (job.scheduledAt !== undefined) {
+            if (!Number.isSafeInteger(job.scheduledAt) || job.scheduledAt < 0) continue
+            if (job.scheduledAt > Date.now()) {
+              nextWakeAt = Math.min(nextWakeAt ?? job.scheduledAt, job.scheduledAt)
+              continue
+            }
+          }
+          if (this.#running.size >= this.#concurrency) continue
           if ((this.#runningByInstallation.get(job.installationId) ?? 0) >= this.#perInstallationConcurrency) continue
           if (this.#canExecute !== undefined && !await this.#canExecute(job.installationId, job)) continue
           if (this.#shuttingDown || this.#removedInstallations.has(job.installationId) || this.#suspendedInstallations.has(job.installationId) || this.#running.has(job.jobId)) continue
@@ -174,9 +196,24 @@ export class SubappJobScheduler {
           })
         }
       } while (this.#drainAgain)
+      if (nextWakeAt !== undefined) this.#scheduleWake(nextWakeAt)
+    } catch (error) {
+      // 持久化任务仍在队列中；暂时的读取错误不应永久丢失唯一的定时唤醒。
+      this.#scheduleWake(Date.now() + maxWakeDelayMs)
+      throw error
     } finally {
       this.#draining = false
     }
+  }
+
+  #scheduleWake(at: number): void {
+    if (this.#shuttingDown) return
+    if (this.#wakeTimer !== undefined) clearTimeout(this.#wakeTimer)
+    this.#wakeTimer = setTimeout(() => {
+      this.#wakeTimer = undefined
+      void this.drain().catch(error => console.error("[subapp] Job 定时调度失败", error))
+    }, Math.max(1, Math.min(at - Date.now(), maxWakeDelayMs)))
+    this.#wakeTimer.unref()
   }
 
   async #run(job: SubappJob): Promise<void> {
@@ -187,7 +224,7 @@ export class SubappJobScheduler {
     let timedOut = false
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
-      const started = await this.#mutate(job.jobId, current => current?.state === "queued" && !controller.signal.aborted && !this.#cancelled.has(job.jobId) ? { ...current, state: "running", updatedAt: Date.now() } : undefined)
+      const started = await this.#mutate(job.jobId, current => current?.state === "queued" && (current.scheduledAt === undefined || (Number.isSafeInteger(current.scheduledAt) && current.scheduledAt >= 0 && current.scheduledAt <= Date.now())) && !controller.signal.aborted && !this.#cancelled.has(job.jobId) ? { ...current, state: "running", updatedAt: Date.now() } : undefined)
       if (started === undefined || controller.signal.aborted) return
       timeout = setTimeout(() => { timedOut = true; controller.abort() }, this.#maxRuntimeMs)
       await this.#executor.execute(job, controller.signal, async progress => await this.reportProgress(job.jobId, progress))
@@ -258,3 +295,4 @@ export class SubappJobScheduler {
 }
 
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+const isActive = (job: SubappJob): boolean => job.state === "queued" || job.state === "running"

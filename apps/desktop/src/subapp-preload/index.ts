@@ -90,7 +90,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.records", "storage.records.get", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.records", "storage.records.get", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.list", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -127,7 +127,9 @@ const api = Object.freeze({
   jobs: Object.freeze({
     handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) },
     enqueue: async (input: Record<string, unknown> = {}): Promise<{ jobId: string }> => await invoke("jobs.enqueue", { input }),
+    schedule: async (input: Record<string, unknown>, scheduledAt: number): Promise<{ jobId: string }> => await invoke("jobs.schedule", { input, scheduledAt }),
     get: async (jobId: string): Promise<SubappJobStatus> => await invoke("jobs.get", { jobId }),
+    list: async (): Promise<readonly SubappJobStatus[]> => await invoke("jobs.list", {}),
     cancel: async (jobId: string): Promise<void> => await invoke("jobs.cancel", { jobId }),
   }),
   service: Object.freeze({

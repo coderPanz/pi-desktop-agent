@@ -185,6 +185,10 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例的后台任务；通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
 
+一次性定时任务可用 `supports("jobs.schedule")` 检查，并通过 `piSubapp.jobs.schedule(input, scheduledAt)` 提交：时间为未来一年内的 Unix 毫秒，返回的 Job ID 可用于查询和取消。任务在到期且宿主及应用运行、授权有效时进入执行；宿主关闭或应用停用期间不会运行，恢复后已到期的任务会补跑。时间受系统时钟、宿主负载和队列限制影响，不保证精确触发；任务恢复与重试仍是至少一次语义，业务副作用需要幂等。定时任务与普通任务共享队列配额。任务清单示例可以设置延后统计秒数；周期性调度和事件触发尚未实现。
+
+本地 UI 获得 `jobs.manage` 授权后，可使用 `supports("jobs.list")` 检查并通过 `piSubapp.jobs.list()` 查找本安装实例由应用提交的任务，重开页面后可继续查看和取消。最多返回 50 条，排队及运行中任务优先，其余按更新时间倒序；不返回任务输入或宿主提交的任务。任务清单示例在后台任务变化时显示状态，兼容缺少列表接口的旧宿主。
+
 托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
 
 可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引和复杂条件；原有 `list` 行为不变。

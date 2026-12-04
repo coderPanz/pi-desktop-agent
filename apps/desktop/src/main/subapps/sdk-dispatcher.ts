@@ -1,5 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappInstallation, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappInstallation, SubappJob, SubappJobStatus, SubappSdkRequest } from "@pi/shared-types"
 import type { SubappJobResource } from "./job-resource-governor.ts"
 
 import { appendFile, mkdir, readdir, readFile, realpath } from "node:fs/promises"
@@ -45,26 +45,34 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
     input.signal?.throwIfAborted()
     const { installation, request } = input
-    if (request.operation === "jobs.enqueue" || request.operation === "jobs.get" || request.operation === "jobs.cancel") {
+    if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel") {
       // Service Job 不能等待自身取消，调用入口限定为本地 UI。
       if (input.source !== "ui") throw new SubappPackageError("Job 管理仅允许本地 Subapp UI 请求。")
       if (!installation.grant.capabilities.includes("jobs.manage")) throw new SubappPackageError("用户未授予 jobs.manage capability。")
       if (this.#jobs === undefined) throw new SubappPackageError("Host 未配置 Subapp Job Scheduler。")
       const { scheduler, canEnqueue } = this.#jobs
-      if (request.operation === "jobs.enqueue") {
+      if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule") {
         const value = request.payload["input"]
         if (typeof value !== "object" || value === null || Array.isArray(value) || !isServiceJson(value)) throw new SubappPackageError("Job 输入必须是 64 KiB 以内的 JSON 对象。")
+        const scheduledAt = request.operation === "jobs.schedule" ? request.payload["scheduledAt"] : undefined
+        if (request.operation === "jobs.schedule" && (typeof scheduledAt !== "number" || !Number.isSafeInteger(scheduledAt) || scheduledAt <= Date.now() || scheduledAt > Date.now() + 365 * 24 * 60 * 60 * 1_000))
+          throw new SubappPackageError("Job 计划时间必须在未来一年内，以 Unix 毫秒表示。")
         if (!await canEnqueue(installation.installationId)) throw new SubappPackageError("仅 ready 的 Subapp 可以创建后台 Job。")
         input.signal?.throwIfAborted()
-        const job = await scheduler.enqueue({ installationId: installation.installationId, trigger: "manual", origin: "subapp", input: value as Record<string, unknown> })
+        const job = await scheduler.enqueue({ installationId: installation.installationId, trigger: request.operation === "jobs.schedule" ? "schedule" : "manual", origin: "subapp", input: value as Record<string, unknown>, ...(typeof scheduledAt === "number" ? { scheduledAt } : {}) })
         return { jobId: job.jobId }
+      }
+      if (request.operation === "jobs.list") {
+        const jobs = await scheduler.list({ installationId: installation.installationId, origin: "subapp", activeFirst: true, limit: 50 })
+        input.signal?.throwIfAborted()
+        return jobs.map(jobStatus)
       }
       const jobId = request.payload["jobId"]
       if (typeof jobId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(jobId)) throw new SubappPackageError("Job 不存在。")
       const job = await scheduler.get(jobId)
       if (job === undefined || job.installationId !== installation.installationId) throw new SubappPackageError("Job 不存在。")
       if (request.operation === "jobs.cancel") { await scheduler.cancel(jobId); return undefined }
-      return { jobId: job.jobId, state: job.state, createdAt: job.createdAt, updatedAt: job.updatedAt, attempt: job.attempt, ...(job.progress === undefined ? {} : { progress: job.progress }), ...(job.error === undefined ? {} : { error: { code: job.error.code } }) }
+      return jobStatus(job)
     }
     if (request.operation === "ai.run") {
       if (input.source !== "service") throw new SubappPackageError("AI run 仅允许 Subapp Service Runtime 请求。")
@@ -243,6 +251,13 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
   }
 }
+
+const jobStatus = (job: SubappJob): SubappJobStatus => ({
+  jobId: job.jobId, state: job.state, createdAt: job.createdAt, updatedAt: job.updatedAt, attempt: job.attempt,
+  ...(job.scheduledAt === undefined ? {} : { scheduledAt: job.scheduledAt }),
+  ...(job.progress === undefined ? {} : { progress: job.progress }),
+  ...(job.error === undefined ? {} : { error: { code: job.error.code } }),
+})
 
 const readNetworkBody = async (response: Response): Promise<Uint8Array> => {
   if (response.body === null) return new Uint8Array()

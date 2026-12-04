@@ -152,6 +152,7 @@ export interface SubappJobSummary {
   state: SubappJobState
   createdAt: number
   updatedAt: number
+  scheduledAt?: number
   attempt: number
   progress?: { current: number; total?: number }
   error?: { code: string }
@@ -163,6 +164,7 @@ export interface SubappJobStatus {
   state: SubappJobState
   createdAt: number
   updatedAt: number
+  scheduledAt?: number
   attempt: number
   progress?: { current: number; total?: number; message?: string }
   error?: { code: string }
@@ -177,6 +179,8 @@ export interface SubappJob {
   state: SubappJobState
   createdAt: number
   updatedAt: number
+  /** 持久化的一次性计划时间，Unix 毫秒；宿主关闭期间不执行。 */
+  scheduledAt?: number
   input: Record<string, unknown>
   /** 已启动次数；retry 由 Host Scheduler 记录，Subapp 不可伪造。 */
   attempt: number
@@ -184,7 +188,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.get" | "jobs.cancel"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.get" | "jobs.list" | "jobs.cancel"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }

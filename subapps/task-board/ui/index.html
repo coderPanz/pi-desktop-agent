@@ -28,9 +28,11 @@
   <button id="previous" type="button" disabled>上一页</button>
   <button id="next" type="button" disabled>下一页</button>
   <p id="page" role="status"></p>
+  <label>延后统计秒数（可选，最多一天）<input id="schedule-delay" type="number" min="1" max="86400" step="1"></label>
   <button id="summarize" type="button">后台统计</button>
   <button id="cancel-job" type="button" disabled>取消统计</button>
   <p id="summary" role="status"></p>
+  <ul id="background-jobs" aria-label="后台统计任务"></ul>
   <script>
     const form = document.getElementById("task-form")
     const title = document.getElementById("title")
@@ -45,11 +47,17 @@
     const next = document.getElementById("next")
     const page = document.getElementById("page")
     const summarize = document.getElementById("summarize")
+    const scheduleDelay = document.getElementById("schedule-delay")
     const cancelJob = document.getElementById("cancel-job")
     const summary = document.getElementById("summary")
+    const backgroundJobs = document.getElementById("background-jobs")
     const canBatch = window.piSubapp.supports("storage.records.batch")
     const canQuery = window.piSubapp.supports("storage.records.query")
     const canEdit = canBatch && canQuery && window.piSubapp.supports("storage.records.get") && window.piSubapp.supports("storage.records.conditionalBatch")
+    const canSchedule = window.piSubapp.supports("jobs.schedule")
+    const canListJobs = window.piSubapp.supports("jobs.list")
+    cancelJob.hidden = canListJobs
+    scheduleDelay.disabled = !canSchedule
     let currentJob
     let editingTask
     let busy = false
@@ -67,7 +75,7 @@
       next.disabled = busy || !canQuery || !nextCursor
       tasks.querySelectorAll("button").forEach(button => { button.disabled = busy || !canEdit })
     }
-    if (!canBatch || !canQuery || !canEdit) compatibility.textContent = "当前宿主缺少标签、分页或编辑能力，升级宿主后可使用完整功能。"
+    if (!canBatch || !canQuery || !canEdit || !canSchedule || !canListJobs) compatibility.textContent = "当前宿主缺少部分数据或后台任务能力，升级宿主后可使用完整功能。"
     const setEditing = task => {
       editingTask = task
       title.value = task?.title ?? ""
@@ -139,16 +147,82 @@
     filterForm.addEventListener("submit", event => { event.preventDefault(); void run(async () => await refresh(filter.value.trim(), [undefined])) })
     previous.addEventListener("click", () => { void run(async () => await refresh(currentLabel, cursors.slice(0, -1))) })
     next.addEventListener("click", () => { if (nextCursor) void run(async () => await refresh(currentLabel, [...cursors, nextCursor])) })
+    let jobsTimer
+    let jobsGeneration = 0
+    let jobsVisible = true
+    let lastJobsSnapshot = ""
+    let lastSummaryVersion = ""
+    const refreshJobs = async () => {
+      if (!canListJobs || !jobsVisible) return
+      clearTimeout(jobsTimer)
+      const generation = ++jobsGeneration
+      try {
+        const jobs = await window.piSubapp.jobs.list()
+        if (generation !== jobsGeneration || !jobsVisible) return
+        const snapshot = JSON.stringify(jobs)
+        if (snapshot !== lastJobsSnapshot) {
+          lastJobsSnapshot = snapshot
+          backgroundJobs.replaceChildren(...jobs.map(job => {
+            const row = document.createElement("li")
+            const text = document.createElement("span")
+            const states = { queued: "等待中", running: "运行中", succeeded: "已完成", failed: "失败", cancelled: "已取消" }
+            text.textContent = `统计任务 ${job.jobId}：${states[job.state] ?? job.state}` + (job.state === "queued" && job.scheduledAt ? `，计划时间：${new Date(job.scheduledAt).toLocaleString()}` : "") + (job.progress ? `，进度：${job.progress.current}${job.progress.total === undefined ? "" : ` / ${job.progress.total}`}` : "") + (job.error ? `（${job.error.code}）` : "")
+            row.append(text)
+            if (job.state === "queued" || job.state === "running") {
+              const cancel = document.createElement("button")
+              cancel.type = "button"
+              cancel.textContent = "取消"
+              cancel.setAttribute("aria-label", `取消统计任务 ${job.jobId}`)
+              cancel.addEventListener("click", async () => {
+                cancel.disabled = true
+                try { await window.piSubapp.jobs.cancel(job.jobId); await refreshJobs() }
+                catch (error) { summary.textContent = error.message; cancel.disabled = false }
+              })
+              row.append(cancel)
+            }
+            return row
+          }))
+        }
+        const lastSuccess = jobs.find(job => job.state === "succeeded")
+        const version = lastSuccess ? `${lastSuccess.jobId}:${lastSuccess.updatedAt}` : ""
+        if (version && version !== lastSummaryVersion) {
+          const records = await window.piSubapp.storage.records.list("summary")
+          if (generation !== jobsGeneration || !jobsVisible) return
+          const latest = records.find(record => record.key === "latest")
+          if (latest) summary.textContent = `任务总数：${latest.value.count}`
+          lastSummaryVersion = version
+        }
+        const active = jobs.filter(job => job.state === "queued" || job.state === "running")
+        if (active.length) {
+          const nextDue = Math.min(...active.map(job => job.state === "queued" && job.scheduledAt ? job.scheduledAt : 0))
+          jobsTimer = setTimeout(() => void refreshJobs(), Math.max(3000, Math.min(60000, nextDue - Date.now())))
+        }
+      } catch (error) { if (generation === jobsGeneration) summary.textContent = error.message }
+    }
+    if (canListJobs) {
+      window.piSubapp.system.onLifecycle(event => {
+        jobsVisible = event.type === "shown"
+        if (jobsVisible) void refreshJobs()
+        else { ++jobsGeneration; clearTimeout(jobsTimer) }
+      })
+      void refreshJobs()
+    }
     summarize.addEventListener("click", async () => {
+      const seconds = scheduleDelay.value === "" ? undefined : Number(scheduleDelay.value)
+      if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > 86400)) { summary.textContent = "请输入 1 至 86400 的整数秒。"; return }
       summarize.disabled = true
+      scheduleDelay.disabled = true
       summary.textContent = ""
       try {
-        const job = await window.piSubapp.jobs.enqueue({ action: "summarize" })
+        const job = seconds === undefined
+          ? await window.piSubapp.jobs.enqueue({ action: "summarize" })
+          : await window.piSubapp.jobs.schedule({ action: "summarize" }, Date.now() + seconds * 1000)
+        if (canListJobs) { await refreshJobs(); return }
         currentJob = job.jobId
         cancelJob.disabled = false
         for (;;) {
           const status = await window.piSubapp.jobs.get(job.jobId)
-          summary.textContent = `统计任务：${status.state}`
+          summary.textContent = `统计任务：${status.state}` + (status.state === "queued" && status.scheduledAt ? `，计划时间：${new Date(status.scheduledAt).toLocaleString()}` : "")
           if (["succeeded", "failed", "cancelled"].includes(status.state)) {
             if (status.state === "succeeded") {
               const records = await window.piSubapp.storage.records.list("summary")
@@ -157,10 +231,10 @@
             }
             break
           }
-          await new Promise(resolve => setTimeout(resolve, 250))
+          await new Promise(resolve => setTimeout(resolve, seconds === undefined ? 250 : 1000))
         }
       } catch (error) { summary.textContent = error.message }
-      finally { currentJob = undefined; cancelJob.disabled = true; summarize.disabled = false }
+      finally { currentJob = undefined; cancelJob.disabled = true; summarize.disabled = false; scheduleDelay.disabled = !canSchedule }
     })
     cancelJob.addEventListener("click", async () => {
       if (!currentJob) return
