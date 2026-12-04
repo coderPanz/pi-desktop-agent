@@ -6,7 +6,7 @@ export type ScopedCodingTool = "workspace.read" | "workspace.write" | "command.r
 
 /**
  * Harness tool snapshot 只由 profile ∩ 最终 grant 计算；不导入宿主默认 coding registry。
- * 返回的是将来注册 Host proxy tool 的白名单，绝不是 package 可直接执行的 Node 工具。
+ * 返回的是可注册 Host proxy tool 的白名单；目前只有 workspace.read 接入独立会话。
  */
 export const scopedCodingTools = (profile: SubappAiProfile, grant: readonly SubappCapabilityName[]): readonly ScopedCodingTool[] => {
   const allowed = new Set(grant)

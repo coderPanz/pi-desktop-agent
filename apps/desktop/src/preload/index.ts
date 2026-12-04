@@ -53,6 +53,7 @@ const subapps: SubappHostBridge = Object.freeze({
   listDiagnostics: async (kind, installationId) => await ipcRenderer.invoke("pi:subapps:list-diagnostics", kind, installationId),
   listJobs: async installationId => await ipcRenderer.invoke("pi:subapps:list-jobs", installationId),
   cancelJob: async jobId => await ipcRenderer.invoke("pi:subapps:cancel-job", jobId),
+  clearCompletedJobs: async installationId => await ipcRenderer.invoke("pi:subapps:clear-completed-jobs", installationId),
   onInstallCandidate: listener => {
     const handler = (_event: IpcRendererEvent, candidateId: unknown): void => { if (typeof candidateId === "string") listener(candidateId) }
     ipcRenderer.on("pi:subapps:install-candidate", handler)

@@ -5,6 +5,8 @@ import { Icon } from "./Icon.tsx"
 export function SubappWorkshop(props: {
   readonly installations: readonly SubappInstallation[] | undefined
   readonly jobs: readonly SubappJobSummary[] | undefined
+  readonly clearingJobsId: string | undefined
+  readonly jobNotice: string | undefined
   readonly diagnostics: readonly SubappDiagnosticEvent[] | undefined
   readonly canRotateSigning: boolean
   readonly rotatingSigning: boolean
@@ -18,6 +20,7 @@ export function SubappWorkshop(props: {
   readonly onToggleInstallation: (installation: SubappInstallation) => void
   readonly onRevokeCapability: (installationId: string, capability: SubappCapabilityName) => void
   readonly onCancelJob: (jobId: string) => void
+  readonly onClearCompletedJobs: (installationId: string) => void
   readonly onRotateSigning: () => void
 }) {
   const installationCount = props.installations?.length ?? 0
@@ -100,6 +103,7 @@ export function SubappWorkshop(props: {
                         {installation.recovery !== undefined ? "重试升级" : installation.state === "disabled" || installation.state === "failed" ? "启用" : "停用"}
                       </button>
                     </div>
+                    <button className="mt-2 text-[11px] text-secondary hover:text-danger disabled:opacity-50" disabled={props.clearingJobsId !== undefined} onClick={() => props.onClearCompletedJobs(installation.installationId)}>{props.clearingJobsId === installation.installationId ? "正在清理…" : "清理已结束的应用任务"}</button>
                     {installation.recovery === undefined ? null : <p className="mt-2 text-[11px] leading-5 text-danger">{installation.recovery.message}</p>}
                     {installation.grant.capabilities.length === 0 ? null : (
                       <div className="mt-2 flex flex-wrap gap-1">
@@ -140,6 +144,7 @@ export function SubappWorkshop(props: {
                     {props.jobs.map((job) => <li key={job.jobId} className="flex items-center gap-2 rounded-lg border border-divider bg-canvas/60 p-2 text-[11px]"><div className="min-w-0 flex-1"><span className="font-medium">{job.installationId}</span><span className="ml-2 text-secondary">{job.state} · 尝试 {job.attempt}</span>{job.progress === undefined ? null : <span className="ml-2 text-tertiary">进度 {job.progress.current}{job.progress.total === undefined ? "" : `/${job.progress.total}`}</span>}</div><button className="text-secondary hover:text-danger disabled:opacity-50" disabled={job.state !== "queued" && job.state !== "running"} onClick={() => props.onCancelJob(job.jobId)}>取消</button></li>)}
                   </ul>
                 )}
+                {props.jobNotice === undefined ? null : <p role="status" className="mt-3 text-[11px] text-secondary">{props.jobNotice}</p>}
               </section>
 
               <section className="rounded-2xl border border-divider bg-surface p-5 shadow-control">

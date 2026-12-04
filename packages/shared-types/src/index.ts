@@ -101,6 +101,7 @@ export type {
   SubappRecordMutation,
   SubappRecordCondition,
   SubappConditionalBatchResult,
+  SubappRecordFilter,
   SubappRecordQuery,
   SubappRecordPage,
   SubappSdkRequest,

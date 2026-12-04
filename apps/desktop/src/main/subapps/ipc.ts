@@ -21,6 +21,7 @@ const revokeCapabilitiesChannel = "pi:subapps:revoke-capabilities"
 const diagnosticsChannel = "pi:subapps:list-diagnostics"
 const listJobsChannel = "pi:subapps:list-jobs"
 const cancelJobChannel = "pi:subapps:cancel-job"
+const clearCompletedJobsChannel = "pi:subapps:clear-completed-jobs"
 
 /** 主窗口安装确认专用 IPC；Subapp Runtime 永远没有这个 channel 的 bridge。 */
 export const registerSubappInstallIpc = (input: {
@@ -115,7 +116,7 @@ export const registerSubappInstallIpc = (input: {
         noLink: true,
       })
       if (result.response !== 1) return false
-      await input.platform.enableInstallation(installationId, { packageVersion: installation.packageVersion, packageHash: installation.packageHash, updatedAt: installation.updatedAt })
+      await input.platform.enableInstallation(installationId, installation)
     } else await input.platform.enableInstallation(installationId)
     return true
   })
@@ -155,6 +156,10 @@ export const registerSubappInstallIpc = (input: {
     if (!input.isTrustedSender(event) || typeof jobId !== "string") throw new Error("无效的 Subapp Job 取消请求。")
     await input.platform.cancelJob(jobId)
   })
+  ipcMain.handle(clearCompletedJobsChannel, async (event, installationId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp Job 清理请求。")
+    return await input.platform.clearCompletedJobs(installationId)
+  })
   return () => {
     ipcMain.removeHandler(reviewChannel)
     ipcMain.removeHandler(channel)
@@ -174,6 +179,7 @@ export const registerSubappInstallIpc = (input: {
     ipcMain.removeHandler(diagnosticsChannel)
     ipcMain.removeHandler(listJobsChannel)
     ipcMain.removeHandler(cancelJobChannel)
+    ipcMain.removeHandler(clearCompletedJobsChannel)
   }
 }
 

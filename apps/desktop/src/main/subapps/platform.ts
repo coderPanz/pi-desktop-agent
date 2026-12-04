@@ -125,7 +125,11 @@ export class SubappPlatform {
       },
       onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
     })
-    const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal }), usage => jobResources.charge(usage), {
+    const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal, readWorkspace: async (filePath, signal) => {
+      const result = await sdk.dispatch({ installation: request.installation, source: "service", request: { operation: "workspace.read", payload: { path: filePath } }, signal })
+      if (typeof result !== "string") throw new SubappPackageError("工作区读取结果无效。")
+      return result
+    } }), usage => jobResources.charge(usage), {
       scheduler: jobs,
       canEnqueue: async (installationId): Promise<boolean> => {
         const installation = await installations.get(installationId)
@@ -437,6 +441,19 @@ export class SubappPlatform {
     await this.jobs.cancel(jobId)
   }
 
+  /** 工坊可清理旧应用无法自行删除的历史，每次最多处理 500 项。 */
+  async clearCompletedJobs(installationId: string): Promise<number> {
+    if (await this.installations.get(installationId) === undefined) throw new SubappPackageError("installation 不存在。")
+    const jobs = await this.jobs.list({ installationId, origin: "subapp", limit: 500 })
+    let deleted = 0
+    for (const job of jobs) {
+      if (job.state !== "succeeded" && job.state !== "failed" && job.state !== "cancelled") continue
+      try { await this.jobs.deleteCompleted({ jobId: job.jobId, installationId }); deleted += 1 }
+      catch (error) { if (await this.jobs.get(job.jobId) !== undefined) throw error }
+    }
+    return deleted
+  }
+
   async listDiagnostics(input: { kind: SubappDiagnosticKind; installationId?: string; limit?: number }): Promise<readonly SubappDiagnosticEvent[]> {
     return (await this.diagnostics.list(input)).map(event => ({
       at: event.at,
@@ -447,7 +464,7 @@ export class SubappPlatform {
     }))
   }
 
-  async enableInstallation(installationId: string, confirmedUpgrade?: { packageVersion: string; packageHash: string; updatedAt: number }): Promise<void> {
+  async enableInstallation(installationId: string, confirmedUpgrade?: StoredInstallation): Promise<void> {
     await this.#withInstallationOperation(installationId, async () => {
       const installation = await this.installations.get(installationId)
       if (installation === undefined) throw new SubappPackageError("installation 不存在。")
@@ -455,7 +472,8 @@ export class SubappPlatform {
       if (installation.recovery !== undefined && installation.upgrade === undefined) throw new SubappPackageError(installation.recovery.message)
       if (installation.upgrade !== undefined) {
         if (installation.upgrade.phase !== "recovery" || installation.recovery?.retryAllowed !== true) throw new SubappPackageError(installation.recovery?.message ?? "升级尚未完成，无法启动应用。")
-        if (confirmedUpgrade?.packageVersion !== installation.packageVersion || confirmedUpgrade.packageHash !== installation.packageHash || confirmedUpgrade.updatedAt !== installation.updatedAt)
+        // A millisecond timestamp can be reused by two writes; bind confirmation to the entire reviewed state.
+        if (confirmedUpgrade === undefined || JSON.stringify(confirmedUpgrade) !== JSON.stringify(installation))
           throw new SubappPackageError("重试升级前需要用户确认当前版本。")
         const manifest = (await this.#resolvePackage(installation)).manifest
         this.#assertGrant(installation, manifest)

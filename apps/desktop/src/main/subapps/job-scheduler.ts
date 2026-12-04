@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, opendir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 
 import type { SubappJob, SubappJobTrigger } from "@pi/shared-types"
@@ -31,6 +31,7 @@ export class SubappJobScheduler {
   readonly #concurrency: number
   readonly #perInstallationConcurrency: number
   readonly #maxQueuedPerInstallation: number
+  readonly #maxStoredSubappJobsPerInstallation: number
   readonly #maxRuntimeMs: number
   readonly #maxAttempts: number
   readonly #runningByInstallation = new Map<string, number>()
@@ -41,13 +42,14 @@ export class SubappJobScheduler {
   #shuttingDown = false
   #wakeTimer: ReturnType<typeof setTimeout> | undefined
 
-  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
+  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxStoredSubappJobsPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void }) {
     this.#root = path.join(path.resolve(input.dataRoot), "subapps", "jobs")
     this.#auditFile = path.join(path.resolve(input.dataRoot), "subapps", "audit", "jobs.jsonl")
     this.#executor = input.executor
     this.#concurrency = input.concurrency ?? 2
     this.#perInstallationConcurrency = input.perInstallationConcurrency ?? 1
     this.#maxQueuedPerInstallation = input.maxQueuedPerInstallation ?? 32
+    this.#maxStoredSubappJobsPerInstallation = input.maxStoredSubappJobsPerInstallation ?? 1_000
     this.#maxRuntimeMs = input.maxRuntimeMs ?? 5 * 60_000
     this.#maxAttempts = input.maxAttempts ?? 2
     this.#onEvent = input.onEvent
@@ -64,9 +66,16 @@ export class SubappJobScheduler {
       if (this.#removedInstallations.has(input.installationId)) throw new Error("Subapp 正在卸载，无法创建 Job。")
       if (this.#suspendedInstallations.has(input.installationId)) throw new Error("Subapp 已暂停，无法创建 Job。")
       const payload = input.input ?? {}
-      const queued = await this.#queued()
+      let queued = 0
+      let stored = 0
+      for await (const job of this.#jobs()) {
+        if (job.installationId !== input.installationId) continue
+        if (job.state === "queued") queued += 1
+        if (job.origin === "subapp") stored += 1
+      }
       if (this.#shuttingDown || this.#removedInstallations.has(input.installationId) || this.#suspendedInstallations.has(input.installationId)) throw new Error("Subapp 已停止接受新 Job。")
-      if (queued.filter(job => job.installationId === input.installationId).length >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
+      if (queued >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
+      if (input.origin === "subapp" && stored >= this.#maxStoredSubappJobsPerInstallation) throw new Error("Subapp Job 历史记录已达到上限，请删除已结束的任务。")
       if (Buffer.byteLength(JSON.stringify(payload), "utf8") > maxInputBytes) throw new Error("Subapp Job 输入超过 64 KiB。")
       const now = Date.now()
       const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: payload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }), ...(input.scheduledAt === undefined ? {} : { scheduledAt: input.scheduledAt }) }
@@ -85,10 +94,38 @@ export class SubappJobScheduler {
   /** 调用方负责限制返回字段；运营面板不得返回 input 或 progress message。 */
   async list(input: { installationId?: string; limit?: number; origin?: "subapp"; activeFirst?: boolean } = {}): Promise<readonly SubappJob[]> {
     const limit = Math.min(Math.max(input.limit ?? 100, 1), 500)
-    const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
-    const jobs = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5))))
-    return jobs.filter((job): job is SubappJob => job !== undefined && (input.installationId === undefined || job.installationId === input.installationId) && (input.origin === undefined || job.origin === input.origin))
-      .sort((left, right) => (input.activeFirst ? Number(isActive(right)) - Number(isActive(left)) : 0) || right.updatedAt - left.updatedAt || left.jobId.localeCompare(right.jobId)).slice(0, limit)
+    const jobs: SubappJob[] = []
+    const compare = (left: SubappJob, right: SubappJob): number => (input.activeFirst ? Number(isActive(right)) - Number(isActive(left)) : 0) || right.updatedAt - left.updatedAt || left.jobId.localeCompare(right.jobId)
+    for await (const job of this.#jobs()) {
+      if ((input.installationId !== undefined && job.installationId !== input.installationId) || (input.origin !== undefined && job.origin !== input.origin)) continue
+      let low = 0
+      let high = jobs.length
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        if (compare(job, jobs[mid]!) < 0) high = mid
+        else low = mid + 1
+      }
+      if (low < limit) { jobs.splice(low, 0, job); if (jobs.length > limit) jobs.pop() }
+    }
+    return jobs
+  }
+
+  /** 仅删除本实例由应用提交的终态记录；与状态更新共享同一个串行队列。 */
+  async deleteCompleted(input: { jobId: string; installationId: string }): Promise<void> {
+    const previous = this.#mutations.get(input.jobId) ?? Promise.resolve()
+    const operation = previous.then(async () => {
+      const job = await this.get(input.jobId)
+      if (job === undefined || job.installationId !== input.installationId || job.origin !== "subapp") throw new Error("Subapp Job 不存在。")
+      if (job.state !== "succeeded" && job.state !== "failed" && job.state !== "cancelled") throw new Error("只能删除已结束的 Subapp Job。")
+      await rm(this.#file(input.jobId))
+      try {
+        await mkdir(path.dirname(this.#auditFile), { recursive: true })
+        await appendFile(this.#auditFile, `${JSON.stringify({ at: Date.now(), jobId: job.jobId, installationId: job.installationId, action: "delete" })}\n`, "utf8")
+      } catch (error) { console.error("[subapp] Job 删除审计记录写入失败", error) }
+    })
+    const settled = operation.then(() => {}, () => {})
+    this.#mutations.set(input.jobId, settled)
+    try { await operation } finally { if (this.#mutations.get(input.jobId) === settled) this.#mutations.delete(input.jobId) }
   }
 
   async reportProgress(jobId: string, progress: NonNullable<SubappJob["progress"]>): Promise<void> {
@@ -118,9 +155,8 @@ export class SubappJobScheduler {
     this.#removedInstallations.add(installationId)
     // 已经开始写入的提交需先收敛，之后扫描才能删除所有遗留任务。
     await this.#enqueues.get(installationId)
-    const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
-    const jobs = (await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5)))))
-      .filter((job): job is SubappJob => job?.installationId === installationId)
+    const jobs: SubappJob[] = []
+    for await (const job of this.#jobs()) if (job.installationId === installationId) jobs.push(job)
     await Promise.all(jobs.map(async job => await this.cancel(job.jobId)))
     await Promise.all(jobs.map(job => this.#runningTasks.get(job.jobId)))
     await Promise.all(jobs.map(async job => await rm(this.#file(job.jobId), { force: true })))
@@ -262,9 +298,19 @@ export class SubappJobScheduler {
   }
 
   async #queued(): Promise<SubappJob[]> {
-    const entries = await import("node:fs/promises").then(({ readdir }) => readdir(this.#root, { withFileTypes: true })).catch(error => (isMissing(error) ? [] : Promise.reject(error)))
-    const jobs = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(async entry => await this.get(entry.name.slice(0, -5))))
-    return jobs.filter((job): job is SubappJob => job?.state === "queued").sort((a, b) => a.createdAt - b.createdAt)
+    const jobs: SubappJob[] = []
+    for await (const job of this.#jobs()) if (job.state === "queued") jobs.push(job)
+    return jobs.sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  async *#jobs(): AsyncGenerator<SubappJob> {
+    const directory = await opendir(this.#root).catch(error => isMissing(error) ? undefined : Promise.reject(error))
+    if (directory === undefined) return
+    for await (const entry of directory) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue
+      const job = await this.get(entry.name.slice(0, -5))
+      if (job !== undefined) yield job
+    }
   }
 
   async #write(job: SubappJob): Promise<void> {

@@ -56,6 +56,7 @@
     const canEdit = canBatch && canQuery && window.piSubapp.supports("storage.records.get") && window.piSubapp.supports("storage.records.conditionalBatch")
     const canSchedule = window.piSubapp.supports("jobs.schedule")
     const canListJobs = window.piSubapp.supports("jobs.list")
+    const canDeleteJob = window.piSubapp.supports("jobs.delete")
     cancelJob.hidden = canListJobs
     scheduleDelay.disabled = !canSchedule
     let currentJob
@@ -179,6 +180,17 @@
                 catch (error) { summary.textContent = error.message; cancel.disabled = false }
               })
               row.append(cancel)
+            } else if (canDeleteJob && ["succeeded", "failed", "cancelled"].includes(job.state)) {
+              const remove = document.createElement("button")
+              remove.type = "button"
+              remove.textContent = "删除记录"
+              remove.setAttribute("aria-label", `删除统计任务记录 ${job.jobId}`)
+              remove.addEventListener("click", async () => {
+                remove.disabled = true
+                try { await window.piSubapp.jobs.delete(job.jobId); await refreshJobs() }
+                catch (error) { summary.textContent = error.message; remove.disabled = false }
+              })
+              row.append(remove)
             }
             return row
           }))

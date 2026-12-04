@@ -56,6 +56,12 @@ subapps/hello-subapp/
 
 Service 也运行在 sandbox 中。没有 Service 逻辑时可以不提供源码，构建器会生成空的 Service；声明工具时必须提供 `service/index.ts`。Manifest 里的 `service/index.js` 是构建后的入口。
 
+Service 的模块和依赖必须包含在源码目录内；构建时只加载源码快照中的文件，不联网安装依赖，也不自动加载 `tsconfig.json`。源码及生成的 UI/Service bundle 各有 20 MiB 上限，超过限制会拒绝构建。
+
+有业务逻辑或持久化需求时，可参照仓库中的 `subapps/task-board/`：在 manifest 的 `service.methods` 声明方法、输入和输出 Schema、UI 调用来源及所需权限；UI 通过 `piSubapp.service.call` 调用，Service 通过 `piSubapp.service.handle` 注册处理。新应用可使用 `formatVersion: 2`，将托管存储写入放在 Service 中。每次调用使用独立执行环境，跨调用状态应保存在托管存储中。
+
+后台任务按需启用：声明 `jobs.manage`，Service 注册 `jobs.handle`，由 UI 提交任务。宿主关闭期间不执行，恢复时任务可能重复，外部副作用需要幂等。平台当前不提供真实数据迁移、周期任务或关系约束。
+
 ```js
 // 需要后台任务时才调用 window.piSubapp.jobs.handle(...)。
 ```
@@ -76,6 +82,8 @@ Host 会执行隔离构建并创建 candidate。主窗口自动弹出安装确�
 - Subapp 只能请求 manifest 声明的 capability，用户在确认页决定最终 grant；
 - 生产包还需要 Host 信任的 Ed25519 发布者签名；
 - 不能从 `subapps/` 以外的路径构建安装候选。
+
+授予 `workspace.read` 后，单次读取只接受普通文件且最多返回 1 MiB；目录列表最多返回 5000 项。超出限制会返回错误，应用应缩小访问范围。
 
 ## 嵌入外部 HTTPS 页面
 

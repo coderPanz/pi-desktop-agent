@@ -7,7 +7,7 @@ import type { SubappPlatform } from "./platform.ts"
 import { SubappPackageError } from "./package-store.ts"
 
 const schema = Type.Object({
-  sourceDirectory: Type.String({ description: "Subapp 源码目录，相对当前 workspace，且必须位于 subapps/ 下。须包含 manifest.json；本地界面需要 ui/index.html，声明工具需要 service/index.ts。" }),
+  sourceDirectory: Type.String({ description: "Subapp 源码目录，相对当前 workspace，且必须位于 subapps/ 下。须包含 manifest.json；本地界面需要 ui/index.html，声明工具、Service 方法或后台任务需要 service/index.ts。" }),
 })
 
 const progressSchema = Type.Object({
@@ -24,6 +24,13 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
   sections: [{
     key: "subapp_creation_progress",
     render: () => "当用户要求创建或修改 SubApp 时，先确定 subapps/ 下的源码目录并调用 report_subapp_progress 标记需求理解开始。每个阶段开始、完成或失败时分别上报，phase 依次为 understanding、planning、building、verifying；同一任务始终使用相同的 sourceDirectory 和应用名称。只上报实际进展，需要用户补充信息时如实说明。完成验证后调用 prepare_subapp_install；构建安装候选不代表已经安装。普通对话无需调用该工具。",
+  }, {
+    key: "subapp_creation_runtime",
+    render: () => [
+      "SubApp 使用隔离的本地 Web UI 和按需 Service，不要假设可以启动 Node、Python、HTTP 服务器或访问 Node/Electron API。新应用优先使用 formatVersion: 2、apiVersion: 1，manifest 固定入口为 ui/index.html 和 service/index.js；源码中的 Service 入口是 service/index.ts。构建器只复制静态 UI，不编译 UI 源码，不联网安装依赖；Service 的依赖必须在源码目录内。",
+      "需要业务逻辑或持久化写入时，在 manifest 的 service.methods 声明方法名、inputSchema、outputSchema、allowedCallers: [\"ui\"] 和 requiredCapabilities，在 capabilities 中声明对应能力及用途；UI 使用 window.piSubapp.service.call(name, input)，Service 使用 window.piSubapp.service.handle(name, handler) 注册。输入输出必须符合声明的 JSON Schema，且只能使用 Host 支持的子集：object、array、string、number、integer、boolean、null 及其基本约束，不支持 $ref、oneOf、正则等。每次调用使用独立执行环境，跨调用状态保存在托管存储中。",
+      "例如需要保存结构化记录时，声明 storage.records，由 Service 使用 window.piSubapp.storage.records.put(collection, key, value) 写入、list/get/query 读取；v2 界面不能直接写入。只有确有后台任务需求才声明 jobs.manage，由 Service 注册 jobs.handle，UI 提交和查询任务；宿主关闭时不执行，恢复可能重复，副作用应幂等。按需声明最小权限，勿假设尚未实现的数据迁移、周期任务或关系约束。使用 supports 检测可选 SDK 能力，并在报告验证结果时区分静态检查与实际运行。",
+    ].join("\n"),
   }],
   tools: [defineTool({
     name: "prepare_subapp_install",

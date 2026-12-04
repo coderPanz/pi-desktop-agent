@@ -2,7 +2,8 @@ import type { JsonValue } from "@earendil-works/chord"
 import type { SubappInstallation, SubappJob, SubappJobStatus, SubappSdkRequest } from "@pi/shared-types"
 import type { SubappJobResource } from "./job-resource-governor.ts"
 
-import { appendFile, mkdir, readdir, readFile, realpath } from "node:fs/promises"
+import { constants } from "node:fs"
+import { appendFile, lstat, mkdir, open, opendir, realpath } from "node:fs/promises"
 import path from "node:path"
 
 import { StorageBroker } from "./storage-broker.ts"
@@ -12,10 +13,15 @@ import type { SubappJobScheduler } from "./job-scheduler.ts"
 import { SubappPackageError } from "./package-store.ts"
 import { isServiceJson } from "./service-schema.ts"
 
+const maxWorkspaceFileBytes = 1_048_576
+const maxWorkspaceEntries = 5_000
+const maxNetworkRequestsPerInstallation = 8
+
 /** M2 低风险 SDK dispatcher：每次按 installation grant 重新授权，不缓存 grant 判定。 */
 export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #dataRoot: string
   readonly #storage = new Map<string, Promise<StorageBroker>>()
+  readonly #networkRequests = new Map<string, number>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
   readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>
@@ -45,7 +51,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
     input.signal?.throwIfAborted()
     const { installation, request } = input
-    if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel") {
+    if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel" || request.operation === "jobs.delete") {
       // Service Job 不能等待自身取消，调用入口限定为本地 UI。
       if (input.source !== "ui") throw new SubappPackageError("Job 管理仅允许本地 Subapp UI 请求。")
       if (!installation.grant.capabilities.includes("jobs.manage")) throw new SubappPackageError("用户未授予 jobs.manage capability。")
@@ -70,7 +76,9 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const jobId = request.payload["jobId"]
       if (typeof jobId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(jobId)) throw new SubappPackageError("Job 不存在。")
       const job = await scheduler.get(jobId)
-      if (job === undefined || job.installationId !== installation.installationId) throw new SubappPackageError("Job 不存在。")
+      if (job === undefined || job.installationId !== installation.installationId || job.origin !== "subapp") throw new SubappPackageError("Job 不存在。")
+      input.signal?.throwIfAborted()
+      if (request.operation === "jobs.delete") { await scheduler.deleteCompleted({ jobId, installationId: installation.installationId }); return undefined }
       if (request.operation === "jobs.cancel") { await scheduler.cancel(jobId); return undefined }
       return jobStatus(job)
     }
@@ -99,21 +107,31 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const normalizedMethod = method.toUpperCase()
       if (scope === undefined || !scope.scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scope.scopes.includes(`method:${normalizedMethod}`))
         throw new SubappPackageError("网络 host 或 method 不在最终 grant scope 中。")
-      const timeout = AbortSignal.timeout(30_000)
-      const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
-      const response = await fetch(url, { method: normalizedMethod, redirect: "manual", signal })
-      if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel().catch(() => {})
-        throw new SubappPackageError("Network Broker 不自动跟随重定向。")
+      const installationId = installation.installationId
+      const active = this.#networkRequests.get(installationId) ?? 0
+      if (active >= maxNetworkRequestsPerInstallation) throw new SubappPackageError("当前应用的并发网络请求已达到上限。")
+      this.#networkRequests.set(installationId, active + 1)
+      try {
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
+        const response = await fetch(url, { method: normalizedMethod, redirect: "manual", signal })
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel().catch(() => {})
+          throw new SubappPackageError("Network Broker 不自动跟随重定向。")
+        }
+        const length = Number(response.headers.get("content-length") ?? "0")
+        if (Number.isFinite(length) && length > 1_048_576) {
+          await response.body?.cancel().catch(() => {})
+          throw new SubappPackageError("网络响应超过 1 MiB 限制。")
+        }
+        const bytes = await readNetworkBody(response)
+        if (input.jobId !== undefined) this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount: bytes.byteLength })
+        return { status: response.status, body: new TextDecoder().decode(bytes) }
+      } finally {
+        const remaining = (this.#networkRequests.get(installationId) ?? 1) - 1
+        if (remaining === 0) this.#networkRequests.delete(installationId)
+        else this.#networkRequests.set(installationId, remaining)
       }
-      const length = Number(response.headers.get("content-length") ?? "0")
-      if (Number.isFinite(length) && length > 1_048_576) {
-        await response.body?.cancel().catch(() => {})
-        throw new SubappPackageError("网络响应超过 1 MiB 限制。")
-      }
-      const bytes = await readNetworkBody(response)
-      if (input.jobId !== undefined) this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "networkBytes", amount: bytes.byteLength })
-      return { status: response.status, body: new TextDecoder().decode(bytes) }
     }
     if (request.operation === "workspace.read" || request.operation === "workspace.list") {
       const scope = installation.grant.scopedCapabilities.find(capability => capability.name === "workspace.read")
@@ -122,8 +140,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const requestedPath = request.payload["path"]
       if (typeof requestedPath !== "string") throw new SubappPackageError("workspace path 必须是相对字符串。")
       const target = await this.#workspacePath(requestedPath, scope.scopes)
-      if (request.operation === "workspace.read") return await readFile(target, { encoding: "utf8", signal: input.signal })
-      return (await readdir(target, { withFileTypes: true })).map(entry => entry.name)
+      if (request.operation === "workspace.read") return await readWorkspaceFile(target, input.signal)
+      return await listWorkspaceDirectory(target, input.signal)
     }
     if (request.operation === "system.notify") {
       if (!installation.grant.capabilities.includes("system.notify")) throw new SubappPackageError("用户未授予 system.notify capability。")
@@ -138,20 +156,21 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       return undefined
     }
     // 打开 Storage Broker 会创建数据目录和数据库，必须先拒绝未授权或未知操作。
-    const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" ? "storage.kv"
+    const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete" ? "storage.kv"
       : request.operation === "storage.blobs.put" || request.operation === "storage.blobs.get" || request.operation === "storage.blobs.delete" ? "storage.blobs"
         : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" ? "storage.records"
           : undefined
     if (storageCapability === undefined) throw new SubappPackageError("该 Subapp SDK capability 尚未启用。")
     if (!installation.grant.capabilities.includes(storageCapability)) throw new SubappPackageError(`用户未授予 ${storageCapability} capability。`)
-    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
+    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
       throw new SubappPackageError("当前应用只允许 Service 写入存储。")
     const storage = await this.#storageFor(installation.installationId)
     input.signal?.throwIfAborted()
-    if (request.operation === "storage.kv.get" || request.operation === "storage.kv.set") {
+    if (request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete") {
       const key = request.payload["key"]
       if (typeof key !== "string") throw new SubappPackageError("storage key 必须是字符串。")
       if (request.operation === "storage.kv.get") return storage.getKv({ installationId: installation.installationId }, "installation", key)
+      if (request.operation === "storage.kv.delete") return storage.deleteKv({ installationId: installation.installationId }, "installation", key)
       const value = request.payload["value"]
       if (!isJsonValue(value)) throw new SubappPackageError("storage value 必须是 JSON 值。")
       storage.setKv({ installationId: installation.installationId }, "installation", key, value)
@@ -250,6 +269,45 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       throw error
     }
   }
+}
+
+const readWorkspaceFile = async (target: string, signal?: AbortSignal): Promise<string> => {
+  signal?.throwIfAborted()
+  const before = await lstat(target)
+  if (!before.isFile()) throw new SubappPackageError("工作区读取只支持普通文件。")
+  const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const opened = await file.stat()
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) throw new SubappPackageError("工作区文件在读取时发生变化。")
+    if (opened.size > maxWorkspaceFileBytes) throw new SubappPackageError("工作区文件超过 1 MiB 限制。")
+    const contents = Buffer.alloc(Math.min(opened.size + 1, maxWorkspaceFileBytes + 1))
+    let offset = 0
+    while (offset < contents.length) {
+      signal?.throwIfAborted()
+      const { bytesRead } = await file.read(contents, offset, contents.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    signal?.throwIfAborted()
+    if (offset > maxWorkspaceFileBytes) throw new SubappPackageError("工作区文件超过 1 MiB 限制。")
+    const after = await file.stat()
+    if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || offset !== opened.size)
+      throw new SubappPackageError("工作区文件在读取时发生变化。")
+    return contents.toString("utf8", 0, offset)
+  } finally { await file.close() }
+}
+
+const listWorkspaceDirectory = async (target: string, signal?: AbortSignal): Promise<string[]> => {
+  signal?.throwIfAborted()
+  const directory = await opendir(target)
+  const entries: string[] = []
+  for await (const entry of directory) {
+    signal?.throwIfAborted()
+    if (entries.length >= maxWorkspaceEntries) throw new SubappPackageError("工作区目录超过 5000 项限制。")
+    entries.push(entry.name)
+  }
+  signal?.throwIfAborted()
+  return entries
 }
 
 const jobStatus = (job: SubappJob): SubappJobStatus => ({

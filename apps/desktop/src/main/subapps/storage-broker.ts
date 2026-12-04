@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordMutation, SubappRecordQuery } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordFilter, SubappRecordMutation, SubappRecordQuery } from "@pi/shared-types"
 
 import { isServiceJson } from "./service-schema.ts"
 
@@ -155,6 +155,13 @@ export class StorageBroker {
     this.#database.prepare("INSERT OR REPLACE INTO kv (scope, key, value) VALUES (?, ?, ?)").run(namespace, key, encoded)
   }
 
+  deleteKv(context: StorageContext, scope: StorageScope, key: string): boolean {
+    const namespace = this.#namespace(context, scope)
+    assertKey(key)
+    if (scope === "ephemeral") return this.#ephemeralKv.get(namespace)?.delete(key) ?? false
+    return Number(this.#database.prepare("DELETE FROM kv WHERE scope = ? AND key = ?").run(namespace, key).changes) > 0
+  }
+
   getRecord(context: StorageContext, scope: StorageScope, collection: string, key: string): { key: string; value: JsonValue } | undefined {
     const namespace = this.#namespace(context, scope)
     assertKey(collection)
@@ -274,12 +281,18 @@ export class StorageBroker {
       if (after !== undefined) { conditions.push("key > ?"); parameters.push(after) }
       if (filters.length > 0) conditions.push("json_type(value) = 'object'")
       for (const filter of filters) {
-        const value = filter.equals
-        const type = value === null ? "null" : typeof value === "boolean" ? (value ? "true" : "false") : typeof value === "string" ? "text" : "number"
-        const comparison = type === "number" ? "item.type IN ('integer', 'real') AND item.value = ?" : type === "text" ? "item.type = 'text' AND item.value = ?" : `item.type = '${type}'`
-        conditions.push(`EXISTS (SELECT 1 FROM json_each(records.value) AS item WHERE item.key = ? AND ${comparison})`)
         parameters.push(filter.field)
-        if (typeof value === "string" || typeof value === "number") parameters.push(value)
+        if ("equals" in filter) {
+          const value = filter.equals
+          const type = value === null ? "null" : typeof value === "boolean" ? (value ? "true" : "false") : typeof value === "string" ? "text" : "number"
+          const comparison = type === "number" ? "item.type IN ('integer', 'real') AND item.value = ?" : type === "text" ? "item.type = 'text' AND item.value = ?" : `item.type = '${type}'`
+          conditions.push(`EXISTS (SELECT 1 FROM json_each(records.value) AS item WHERE item.key = ? AND ${comparison})`)
+          if (typeof value === "string" || typeof value === "number") parameters.push(value)
+        } else {
+          const { operator, value } = numericRange(filter)
+          conditions.push(`EXISTS (SELECT 1 FROM json_each(records.value) AS item WHERE item.key = ? AND item.type IN ('integer', 'real') AND item.value ${operator} ?)`)
+          parameters.push(value)
+        }
       }
       rows = this.#database.prepare(`SELECT key, value FROM records WHERE ${conditions.join(" AND ")} ORDER BY key LIMIT ?`)
         .all(...parameters, limit + 1) as unknown as ReadonlyArray<{ key: string; value: string }>
@@ -467,13 +480,19 @@ const parseRecordQuery = (input: unknown): SubappRecordQuery => {
   if (filters !== undefined) {
     if (!Array.isArray(filters) || filters.length > 8) throw new StorageDeniedError("Records 查询最多支持 8 个过滤条件。")
     for (const filter of filters) {
-      if (typeof filter !== "object" || filter === null || Array.isArray(filter) || Object.keys(filter).some(key => key !== "field" && key !== "equals") || !Object.hasOwn(filter, "equals")) throw new StorageDeniedError("Records 查询过滤条件无效。")
-      const { field, equals } = filter as Record<string, unknown>
+      if (typeof filter !== "object" || filter === null || Array.isArray(filter)) throw new StorageDeniedError("Records 查询过滤条件无效。")
+      const keys = Object.keys(filter)
+      const operators = keys.filter(key => key !== "field")
+      if (!Object.hasOwn(filter, "field") || keys.length !== 2 || operators.length !== 1 || !["equals", "gt", "gte", "lt", "lte"].includes(operators[0]!)) throw new StorageDeniedError("Records 查询过滤条件无效。")
+      const { field } = filter as Record<string, unknown>
+      const operator = operators[0]!
+      const operand = (filter as Record<string, unknown>)[operator]
       if (typeof field !== "string") throw new StorageDeniedError("Records 查询字段无效。")
       assertKey(field)
       if (Buffer.from(field, "utf8").toString("utf8") !== field) throw new StorageDeniedError("Records 查询字段无效。")
-      if (equals !== null && typeof equals !== "string" && typeof equals !== "boolean" && (typeof equals !== "number" || !Number.isFinite(equals))) throw new StorageDeniedError("Records 查询仅支持标量等值条件。")
-      if (typeof equals === "string" && (Buffer.byteLength(equals, "utf8") > 4096 || Buffer.from(equals, "utf8").toString("utf8") !== equals)) throw new StorageDeniedError("Records 查询字符串无效或过长。")
+      if (operator !== "equals" && (typeof operand !== "number" || !Number.isFinite(operand))) throw new StorageDeniedError("Records 查询范围值必须是有限数字。")
+      if (operator === "equals" && operand !== null && typeof operand !== "string" && typeof operand !== "boolean" && (typeof operand !== "number" || !Number.isFinite(operand))) throw new StorageDeniedError("Records 查询仅支持标量等值条件。")
+      if (typeof operand === "string" && (Buffer.byteLength(operand, "utf8") > 4096 || Buffer.from(operand, "utf8").toString("utf8") !== operand)) throw new StorageDeniedError("Records 查询字符串无效或过长。")
     }
   }
   return input as SubappRecordQuery
@@ -482,5 +501,22 @@ const parseRecordQuery = (input: unknown): SubappRecordQuery => {
 const matchesRecordFilters = (value: JsonValue, filters: NonNullable<SubappRecordQuery["filters"]>): boolean => {
   if (filters.length === 0) return true
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false
-  return filters.every(filter => Object.hasOwn(value, filter.field) && value[filter.field] === filter.equals)
+  return filters.every(filter => {
+    if (!Object.hasOwn(value, filter.field)) return false
+    const item = value[filter.field]
+    if ("equals" in filter) return item === filter.equals
+    if (typeof item !== "number") return false
+    const range = numericRange(filter)
+    if (range.operator === ">") return item > range.value
+    if (range.operator === ">=") return item >= range.value
+    if (range.operator === "<") return item < range.value
+    return item <= range.value
+  })
+}
+
+const numericRange = (filter: Exclude<SubappRecordFilter, { equals: unknown }>): { operator: ">" | ">=" | "<" | "<="; value: number } => {
+  if ("gt" in filter) return { operator: ">", value: filter.gt }
+  if ("gte" in filter) return { operator: ">=", value: filter.gte }
+  if ("lt" in filter) return { operator: "<", value: filter.lt }
+  return { operator: "<=", value: filter.lte }
 }

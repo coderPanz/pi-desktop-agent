@@ -13,6 +13,8 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
   const [uninstallingId, setUninstallingId] = useState<string>()
   const [diagnostics, setDiagnostics] = useState<readonly SubappDiagnosticEvent[]>()
   const [jobs, setJobs] = useState<readonly SubappJobSummary[]>()
+  const [clearingJobsId, setClearingJobsId] = useState<string>()
+  const [jobNotice, setJobNotice] = useState<string>()
   const [canRotateSigning, setCanRotateSigning] = useState(false)
   const [rotatingSigning, setRotatingSigning] = useState(false)
   const [signingNotice, setSigningNotice] = useState<string>()
@@ -131,6 +133,17 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     if (!window.confirm("取消该后台任务？")) return
     void window.pi?.subapps.cancelJob(id).then(loadJobs).catch(error => onError(error instanceof Error ? error.message : "无法取消子应用 Job。"))
   }
+  const clearCompletedJobs = (id: string): void => {
+    const bridge = window.pi?.subapps
+    if (bridge === undefined || clearingJobsId !== undefined || !window.confirm("删除该应用已结束的任务记录？")) return
+    setClearingJobsId(id)
+    setJobNotice(undefined)
+    void bridge.clearCompletedJobs(id).then(count => {
+      setJobNotice(`已删除 ${count} 条任务记录；如仍有历史记录，可再次清理。`)
+      loadJobs()
+    }).catch(error => onError(error instanceof Error ? error.message : "无法清理子应用 Job。"))
+      .finally(() => setClearingJobsId(undefined))
+  }
   const rotateSigning = (): void => {
     const bridge = window.pi?.subapps
     if (bridge === undefined || rotatingSigning) return
@@ -150,5 +163,5 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     setInstallCandidateId(null)
   }
 
-  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, installCandidateId, canRotateSigning, rotatingSigning, signingNotice, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, closeInstallDialog, rotateSigning }
+  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, clearingJobsId, jobNotice, installCandidateId, canRotateSigning, rotatingSigning, signingNotice, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, clearCompletedJobs, closeInstallDialog, rotateSigning }
 }

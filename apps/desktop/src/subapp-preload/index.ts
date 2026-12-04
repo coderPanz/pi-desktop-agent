@@ -90,7 +90,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.records", "storage.records.get", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.list", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.kv.delete", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.list", "jobs.delete", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -98,6 +98,7 @@ const api = Object.freeze({
   storage: Object.freeze({
     get: async (key: string): Promise<unknown> => await invoke("storage.kv.get", { key }),
     set: async (key: string, value: unknown): Promise<void> => await invoke("storage.kv.set", { key, value }),
+    delete: async (key: string): Promise<boolean> => await invoke("storage.kv.delete", { key }),
     records: Object.freeze({
       get: async (collection: string, key: string): Promise<{ key: string; value: unknown } | undefined> => await invoke("storage.records.get", { collection, key }),
       put: async (collection: string, key: string, value: unknown): Promise<void> => await invoke("storage.records.put", { collection, key, value }),
@@ -131,6 +132,7 @@ const api = Object.freeze({
     get: async (jobId: string): Promise<SubappJobStatus> => await invoke("jobs.get", { jobId }),
     list: async (): Promise<readonly SubappJobStatus[]> => await invoke("jobs.list", {}),
     cancel: async (jobId: string): Promise<void> => await invoke("jobs.cancel", { jobId }),
+    delete: async (jobId: string): Promise<void> => await invoke("jobs.delete", { jobId }),
   }),
   service: Object.freeze({
     handle: (name: string, handler: ServiceHandler): void => {

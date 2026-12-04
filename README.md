@@ -179,21 +179,31 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 `subapps/task-board/` 展示了 UI 调用 Service 并使用托管 records 保存数据：在 manifest 中声明方法、输入输出 Schema 和所需能力，UI 使用 `piSubapp.service.call` 调用，Service 使用 `piSubapp.service.handle` 注册。每次调用使用独立 Service 环境，跨调用状态应保存在获授权的存储中。调用可用 `timeoutMs` 或 `AbortSignal` 取消；失败时可读取错误的 `code`。
 
+Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` profile 在同时获得 `workspace.read` 授权时可使用 `read_workspace` 工具读取获授权目录中的文本文件，单次工具输出最多 64 KiB。经 UI–Service RPC 调用时，方法还须声明这两项能力。文件内容会进入该会话和模型上下文；会话历史不会随撤权自动删除。目前尚未接入工作区写入、命令或网络的 AI 工具代理。
+
 隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
 
 任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 批量写入同时保存任务与标签关系；编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。旧的无标签 `create_task` 和 `list_tasks` 接口及其数据格式仍可使用；缺少对应能力的旧宿主会禁用标签、分页或编辑功能，带标签的 Service 请求不会退化为非原子写入。示例自行维护标签关系，平台目前不提供关系约束。
 
 示例使用 `formatVersion: 2`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。旧的 `formatVersion: 1` 保留界面写入行为，旧 Host 会拒绝 v2 包。将 v2 升级为 v1 会扩大界面写入范围，必须在审核中确认。
 
-本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例的后台任务；通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
+本地 UI 获得 `jobs.manage` 授权后，可以使用 `piSubapp.jobs.enqueue(input)`、`get(jobId)` 和 `cancel(jobId)` 提交、查看和取消本安装实例由应用提交的后台任务；宿主提交的任务不能通过应用 SDK 查询或取消，需由宿主管理。通过 `supports("jobs.manage")` 检查宿主支持。Service 用 `jobs.handle` 注册处理函数，输入限 64 KiB 的 JSON 对象。任务仅在桌面宿主运行时执行，重启恢复采用至少一次语义，处理函数须使用稳定的 Job ID 或其他方式保证副作用幂等。撤销 `jobs.manage` 后，已排队的应用任务不会派发，运行中的任务会取消；宿主手动提交的任务不受该能力控制。Service 不能调用任务管理接口。
 
 一次性定时任务可用 `supports("jobs.schedule")` 检查，并通过 `piSubapp.jobs.schedule(input, scheduledAt)` 提交：时间为未来一年内的 Unix 毫秒，返回的 Job ID 可用于查询和取消。任务在到期且宿主及应用运行、授权有效时进入执行；宿主关闭或应用停用期间不会运行，恢复后已到期的任务会补跑。时间受系统时钟、宿主负载和队列限制影响，不保证精确触发；任务恢复与重试仍是至少一次语义，业务副作用需要幂等。定时任务与普通任务共享队列配额。任务清单示例可以设置延后统计秒数；周期性调度和事件触发尚未实现。
 
 本地 UI 获得 `jobs.manage` 授权后，可使用 `supports("jobs.list")` 检查并通过 `piSubapp.jobs.list()` 查找本安装实例由应用提交的任务，重开页面后可继续查看和取消。最多返回 50 条，排队及运行中任务优先，其余按更新时间倒序；不返回任务输入或宿主提交的任务。任务清单示例在后台任务变化时显示状态，兼容缺少列表接口的旧宿主。
 
+每个安装实例最多保留 1000 条应用提交的任务记录；达到上限后需清理已结束的记录才能继续提交。支持 `jobs.delete` 的宿主允许本地 UI 使用 `piSubapp.jobs.delete(jobId)` 删除本实例已完成、失败或取消的应用任务记录；运行中或排队的任务须先结束。用户也可在应用工坊按安装实例清理已结束的应用任务，每次最多 500 条。该限制不包含宿主提交的任务，也不是磁盘总量限制。任务清单示例提供删除记录按钮，并兼容不支持该接口的旧宿主。
+
+获授权的应用可通过 `supports("storage.kv.delete")` 检查并使用 `piSubapp.storage.delete(key)` 删除本安装实例的 KV 数据；删除已有键返回 `true`，键不存在返回 `false`，删除后释放相应的逻辑配额。v2 应用只有 Service 可删除，v1 应用的 UI 保留写入权限。删除不保证从数据库文件或备份中物理擦除。
+
+每个安装实例通过 Network Broker 同时最多发起 8 个请求，UI、Service 和后台任务共享此上限；超限请求会立即失败，不会排队。请求完成、失败或取消后释放名额；这不是带宽、总请求次数或全局连接数限制。
+
 托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
 
 可通过 `supports("storage.records.query")` 检查查询支持，并使用 `piSubapp.storage.records.query(collection, { limit, after, filters })` 分页读取。`limit` 默认为 50，范围为 1–100；`filters` 最多 8 条，格式为 `{ field, equals }`，按顶层字段的字符串、数字、布尔值或 null 等值匹配，多个条件同时成立。返回的 `nextCursor` 可作为下一页的 `after`，按记录键升序读取；分页不是快照，期间数据变化可能影响后续结果。当前过滤需扫描集合，不支持索引和复杂条件；原有 `list` 行为不变。
+
+支持 `storage.records.query.numeric-range` 的宿主还可使用 `{ field, gt }`、`{ field, gte }`、`{ field, lt }` 或 `{ field, lte }` 按顶层数字字段过滤。每条条件仅能指定一个运算符，组合多个条件可表达区间；非数字字段不会匹配，结果仍按记录键分页。
 
 可通过 `supports("storage.records.batch")` 检查原子批量写入支持；`piSubapp.storage.records.batch(operations)` 接受 1–100 个 `{ type: "put", collection, key, value }` 或 `{ type: "delete", collection, key }` 操作，整个请求限 64 KiB JSON。操作依次执行并检查配额，失败时回滚整批；若回滚本身失败，Broker 会停止并提示提交状态需要检查。删除不存在的记录是无操作。只支持当前安装实例的 records，不包含读取、KV、Blob 或外部副作用。v2 应用仅 Service 可调用，v1 应用的 UI 保留写入权限。
 
@@ -330,7 +340,8 @@ CLI 会主动结束等待并以失败码退出。重启是重新打开存储，�
   禁止命令联网不等于杜绝信息外传。临时目录（包括较宽的 `/private/var/folders` 例外）仍可写，
   但本应用 `pi-sandbox-*` 策略目录不可被命令改写；工作区内破坏仍需审批、版本控制和备份。
 - SubApp 新包使用带文件边界的内容摘要。旧版已签名包因摘要不能唯一绑定文件布局而拒绝启动；需重新构建并安装新版本，应用数据不会自动删除。开发环境仍可读取未签名的旧包。
-- SubApp 构建只支持 macOS Seatbelt：源码快照和编译分别限制可读路径、网络、子进程和写入目录，文件元数据仍可被读取；不支持的系统会拒绝构建。源码链接和并发变更会被拒绝，但同一系统用户对文件的并发操作不能视为已完全隔离。
+- SubApp 构建只支持 macOS Seatbelt：源码快照和编译分别限制可读路径、网络、子进程和写入目录，白名单路径及其祖先目录的元数据仍可被读取；不支持的系统会拒绝构建。构建桌面应用需要 macOS 命令行开发工具，以编译随应用分发的源码快照程序；快照程序缺失时 SubApp 构建会失败关闭。源码链接和并发变更会被拒绝，但同一系统用户对文件的并发操作不能视为已完全隔离。
+- 外部页面必须获 `external.embed` 授权；普通 origin 和登录重定向 scope 须分别匹配 manifest 的 `embedOrigins` 和 `embedRedirectOrigins`。旧包若将两类 scope 写反或重复声明，将无法验证或启动，需要修正声明并重新构建安装。
 - 内联编辑的手动保存阈值是 **512KB**：再大就只能 `⌘S`，此时没有自动保存兜底，忘记按会丢改动；
   应用内编辑上限 2MB，超过请用系统程序打开。
 - 撤销只保留最近 **10 轮**基线；更早的轮次已被丢弃，不能回滚到那时；非 git 工作区不可用。

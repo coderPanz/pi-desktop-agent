@@ -367,6 +367,8 @@ export function App() {
             <SubappWorkshop
               installations={subapps.installations}
               jobs={subapps.jobs}
+              clearingJobsId={subapps.clearingJobsId}
+              jobNotice={subapps.jobNotice}
               diagnostics={subapps.diagnostics}
               canRotateSigning={subapps.canRotateSigning}
               rotatingSigning={subapps.rotatingSigning}
@@ -380,6 +382,7 @@ export function App() {
               onToggleInstallation={subapps.toggleApp}
               onRevokeCapability={subapps.revokeCapability}
               onCancelJob={subapps.cancelJob}
+              onClearCompletedJobs={subapps.clearCompletedJobs}
               onRotateSigning={subapps.rotateSigning}
             />
           ) : <>

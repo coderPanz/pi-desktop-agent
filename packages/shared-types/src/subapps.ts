@@ -158,7 +158,7 @@ export interface SubappJobSummary {
   error?: { code: string }
 }
 
-/** 子应用仅能读取自身任务的状态，不返回任务输入或其他安装实例的标识。 */
+/** 子应用仅能读取本安装实例由应用提交的任务状态，不返回任务输入或其他安装实例的标识。 */
 export interface SubappJobStatus {
   jobId: string
   state: SubappJobState
@@ -188,7 +188,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.get" | "jobs.list" | "jobs.cancel"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }
@@ -200,10 +200,17 @@ export type SubappRecordCondition =
 
 export type SubappConditionalBatchResult = { ok: true } | { ok: false; conflictIndex: number }
 
+export type SubappRecordFilter =
+  | { field: string; equals: string | number | boolean | null }
+  | { field: string; gt: number }
+  | { field: string; gte: number }
+  | { field: string; lt: number }
+  | { field: string; lte: number }
+
 export interface SubappRecordQuery {
   limit?: number
   after?: string
-  filters?: readonly { field: string; equals: string | number | boolean | null }[]
+  filters?: readonly SubappRecordFilter[]
 }
 
 export interface SubappRecordPage {

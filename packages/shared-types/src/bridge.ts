@@ -57,6 +57,7 @@ export type SubappHostBridge = {
   readonly listDiagnostics: (kind: SubappDiagnosticKind, installationId?: string) => Promise<readonly SubappDiagnosticEvent[]>
   readonly listJobs: (installationId?: string) => Promise<readonly SubappJobSummary[]>
   readonly cancelJob: (jobId: string) => Promise<void>
+  readonly clearCompletedJobs: (installationId: string) => Promise<number>
   /** 仅 Host authoring tool 推送安装候选；主窗口无法自行伪造 trusted candidate。 */
   readonly onInstallCandidate: (listener: (candidateId: string) => void) => () => void
   readonly onUiClosed: (listener: (installationId: string) => void) => () => void
