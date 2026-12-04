@@ -4,6 +4,7 @@ import path from "node:path"
 import { defineExtension, defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable"
 import { Type } from "typebox"
 import type { SubappPlatform } from "./platform.ts"
+import { SubappPackageError } from "./package-store.ts"
 
 const schema = Type.Object({
   sourceDirectory: Type.String({ description: "Subapp 源码目录，相对当前 workspace，且必须位于 subapps/ 下。须包含 manifest.json；本地界面需要 ui/index.html，声明工具需要 service/index.ts。" }),
@@ -31,13 +32,17 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
     replay: "unsafe",
     async execute(args) {
       const source = resolveSource(input.workspaceRoot, args.sourceDirectory)
-      const sourceBoundary = await assertSourceBoundary(input.workspaceRoot, source)
+      const sourceBoundary = await assertSourceBoundary(input.workspaceRoot, source).catch(error => {
+        if (error instanceof SubappPackageError) throw error
+        throw new SubappPackageError("无法读取 Subapp 源码目录，请检查路径和权限。")
+      })
       try {
         const candidate = await input.platform.buildInstallCandidate({ source, sourceBoundary, trustedSenderId: input.trustedSenderId() })
         input.onCandidate(candidate.candidateId)
         return { output: [{ type: "text" as const, text: `已生成 Subapp 安装候选：${candidate.candidateId}\n主窗口已打开安装确认；安装前仍需由用户审核名称、权限和发布者状态。` }], details: { candidateId: candidate.candidateId, packageHash: candidate.packageHash, name: candidate.manifest?.name } }
       } catch (error) {
-        return { isError: true, output: [{ type: "text" as const, text: `Subapp 构建失败：${error instanceof Error ? error.message : String(error)}` }] }
+        const message = error instanceof SubappPackageError ? error.message : "无法读取源码或完成构建，请检查源码路径及本机构建环境。"
+        return { isError: true, output: [{ type: "text" as const, text: `Subapp 构建失败：${message}` }] }
       }
     },
   }), defineTool({
@@ -60,7 +65,7 @@ const resolveSource = (workspaceRoot: string, requested: string): string => {
   const root = path.resolve(workspaceRoot)
   const source = path.resolve(root, requested)
   const relative = path.relative(root, source)
-  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !relative.startsWith(`subapps${path.sep}`)) throw new Error("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
+  if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !relative.startsWith(`subapps${path.sep}`)) throw new SubappPackageError("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
   return source
 }
 
@@ -72,10 +77,10 @@ const assertSourceBoundary = async (workspaceRoot: string, source: string): Prom
   for (const part of parts) {
     current = path.join(current, part)
     const entry = await lstat(current)
-    if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error("Subapp 源码路径只能包含普通目录，不能使用符号链接。")
+    if (entry.isSymbolicLink() || !entry.isDirectory()) throw new SubappPackageError("Subapp 源码路径只能包含普通目录，不能使用符号链接。")
   }
   const allowed = path.join(workspace, "subapps")
   const actual = await realpath(source)
-  if (!actual.startsWith(`${allowed}${path.sep}`)) throw new Error("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
+  if (!actual.startsWith(`${allowed}${path.sep}`)) throw new SubappPackageError("Subapp 源码必须位于当前 workspace 的 subapps/ 目录。")
   return allowed
 }

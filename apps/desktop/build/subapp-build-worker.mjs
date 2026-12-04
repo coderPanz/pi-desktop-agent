@@ -61,7 +61,7 @@ if (mode === "snapshot") {
   if (uiEntry?.isFile() !== true && uiMode !== "external-ui") throw new Error("本地应用源码必须包含 ui/index.html")
   if (serviceEntry?.isFile() !== true && (await stat(path.join(source, "service", "index.js")).catch(() => undefined))?.isFile() === true)
     throw new Error("Service 源码须使用 service/index.ts；service/index.js 是构建产物")
-  if (serviceEntry?.isFile() !== true && serviceMode === "service-required") throw new Error("声明工具的应用必须包含 service/index.ts")
+  if (serviceEntry?.isFile() !== true && serviceMode === "service-required") throw new Error("声明工具、Service 方法或后台任务的应用必须包含 service/index.ts")
   await mkdir(path.join(target, "ui"), { recursive: true })
   await mkdir(path.join(target, "service"), { recursive: true })
   if (uiEntry?.isFile() === true) await cp(ui, path.join(target, "ui"), { recursive: true, dereference: false })

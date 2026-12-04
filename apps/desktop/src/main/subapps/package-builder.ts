@@ -10,6 +10,20 @@ import type { SubappPackageTrustStore } from "./package-trust.ts"
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 const buildTimeoutMs = 60_000
+const workerErrors = [
+  "Subapp 源码目录不能是符号链接。",
+  "Subapp 源码目录在构建时发生变化。",
+  "Subapp 源码文件数量超过上限。",
+  "Subapp 源码不允许符号链接。",
+  "Subapp 源码路径越过源码目录。",
+  "Subapp 源码不允许硬链接。",
+  "Subapp 源码在构建时发生变化。",
+  "Subapp 源码超过大小上限。",
+  "Subapp 源码包含不支持的文件类型。",
+  "本地应用源码必须包含 ui/index.html",
+  "Service 源码须使用 service/index.ts；service/index.js 是构建产物",
+  "声明工具、Service 方法或后台任务的应用必须包含 service/index.ts",
+] as const
 
 // file-read-metadata is needed for module resolution; file contents and directory listings
 // remain restricted to the system runtime, pinned toolchain and this build's inputs.
@@ -69,7 +83,9 @@ export class SubappPackageBuilder {
       let snapshotManifest: SubappPackageManifest | undefined
       if (manifestStat !== undefined) {
         if (!manifestStat.isFile() || manifestStat.size > 64 * 1024) throw new SubappPackageError("Subapp manifest 无效。")
-        snapshotManifest = JSON.parse(await readFile(manifestFile, "utf8")) as SubappPackageManifest
+        const content = await readFile(manifestFile, "utf8")
+        try { snapshotManifest = JSON.parse(content) as SubappPackageManifest }
+        catch { throw new SubappPackageError("Subapp manifest.json 不是有效的 JSON。") }
       }
       if (manifest !== undefined && snapshotManifest !== undefined && JSON.stringify(snapshotManifest) !== JSON.stringify(manifest))
         throw new SubappPackageError("Subapp manifest 在构建期间发生变化，请重试。")
@@ -120,8 +136,27 @@ export class SubappPackageBuilder {
       child.stderr.on("data", chunk => { stderr = `${stderr}${String(chunk)}`.slice(-8_192) })
       child.once("error", error => { clearTimeout(timer); reject(error) })
       child.once("close", code => { clearTimeout(timer); resolve({ code, stderr, timedOut }) })
-    })
+    }).catch(() => { throw new SubappPackageError("无法启动隔离构建 worker，请检查本机构建环境。") })
     if (result.timedOut) throw new SubappPackageError("隔离构建超过时间上限。")
-    if (result.code !== 0) throw new SubappPackageError(`隔离构建 worker 失败：${result.stderr || `exit ${result.code ?? "unknown"}`}`)
+    if (result.code !== 0) throw new SubappPackageError(formatWorkerFailure(result.stderr))
   }
+}
+
+/** stderr 可能包含绝对路径、源码和编译器回显的敏感值，不能原样返回 Agent。 */
+const formatWorkerFailure = (stderr: string): string => {
+  const lines = stderr.split(/\r?\n/)
+  const known = workerErrors.find(message => lines.some(line => line.trim() === `Error: ${message}`))
+  if (known !== undefined) return `隔离构建失败：${known}`
+  const locations = new Set<string>()
+  for (const line of lines) {
+    const match = /^[ \t]*input\/([^\r\n:]+):(\d{1,7}):(\d{1,7}):/.exec(line)
+    if (match === null) continue
+    const filename = match[1]!
+    if (filename.length > 240 || [...filename].some(char => char === "\\" || char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || filename.split("/").some(part => part === "" || part === "." || part === "..")) continue
+    locations.add(`${filename}:${match[2]}:${Number(match[3]) + 1}`)
+    if (locations.size >= 5) break
+  }
+  return locations.size === 0
+    ? "隔离构建失败，请检查源码和本机构建环境。"
+    : `隔离构建失败，请检查源码位置：${[...locations].join("、")}。`
 }
