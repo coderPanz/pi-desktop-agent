@@ -90,20 +90,35 @@ export class SubappRuntimeManager {
     this.#onStopped?.(installationId)
   }
 
-  async showUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }): Promise<void> {
+  async showUi(installationId: string, bounds: { x: number; y: number; width: number; height: number }, canRestart?: () => boolean): Promise<void> {
     const runtime = this.#active.get(installationId)
     if (runtime === undefined) throw new SubappPackageError("Subapp Runtime 未运行。")
     if (runtime.setUiVisible === undefined) throw new SubappPackageError("当前 Runtime 不支持 UI View。")
     try {
       await runtime.setUiVisible(true, bounds)
-    } catch {
-      // WebContentsView 可能已被 Chromium 销毁；旧 handle 不能继续复用，完整重建后重试一次。
+    } catch (error) {
+      // WebContentsView 可能已被 Chromium 销毁；仅在旧 Runtime 仍有效且 Service 未崩溃时重建。
+      if (this.#active.get(installationId) !== runtime || canRestart?.() === false) throw error
       this.#active.delete(installationId)
-      await runtime.stop().catch(() => {})
-      const installation = await this.#installations.get(installationId)
-      if (installation === undefined) throw new SubappPackageError("installation 不存在。")
-      if (installation.state === "ready") await this.#installations.transition(installationId, "disabled")
-      await this.start(installationId)
+      try {
+        await runtime.stop().catch(() => {})
+        const installation = await this.#installations.get(installationId)
+        if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+        if (installation.state === "ready") await this.#installations.transition(installationId, "disabled")
+        await this.start(installationId)
+      }
+      catch (restartError) {
+        // 退出重建时，即使 installation 状态写入失败，调度器也不能继续把该 Runtime 当作可用。
+        this.#status.set(installationId, {
+          installationId, ui: "failed", service: "failed", updatedAt: Date.now(),
+          error: { code: "runtime_start_failed", message: restartError instanceof Error ? restartError.message : String(restartError) },
+        })
+        const installation = await this.#installations.get(installationId).catch(() => undefined)
+        if (installation !== undefined && installation.state !== "failed" && installation.state !== "removing")
+          await this.#installations.transition(installationId, "failed").catch(() => {})
+        this.#onStopped?.(installationId)
+        throw restartError
+      }
       const restarted = this.#active.get(installationId)
       if (restarted?.setUiVisible === undefined) throw new SubappPackageError("重建后 Runtime 不支持 UI View。")
       await restarted.setUiVisible(true, bounds)

@@ -179,6 +179,8 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 `subapps/task-board/` 展示了 UI 调用 Service 并使用托管 records 保存数据：在 manifest 中声明方法、输入输出 Schema 和所需能力，UI 使用 `piSubapp.service.call` 调用，Service 使用 `piSubapp.service.handle` 注册。每次调用使用独立 Service 环境，跨调用状态应保存在获授权的存储中。调用可用 `timeoutMs` 或 `AbortSignal` 取消；失败时可读取错误的 `code`。
 
+隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
+
 任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 批量写入同时保存任务与标签关系；编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。旧的无标签 `create_task` 和 `list_tasks` 接口及其数据格式仍可使用；缺少对应能力的旧宿主会禁用标签、分页或编辑功能，带标签的 Service 请求不会退化为非原子写入。示例自行维护标签关系，平台目前不提供关系约束。
 
 示例使用 `formatVersion: 2`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。旧的 `formatVersion: 1` 保留界面写入行为，旧 Host 会拒绝 v2 包。将 v2 升级为 v1 会扩大界面写入范围，必须在审核中确认。

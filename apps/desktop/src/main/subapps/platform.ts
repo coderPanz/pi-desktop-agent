@@ -146,6 +146,13 @@ export class SubappPlatform {
           if (!runtimes.isCurrent(installationId, runtime) || self.#closing) return
           self.#crashedInstallations.add(installationId)
           jobs.pauseInstallation(installationId)
+          const wasVisible = self.#visibleInstallationId === installationId
+          try {
+            self.closeUi(installationId)
+            if (wasVisible && !self.#host.isDestroyed()) self.#host.webContents.send("pi:subapps:ui-closed", installationId)
+          } catch (error) {
+            console.error("[subapp] Service 崩溃后关闭界面失败", error)
+          }
           void self.#withInstallationOperation(installationId, async () => await runtimes.fail(installationId, message, runtime))
             .catch(error => console.error("[subapp] Service 崩溃处理失败", error))
         },
@@ -321,20 +328,21 @@ export class SubappPlatform {
   async openUi(installationId: string): Promise<void> {
     const generation = ++this.#uiGeneration
     this.#requestedInstallationId = installationId
-    const operation = this.#uiOperation.then(async () => {
+    // UI 恢复可能重建 Runtime，必须与停用、撤权和卸载串行，避免旧恢复重新启动已停用的应用。
+    const operation = this.#uiOperation.then(async () => await this.#withInstallationOperation(installationId, async () => {
       if (generation !== this.#uiGeneration) return
       const previous = this.#visibleInstallationId
       if (previous !== undefined && previous !== installationId) {
         this.runtimes.hideUi(previous)
         this.#visibleInstallationId = undefined
       }
-      await this.runtimes.showUi(installationId, subappWorkspaceBounds(this.#host, this.#sidebarCollapsed))
+      await this.runtimes.showUi(installationId, subappWorkspaceBounds(this.#host, this.#sidebarCollapsed), () => !this.#crashedInstallations.has(installationId))
       if (generation !== this.#uiGeneration) {
         this.runtimes.hideUi(installationId)
         return
       }
       this.#visibleInstallationId = installationId
-    })
+    }))
     this.#uiOperation = operation.catch(() => {})
     await operation
   }

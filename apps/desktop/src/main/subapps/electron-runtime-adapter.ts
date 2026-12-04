@@ -286,6 +286,9 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #externalUi: string | undefined
   readonly #allowedOrigins: ReadonlySet<string>
   #ui: WebContentsView | undefined
+  #uiVisible = false
+  #uiBounds: { x: number; y: number; width: number; height: number } | undefined
+  #uiRecovery: Promise<void> | undefined
   #service: WebContentsView | undefined
   #stopping = false
   #activeServiceCall: ActiveServiceCall | undefined
@@ -388,14 +391,22 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       serviceRestarters.set(view.webContents.id, async () => await this.#restartService(view))
     } else {
       const senderId = view.webContents.id
+      const cancelUiCall = (): void => {
+        if (this.#activeServiceCall?.senderId === senderId) this.#activeServiceCall.cancel("runtime_unavailable")
+      }
       uiServiceCancellers.set(senderId, callId => {
         const active = this.#activeServiceCall
         if (active?.senderId === senderId && active.callId === callId) active.cancel("cancelled")
       })
+      // WebContents 可在刷新或渲染进程崩溃后复用，但旧文档的调用不能继续占用新页面的调用槽。
+      view.webContents.on("did-start-navigation", details => {
+        if (details.isMainFrame && !details.isSameDocument) cancelUiCall()
+      })
+      view.webContents.on("render-process-gone", cancelUiCall)
       view.webContents.once("destroyed", () => {
         sdkSenders.delete(senderId)
         uiServiceCancellers.delete(senderId)
-        if (this.#activeServiceCall?.senderId === senderId) this.#activeServiceCall.cancel("runtime_unavailable")
+        cancelUiCall()
       })
     }
     // 顶层 externalUi 是浏览器页面，不是 iframe；只允许其声明 origin 的主框导航。
@@ -559,9 +570,39 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     }
   }
 
-  setUiVisible(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void {
+  setUiVisible(visible: boolean, bounds?: { x: number; y: number; width: number; height: number }): void | Promise<void> {
     try {
       if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) throw new SubappPackageError("Subapp UI Runtime 未运行。")
+      this.#uiVisible = visible
+      if (visible && bounds !== undefined) this.#uiBounds = bounds
+      if (this.#uiRecovery !== undefined) {
+        if (visible) return this.#uiRecovery
+        this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
+        this.#ui.webContents.setAudioMuted(true)
+        return
+      }
+      if (this.#ui.webContents.isCrashed()) {
+        if (!visible) {
+          this.#ui.setBounds({ x: 0, y: 0, width: 1, height: 1 })
+          this.#ui.webContents.setAudioMuted(true)
+          return
+        }
+        // 只恢复 UI；重新创建整个 Runtime 会中断独立的 Service 和后台任务。
+        const view = this.#ui
+        const previousUrl = view.webContents.getURL()
+        const origin = normalizedOrigin(previousUrl)
+        const url = this.#externalUi === undefined
+          ? `${scheme}://${this.#installation.installationId}/ui/index.html`
+          : origin !== undefined && this.#allowedOrigins.has(origin) ? previousUrl : this.#externalUi
+        const recovery = view.webContents.loadURL(url).then(async () => {
+          if (this.#stopping || this.#ui !== view || view.webContents.isDestroyed() || view.webContents.isCrashed()) throw new SubappPackageError("Subapp UI Runtime 恢复失败。")
+          this.#uiRecovery = undefined
+          await this.setUiVisible(this.#uiVisible, this.#uiBounds)
+          view.webContents.send("pi-subapp:theme", nativeTheme.shouldUseDarkColors ? "dark" : "light")
+        })
+        this.#uiRecovery = recovery
+        return recovery.finally(() => { if (this.#uiRecovery === recovery) this.#uiRecovery = undefined })
+      }
       this.#ui.setBounds(visible && bounds !== undefined ? bounds : { x: 0, y: 0, width: 1, height: 1 })
       this.#ui.webContents.setAudioMuted(!visible)
       this.#ui.webContents.send("pi-subapp:lifecycle", { type: visible ? "shown" : "hidden" })
@@ -574,6 +615,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
 
   async reloadUi(): Promise<void> {
     if (this.#ui === undefined || this.#ui.webContents.isDestroyed()) return
+    if (this.#ui.webContents.isCrashed()) {
+      await this.setUiVisible(this.#uiVisible, this.#ui.getBounds())
+      return
+    }
     this.#ui.webContents.reload()
   }
 
