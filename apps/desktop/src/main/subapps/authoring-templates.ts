@@ -12,32 +12,42 @@ export const createSubappTemplate = async (workspaceRoot: string, input: { packa
   if (input.starter === "task-board" && input.framework !== "web") throw new SubappPackageError("任务清单起点当前只支持 web；React 或 Vue 请使用基础模板。")
   // Load the bundled example before reserving the destination so a missing resource does not leave an empty project.
   const taskBoard = input.starter === "task-board" ? await loadTaskBoard(taskBoardRoot, input) : undefined
-  const workspace = await realpath(workspaceRoot)
-  const root = path.join(workspace, "subapps")
-  await mkdir(root, { recursive: true })
-  const info = await lstat(root)
-  if (!info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== root) throw new SubappPackageError("Subapp 模板目录不能使用符号链接。")
-  const source = path.join(root, input.packageId)
-  try { await mkdir(source) }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new SubappPackageError("Subapp 源码目录已存在，不能覆盖。")
-    throw error
-  }
   const manifest = taskBoard?.manifest ?? {
     formatVersion: 2, apiVersion: 1, packageId: input.packageId, packageVersion: "1.0.0", name: input.name.trim(), description: "使用 Subapp Service 的应用。",
     ui: { entry: "ui/index.html" },
     service: { entry: "service/index.js", methods: [{ name: "greet", allowedCallers: ["ui"], requiredCapabilities: [], inputSchema: { type: "object", properties: { name: { type: "string", maxLength: 80 } }, required: ["name"], additionalProperties: false }, outputSchema: { type: "object", properties: { message: { type: "string", maxLength: 100 } }, required: ["message"], additionalProperties: false } }] },
     capabilities: [],
   }
-  await mkdir(path.join(source, "ui"))
-  await mkdir(path.join(source, "service"))
-  if (input.framework !== "web") await mkdir(path.join(source, "ui", "src"))
-  await writeFile(path.join(source, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" })
-  await writeFile(path.join(source, "service", "index.ts"), taskBoard?.service ?? service, { flag: "wx" })
-  if (taskBoard === undefined) await writeFile(path.join(source, "ui", "style.css"), style, { flag: "wx" })
-  await writeFile(path.join(source, "ui", "index.html"), taskBoard?.html ?? (input.framework === "web" ? webHtml : frameworkHtml), { flag: "wx" })
-  if (input.framework !== "web") await writeFile(path.join(source, "ui", "src", input.framework === "react" ? "main.tsx" : "main.ts"), input.framework === "react" ? reactSource : vueSource, { flag: "wx" })
-  return path.join("subapps", input.packageId).split(path.sep).join("/")
+  const files: Record<string, string> = {
+    "manifest.json": `${JSON.stringify(manifest, null, 2)}\n`,
+    "service/index.ts": taskBoard?.service ?? service,
+    "ui/index.html": taskBoard?.html ?? (input.framework === "web" ? webHtml : frameworkHtml),
+  }
+  if (taskBoard === undefined) files["ui/style.css"] = style
+  if (input.framework !== "web") files[`ui/src/${input.framework === "react" ? "main.tsx" : "main.ts"}`] = input.framework === "react" ? reactSource : vueSource
+  return await writeNewSubappSource(workspaceRoot, input.packageId, files)
+}
+
+/** 只创建新项目；文件列表由宿主生成，禁止路径穿越和覆盖现有目录。 */
+export const writeNewSubappSource = async (workspaceRoot: string, packageId: string, files: Readonly<Record<string, string>>): Promise<string> => {
+  if (!/^[a-z][a-z0-9-]{0,63}$/.test(packageId) || Object.keys(files).length === 0 || Object.keys(files).some(name => !/^(?:manifest\.json|subapp\.spec\.json|ui\/(?:index\.html|style\.css|app\.js|src\/(?:main\.tsx|main\.ts))|service\/index\.ts)$/.test(name))) throw new SubappPackageError("Subapp 源码文件列表无效。")
+  const workspace = await realpath(workspaceRoot)
+  const root = path.join(workspace, "subapps")
+  await mkdir(root, { recursive: true })
+  const info = await lstat(root)
+  if (!info.isDirectory() || info.isSymbolicLink() || await realpath(root) !== root) throw new SubappPackageError("Subapp 模板目录不能使用符号链接。")
+  const source = path.join(root, packageId)
+  try { await mkdir(source) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new SubappPackageError("Subapp 源码目录已存在，不能覆盖。")
+    throw error
+  }
+  for (const [name, content] of Object.entries(files)) {
+    const target = path.join(source, name)
+    await mkdir(path.dirname(target), { recursive: true })
+    await writeFile(target, content, { flag: "wx" })
+  }
+  return path.join("subapps", packageId).split(path.sep).join("/")
 }
 
 const loadTaskBoard = async (root: string | undefined, input: { packageId: string; name: string }) => {

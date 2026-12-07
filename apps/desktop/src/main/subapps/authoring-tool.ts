@@ -7,6 +7,7 @@ import { Type } from "typebox"
 import type { SubappPlatform } from "./platform.ts"
 import { SubappPackageError } from "./package-store.ts"
 import { createSubappTemplate } from "./authoring-templates.ts"
+import { createDeclarativeSubapp } from "./authoring-declarative.ts"
 import { SubappBuildError } from "./package-builder.ts"
 
 const schema = Type.Object({
@@ -27,6 +28,18 @@ const templateSchema = Type.Object({
   framework: Type.Union([Type.Literal("web"), Type.Literal("react"), Type.Literal("vue")]),
   starter: Type.Optional(Type.Union([Type.Literal("basic"), Type.Literal("task-board")], { description: "默认 basic；仅需求涉及任务、托管记录和后台统计时选择 task-board，该起点只支持 web，并声明 storage.records 和 jobs.manage。" })),
 })
+
+const declarativeSchema = Type.Object({
+  packageId: Type.String({ pattern: "^[a-z][a-z0-9-]{0,63}$", description: "新的 packageId；源码目录必须尚不存在。" }),
+  name: Type.String({ minLength: 1, maxLength: 80, description: "应用名称。" }),
+  collection: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$", description: "本应用的记录集合名称。" }),
+  fields: Type.Array(Type.Object({
+    name: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$", description: "字段名，不能是 id 或保留名称。" }),
+    label: Type.String({ minLength: 1, maxLength: 80, description: "页面展示的字段名称。" }),
+    type: Type.Union([Type.Literal("text"), Type.Literal("number"), Type.Literal("boolean")]),
+    required: Type.Boolean(),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 8, description: "单个集合最多八个标量字段；文本最多 120 字符。" }),
+}, { additionalProperties: false })
 
 const diagnosticPathSchema = Type.Array(Type.Union([Type.String({ minLength: 1, maxLength: 128 }), Type.Integer({ minimum: 0, maximum: 10000 })]), { maxItems: 16 })
 const diagnosticBindingSchema = Type.Object({ from: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$" }), sourcePath: diagnosticPathSchema, targetPath: diagnosticPathSchema })
@@ -73,7 +86,7 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
     name: "subapp-authoring",
     sections: [{
       key: "subapp_creation_progress",
-      render: () => "当用户要求创建或修改 SubApp 时，先确定 subapps/ 下的源码目录并调用 report_subapp_progress 标记需求理解开始。新建应用可调用 create_subapp_template 创建 web、react 或 vue 模板，然后按需求修改 manifest、UI 和 Service。每个阶段开始、完成或失败时分别上报，phase 依次为 understanding、planning、building、verifying；同一任务始终使用相同的 sourceDirectory 和应用名称。使用 inspect_subapp 检查源码；本地 UI 还可使用 diagnose_subapp，依次执行 setupCases、uiSteps、jobInput 和 cases，前后 Service 用例合计最多四个。uiSteps 可填入、点击、断言元素或文本，启用后页面可在临时 Runtime 中调用 Service；最多八步、16 次页面 Service 调用，每步最多三秒。可选择 temporaryStorage 使用独立空存储，jobInput 和事务事件通过独立临时调度器运行，共享该临时数据；networkFixtures 和 aiFixtures 只返回显式模拟响应，不访问真实服务或模型。可用 saveAs 保存前一个成功用例的结果，并用 bindings 的 from、sourcePath、targetPath 将值填入已有输入路径；jobBindings 只能引用 setupCases。可用 expectedError 检查非法输入、未声明方法或执行失败，但 execution_failed 不能说明具体失败原因。根据结构化诊断修复，每类检查对每个源码目录最多三次失败，达到上限应停止修复并向用户报告。运行诊断没有真实授权、真实网络、模型或生产任务队列，跳过需要其他 capability 的用例，不能声称完整业务已验证。检查后调用 prepare_subapp_install；构建安装候选不代表已经安装。普通对话无需调用该工具。",
+      render: () => "当用户要求创建或修改 SubApp 时，先确定 subapps/ 下的源码目录并调用 report_subapp_progress 标记需求理解开始。单集合记录管理需求可将业务字段整理为 create_declarative_subapp 的声明，自动生成模型、CRUD Service 和 Web 页面；其余需求可调用 create_subapp_template 创建 web、react 或 vue 模板，然后按需求修改 manifest、UI 和 Service。声明生成仅是起点；复杂规则、关系、后台任务或升级迁移应按需求补充，不能宣称自动覆盖。每个阶段开始、完成或失败时分别上报，phase 依次为 understanding、planning、building、verifying；同一任务始终使用相同的 sourceDirectory 和应用名称。使用 inspect_subapp 检查源码；本地 UI 还可使用 diagnose_subapp，依次执行 setupCases、uiSteps、jobInput 和 cases，前后 Service 用例合计最多四个。uiSteps 可填入、点击、断言元素或文本，启用后页面可在临时 Runtime 中调用 Service；最多八步、16 次页面 Service 调用，每步最多三秒。可选择 temporaryStorage 使用独立空存储，jobInput 和事务事件通过独立临时调度器运行，共享该临时数据；networkFixtures 和 aiFixtures 只返回显式模拟响应，不访问真实服务或模型。可用 saveAs 保存前一个成功用例的结果，并用 bindings 的 from、sourcePath、targetPath 将值填入已有输入路径；jobBindings 只能引用 setupCases。可用 expectedError 检查非法输入、未声明方法或执行失败，但 execution_failed 不能说明具体失败原因。根据结构化诊断修复，每类检查对每个源码目录最多三次失败，达到上限应停止修复并向用户报告。运行诊断没有真实授权、真实网络、模型或生产任务队列，跳过需要其他 capability 的用例，不能声称完整业务已验证。检查后调用 prepare_subapp_install；构建安装候选不代表已经安装。普通对话无需调用该工具。",
     }, {
       key: "subapp_creation_runtime",
       render: () => [
@@ -84,6 +97,21 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
       ].join("\n"),
     }],
     tools: [defineTool({
+      name: "create_declarative_subapp",
+      description: "根据单集合字段声明生成新的 Web 记录管理应用源码、v3 模型和 CRUD Service；只创建新目录，不安装或授予权限。复杂业务需继续修改源码。",
+      parameters: declarativeSchema,
+      replay: "unsafe",
+      executionMode: "sequential",
+      async execute(args): Promise<ToolExecutionResult> {
+        try {
+          const sourceDirectory = await createDeclarativeSubapp(input.workspaceRoot, args)
+          return { output: [{ type: "text" as const, text: `已生成声明式记录应用源码：${sourceDirectory}。请检查业务规则并使用 inspect_subapp、diagnose_subapp；安装仍需用户确认。` }], details: { sourceDirectory, packageId: args.packageId, collection: args.collection, capabilities: ["storage.records"], runtimeVerified: false, installed: false } }
+        } catch (error) {
+          const message = error instanceof SubappPackageError ? error.message : "无法创建声明式应用，请检查工作区目录和权限；已有文件不会被覆盖。"
+          return { isError: true, output: [{ type: "text" as const, text: message }] }
+        }
+      },
+    }), defineTool({
       name: "create_subapp_template",
       description: "在工作区创建不覆盖已有源码的 Web、React 或 Vue 基础模板；可选择仅适用于 Web 的任务清单起点，包含记录模型和后台任务。不会安装应用。",
       parameters: templateSchema,
