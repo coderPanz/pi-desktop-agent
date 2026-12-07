@@ -1,4 +1,5 @@
 import { SubappResourceLedger } from "./resource-ledger.ts"
+import type { SubappJob } from "@pi/shared-types"
 
 export type SubappJobResource = "aiTokens" | "networkBytes" | "blobBytes"
 
@@ -66,6 +67,27 @@ export class SubappJobResourceGovernor {
     }
     const values = this.#job.get(jobId) ?? this.#completed.get(jobId)?.values
     return { aiTokens: values?.get("aiTokens") ?? 0, networkBytes: values?.get("networkBytes") ?? 0, blobBytes: values?.get("blobBytes") ?? 0 }
+  }
+
+  /** 启动恢复期间清除已结束或已进入下一周期的账本；活动周期必须保留累计用量。 */
+  async reconcileJobs(getJob: (jobId: string) => Promise<SubappJob | undefined>): Promise<void> {
+    if (this.#ledger === undefined) return
+    let after: { jobId: string; occurrenceId: string } | undefined
+    for (;;) {
+      const rows = this.#ledger.jobKeys(after)
+      if (rows.length === 0) return
+      for (const row of rows) {
+        const job = await getJob(row.jobId)
+        if (job !== undefined && job.installationId !== row.installationId) throw new Error("Subapp Job 资源账本所属实例不匹配。")
+        if (job !== undefined && (job.state === "queued" || job.state === "running")) {
+          if (job.recurrence !== undefined && (!Number.isSafeInteger(job.scheduledAt) || job.scheduledAt! < 0)) throw new Error("Subapp Job 周期配置无效，无法清理资源账本。")
+          const current = job.recurrence === undefined ? job.jobId : `${job.jobId}:${job.scheduledAt}`
+          if (row.occurrenceId === current) continue
+        }
+        this.#ledger.releaseJob(row.jobId, row.occurrenceId)
+      }
+      after = rows[rows.length - 1]
+    }
   }
 
   /** 任务结束后，等待该周期已经进入 Broker 的操作完成，再清除对应账本。 */

@@ -7,6 +7,7 @@ import type { SubappJobResource } from "./job-resource-governor.ts"
 type Usage = Record<SubappJobResource, number>
 type Row = { day: number; aiTokens: number; networkBytes: number; blobBytes: number }
 type JobRow = Usage & { installationId: string }
+type JobKey = { jobId: string; occurrenceId: string; installationId: string }
 const emptyUsage = (): Usage => ({ aiTokens: 0, networkBytes: 0, blobBytes: 0 })
 
 /** 每个 installation 只保留当前 UTC 日的账本；同一宿主的多个调用共享 SQLite 提交点。 */
@@ -78,6 +79,13 @@ export class SubappResourceLedger {
 
   usage(installationId: string): Usage { return this.#current(installationId).usage }
   jobUsage(jobId: string, occurrenceId: string): JobRow | undefined { this.#assertUsable(); return this.#job(jobId, occurrenceId) }
+  jobKeys(after?: Pick<JobKey, "jobId" | "occurrenceId">): readonly JobKey[] {
+    this.#assertUsable()
+    return this.#db.prepare(`SELECT jobId, occurrenceId, installationId FROM job_usage
+      WHERE (? IS NULL OR jobId > ? OR (jobId = ? AND occurrenceId > ?))
+      ORDER BY jobId, occurrenceId LIMIT 256`)
+      .all(after?.jobId ?? null, after?.jobId ?? null, after?.jobId ?? null, after?.occurrenceId ?? null) as unknown as JobKey[]
+  }
   releaseJob(jobId: string, occurrenceId?: string): void {
     this.#assertUsable()
     if (occurrenceId === undefined) this.#db.prepare("DELETE FROM job_usage WHERE jobId = ?").run(jobId)

@@ -593,7 +593,10 @@ export class SubappPlatform {
         console.error(`[subapp] 恢复 ${installation.packageId} 失败`, error)
       }
     }
-    try { await this.jobs.recover() }
+    try {
+      await this.jobs.recover()
+      await this.jobResources.reconcileJobs(async jobId => await this.jobs.get(jobId))
+    }
     catch (error) { console.error("[subapp] Job 恢复失败", error); return }
     this.#restoring = false
     for (const installation of installations) this.#sdk.kickOutbox(installation.installationId)
