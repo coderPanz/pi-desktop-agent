@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
 
 import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
 import { validateRecordModels } from "./record-models.ts"
@@ -105,6 +105,17 @@ export class StorageBroker {
         scope TEXT NOT NULL,
         id TEXT NOT NULL PRIMARY KEY,
         bytes INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS event_outbox (
+        name TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        data TEXT NOT NULL,
+        result TEXT NOT NULL,
+        job_id TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER,
+        PRIMARY KEY (name, event_id)
       ) STRICT;
     `)
     return new StorageBroker({
@@ -255,12 +266,28 @@ export class StorageBroker {
   }
 
   transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown): SubappRecordTransactionResult {
+    return this.#transactionRecords(context, scope, conditionsInput, actionsInput)
+  }
+
+  transactionRecordsAndEmit(context: StorageContext, conditionsInput: unknown, actionsInput: unknown, event: SubappTransactionalEvent): SubappRecordEventTransactionResult {
+    return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, event) as SubappRecordEventTransactionResult
+  }
+
+  #transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown, event?: SubappTransactionalEvent): SubappRecordTransactionResult | SubappRecordEventTransactionResult {
     const namespace = this.#namespace(context, scope)
-    if (!isServiceJson({ conditions: conditionsInput, actions: actionsInput })) throw new StorageDeniedError("Records 事务请求必须为不超过 64 KiB 的 JSON。")
+    if (!isServiceJson({ conditions: conditionsInput, actions: actionsInput, ...(event === undefined ? {} : { event }) })) throw new StorageDeniedError("Records 事务请求必须为不超过 64 KiB 的 JSON。")
     const conditions = Array.isArray(conditionsInput) && conditionsInput.length === 0 ? [] : parseRecordConditions(conditionsInput)
     const actions = parseTransactionActions(actionsInput)
     if (conditions.length + actions.length > 100) throw new StorageDeniedError("Records 事务条件和操作合计不能超过 100 项。")
+    const requestHash = event === undefined ? undefined : createHash("sha256").update(JSON.stringify({ conditions: conditionsInput, actions: actionsInput, event })).digest("hex")
     return this.#withRecordTransaction(scope, namespace, () => {
+      if (event !== undefined) {
+        const existing = this.#database.prepare("SELECT request_hash, result FROM event_outbox WHERE name = ? AND event_id = ?").get(event.name, event.eventId) as { request_hash: string; result: string } | undefined
+        if (existing !== undefined) {
+          if (existing.request_hash !== requestHash) throw new StorageDeniedError("事件 ID 已用于不同的事务请求。")
+          return JSON.parse(existing.result) as SubappRecordEventTransactionResult
+        }
+      }
       for (const [index, condition] of conditions.entries()) {
         const record = this.getRecord(context, scope, condition.collection, condition.key)
         if (condition.exists ? record === undefined || !isDeepStrictEqual(record.value, parseValue(JSON.stringify(condition.value))) : record !== undefined)
@@ -277,8 +304,35 @@ export class StorageBroker {
         if (bytes > 1024 * 1024) throw new StorageDeniedError("Records 事务读取结果超过 1 MiB。")
         results.push(result)
       }
-      return { ok: true, results }
+      if (event === undefined) return { ok: true, results }
+      const now = Date.now()
+      this.#database.prepare("DELETE FROM event_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?").run(now - 7 * 24 * 60 * 60 * 1_000)
+      const usage = this.#database.prepare("SELECT COUNT(*) AS count, COALESCE(SUM(delivered_at IS NULL), 0) AS pending, COALESCE(SUM(length(CAST(data AS BLOB)) + length(CAST(result AS BLOB))), 0) AS bytes FROM event_outbox").get() as { count: number; pending: number; bytes: number }
+      const jobId = randomUUID()
+      const result = { ok: true as const, results, jobId }
+      const data = JSON.stringify(event.data)
+      const encoded = JSON.stringify(result)
+      if (Number(usage.count) >= 1_000 || Number(usage.pending) >= 128 || Number(usage.bytes) + Buffer.byteLength(data) + Buffer.byteLength(encoded) > 4 * 1024 * 1024)
+        throw new StorageQuotaError("事务事件队列或保留记录已达到上限。")
+      this.#database.prepare("INSERT INTO event_outbox (name, event_id, request_hash, data, result, job_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(event.name, event.eventId, requestHash!, data, encoded, jobId, now)
+      return result
     })
+  }
+
+  pendingEvents(): readonly (SubappTransactionalEvent & { jobId: string })[] {
+    this.#namespace({ installationId: this.#installationId }, "installation")
+    const rows = this.#database.prepare("SELECT name, event_id, data, job_id FROM event_outbox WHERE delivered_at IS NULL ORDER BY created_at, job_id").all() as unknown as { name: string; event_id: string; data: string; job_id: string }[]
+    return rows.map(row => ({ name: row.name, eventId: row.event_id, data: JSON.parse(row.data) as Record<string, unknown>, jobId: row.job_id }))
+  }
+
+  markEventDelivered(jobId: string): void {
+    this.#namespace({ installationId: this.#installationId }, "installation")
+    this.#database.prepare("UPDATE event_outbox SET delivered_at = ? WHERE job_id = ? AND delivered_at IS NULL").run(Date.now(), jobId)
+  }
+
+  hasPendingEvent(jobId: string): boolean {
+    this.#namespace({ installationId: this.#installationId }, "installation")
+    return this.#database.prepare("SELECT 1 FROM event_outbox WHERE job_id = ? AND delivered_at IS NULL").get(jobId) !== undefined
   }
 
   #applyRecordMutations(scope: StorageScope, namespace: string, operations: readonly SubappRecordMutation[]): void {

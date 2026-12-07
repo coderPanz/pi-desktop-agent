@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation, SubappTransactionalEvent } from "@pi/shared-types"
 
 /** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
@@ -91,7 +91,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.kv.delete", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.kv.delete", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -108,6 +108,7 @@ const api = Object.freeze({
       batch: async (operations: readonly SubappRecordMutation[]): Promise<void> => await invoke("storage.records.batch", { operations }),
       conditionalBatch: async (conditions: readonly SubappRecordCondition[], operations: readonly SubappRecordMutation[]): Promise<SubappConditionalBatchResult> => await invoke("storage.records.conditionalBatch", { conditions, operations }),
       transaction: async (actions: readonly SubappRecordTransactionAction[], conditions: readonly SubappRecordCondition[] = []): Promise<SubappRecordTransactionResult> => await invoke("storage.records.transaction", { actions, conditions }),
+      transactionAndEmit: async (actions: readonly SubappRecordTransactionAction[], event: SubappTransactionalEvent, conditions: readonly SubappRecordCondition[] = []): Promise<SubappRecordEventTransactionResult> => await invoke("storage.records.transactionAndEmit", { actions, conditions, event }),
     }),
     blobs: Object.freeze({
       put: async (bytes: Uint8Array): Promise<{ id: string; bytes: number }> => await invoke("storage.blobs.put", { bytes }),

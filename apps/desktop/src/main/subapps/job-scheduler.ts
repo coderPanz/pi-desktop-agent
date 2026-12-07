@@ -38,15 +38,16 @@ export class SubappJobScheduler {
   readonly #maxRuntimeMs: number
   readonly #maxAttempts: number
   readonly #runningByInstallation = new Map<string, number>()
-  readonly #onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void
-  readonly #onOccurrenceFinished?: (event: { jobId: string; installationId: string }) => void
+  readonly #onEvent?: (event: { jobId: string; occurrenceId: string; installationId: string; state: SubappJob["state"] }) => void
+  readonly #onOccurrenceFinished?: (event: { jobId: string; occurrenceId: string; installationId: string }) => void
   readonly #canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>
+  readonly #canDelete?: (job: SubappJob) => Promise<boolean>
   #draining = false
   #drainAgain = false
   #shuttingDown = false
   #wakeTimer: ReturnType<typeof setTimeout> | undefined
 
-  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxStoredSubappJobsPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; installationId: string; state: SubappJob["state"] }) => void; onOccurrenceFinished?: (event: { jobId: string; installationId: string }) => void }) {
+  constructor(input: { dataRoot: string; executor: SubappJobExecutor; concurrency?: number; perInstallationConcurrency?: number; maxQueuedPerInstallation?: number; maxStoredSubappJobsPerInstallation?: number; maxRuntimeMs?: number; maxAttempts?: number; canExecute?: (installationId: string, job: SubappJob) => Promise<boolean>; canDelete?: (job: SubappJob) => Promise<boolean>; onEvent?: (event: { jobId: string; occurrenceId: string; installationId: string; state: SubappJob["state"] }) => void; onOccurrenceFinished?: (event: { jobId: string; occurrenceId: string; installationId: string }) => void }) {
     this.#root = path.join(path.resolve(input.dataRoot), "subapps", "jobs")
     this.#auditFile = path.join(path.resolve(input.dataRoot), "subapps", "audit", "jobs.jsonl")
     this.#executor = input.executor
@@ -59,15 +60,17 @@ export class SubappJobScheduler {
     this.#onEvent = input.onEvent
     this.#onOccurrenceFinished = input.onOccurrenceFinished
     this.#canExecute = input.canExecute
+    this.#canDelete = input.canDelete
   }
 
-  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown>; origin?: "subapp"; scheduledAt?: number; repeatEveryMs?: number; idempotencyKey?: string; idempotencyNamespace?: "event" }): Promise<SubappJob> {
+  async enqueue(input: { installationId: string; trigger: SubappJobTrigger; input?: Record<string, unknown>; origin?: "subapp"; scheduledAt?: number; repeatEveryMs?: number; idempotencyKey?: string; idempotencyNamespace?: "event" | "outbox"; jobId?: string; onAccepted?: (job: SubappJob) => void }): Promise<SubappJob> {
     if (!installationIdPattern.test(input.installationId)) throw new Error("Subapp Job installationId 无效。")
     if (input.scheduledAt !== undefined && (input.trigger !== "schedule" || !Number.isSafeInteger(input.scheduledAt) || input.scheduledAt < 0)) throw new Error("Subapp Job 计划时间无效。")
     if (input.repeatEveryMs !== undefined && (input.origin !== "subapp" || input.trigger !== "schedule" || input.scheduledAt === undefined || !Number.isSafeInteger(input.repeatEveryMs) || input.repeatEveryMs < minRecurrenceMs || input.repeatEveryMs > maxRecurrenceMs)) throw new Error("Subapp Job 周期间隔必须为 1 分钟至 30 天的整数毫秒。")
     if (input.idempotencyKey !== undefined && (input.origin !== "subapp" || typeof input.idempotencyKey !== "string" || input.idempotencyKey.length === 0 || Buffer.byteLength(input.idempotencyKey, "utf8") > 128)) throw new Error("Subapp Job 幂等键必须是 1–128 字节的字符串。")
     if (input.idempotencyNamespace !== undefined && (input.trigger !== "event" || input.idempotencyKey === undefined)) throw new Error("Subapp Job 幂等键命名空间无效。")
-    const idempotencyKeyHash = input.idempotencyKey === undefined ? undefined : createHash("sha256").update(input.idempotencyNamespace === "event" ? `event:${input.idempotencyKey}` : input.idempotencyKey, "utf8").digest("hex")
+    if ((input.jobId !== undefined || input.onAccepted !== undefined) && (input.idempotencyNamespace !== "outbox" || input.jobId === undefined || !jobIdPattern.test(input.jobId))) throw new Error("Subapp 事务事件 Job ID 无效。")
+    const idempotencyKeyHash = input.idempotencyKey === undefined ? undefined : createHash("sha256").update(input.idempotencyNamespace === undefined ? input.idempotencyKey : `${input.idempotencyNamespace}:${input.idempotencyKey}`, "utf8").digest("hex")
     // 同一 installation 的数量检查和写入必须串行，否则并发提交会同时越过配额。
     const previous = this.#enqueues.get(input.installationId) ?? Promise.resolve()
     const operation = previous.then(async () => {
@@ -81,10 +84,14 @@ export class SubappJobScheduler {
       let queued = 0
       let stored = 0
       for await (const job of this.#jobs()) {
+        if (input.jobId === job.jobId && (job.installationId !== input.installationId || job.idempotencyNamespace !== "outbox" || job.idempotencyKeyHash !== idempotencyKeyHash)) throw new Error("Subapp 事务事件 Job ID 已被占用。")
         if (job.installationId !== input.installationId) continue
         if (idempotencyKeyHash !== undefined && job.origin === "subapp" && job.idempotencyNamespace === input.idempotencyNamespace && job.idempotencyKeyHash === idempotencyKeyHash) {
           if (this.#shuttingDown || this.#removedInstallations.has(input.installationId) || this.#suspendedInstallations.has(input.installationId)) throw new Error("Subapp 已停止接受新 Job。")
           if (job.trigger !== input.trigger || (job.recurrence?.firstAt ?? job.scheduledAt) !== input.scheduledAt || job.recurrence?.everyMs !== input.repeatEveryMs || !isDeepStrictEqual(job.input, normalizedPayload)) throw new Error("Subapp Job 幂等键已用于不同的任务请求。")
+          if (input.jobId !== undefined && input.jobId !== job.jobId) throw new Error("Subapp 事务事件 Job ID 不一致。")
+          input.onAccepted?.(job)
+          if (input.idempotencyNamespace === "outbox") void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
           return job
         }
         // 周期任务运行结束后会重新排队，运行期间仍需预留队列名额。
@@ -96,8 +103,9 @@ export class SubappJobScheduler {
       if (queued >= this.#maxQueuedPerInstallation) throw new Error("Subapp installation Job 队列已达到上限。")
       if (input.origin === "subapp" && stored >= this.#maxStoredSubappJobsPerInstallation) throw new Error("Subapp Job 历史记录已达到上限，请删除已结束的任务。")
       const now = Date.now()
-      const job: SubappJob = { jobId: randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: normalizedPayload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }), ...(input.scheduledAt === undefined ? {} : { scheduledAt: input.scheduledAt }), ...(input.repeatEveryMs === undefined || input.scheduledAt === undefined ? {} : { recurrence: { everyMs: input.repeatEveryMs, firstAt: input.scheduledAt } }), ...(idempotencyKeyHash === undefined ? {} : { idempotencyKeyHash }), ...(input.idempotencyNamespace === undefined ? {} : { idempotencyNamespace: input.idempotencyNamespace }) }
+      const job: SubappJob = { jobId: input.jobId ?? randomUUID(), installationId: input.installationId, trigger: input.trigger, state: "queued", createdAt: now, updatedAt: now, input: normalizedPayload, attempt: 0, ...(input.origin === undefined ? {} : { origin: input.origin }), ...(input.scheduledAt === undefined ? {} : { scheduledAt: input.scheduledAt }), ...(input.repeatEveryMs === undefined || input.scheduledAt === undefined ? {} : { recurrence: { everyMs: input.repeatEveryMs, firstAt: input.scheduledAt } }), ...(idempotencyKeyHash === undefined ? {} : { idempotencyKeyHash }), ...(input.idempotencyNamespace === undefined ? {} : { idempotencyNamespace: input.idempotencyNamespace }) }
       await this.#write(job)
+      input.onAccepted?.(job)
       void this.drain().catch(error => console.error("[subapp] Job 调度失败", error))
       return job
     })
@@ -139,6 +147,7 @@ export class SubappJobScheduler {
         const job = await this.get(input.jobId)
         if (job === undefined || job.installationId !== input.installationId || job.origin !== "subapp") throw new Error("Subapp Job 不存在。")
         if (job.state !== "succeeded" && job.state !== "failed" && job.state !== "cancelled") throw new Error("只能删除已结束的 Subapp Job。")
+        if (this.#canDelete !== undefined && !await this.#canDelete(job)) throw new Error("事务事件尚未确认投递，暂时不能删除任务。")
         await rm(this.#file(input.jobId))
         try {
           await mkdir(path.dirname(this.#auditFile), { recursive: true })
@@ -294,7 +303,7 @@ export class SubappJobScheduler {
         ? { ...current, state: timedOut ? "failed" : "cancelled", updatedAt: Date.now(), ...(timedOut ? { error: { code: "job_timeout", message: "Subapp Job 超过运行时长上限。" } } : {}) }
         : current.recurrence === undefined ? { ...current, state: "succeeded", updatedAt: Date.now() } : nextRecurrence(current))
       if (finished?.state === "queued" && finished.recurrence !== undefined) {
-        try { this.#onOccurrenceFinished?.({ jobId: finished.jobId, installationId: finished.installationId }) }
+        try { this.#onOccurrenceFinished?.({ jobId: finished.jobId, occurrenceId: occurrenceId(job), installationId: finished.installationId }) }
         catch (error) { console.error("[subapp] Job 周期结束通知失败", error) }
       }
     } catch (error) {
@@ -355,7 +364,7 @@ export class SubappJobScheduler {
       throw error
     }
     // rename 后状态已经提交，通知或审计失败不能再向调用方报告写入失败。
-    const event = { jobId: job.jobId, installationId: job.installationId, state: job.state }
+    const event = { jobId: job.jobId, occurrenceId: occurrenceId(job), installationId: job.installationId, state: job.state }
     try { this.#onEvent?.(event) }
     catch (error) { console.error("[subapp] Job 状态通知失败", error) }
     try {
@@ -372,6 +381,7 @@ export class SubappJobScheduler {
 
 const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
 const isActive = (job: SubappJob): boolean => job.state === "queued" || job.state === "running"
+const occurrenceId = (job: SubappJob): string => job.recurrence === undefined ? job.jobId : `${job.jobId}:${job.scheduledAt}`
 
 /** 执行一个逾期周期后跳过其余错过的周期，避免宿主恢复后产生任务风暴。 */
 const nextRecurrence = (job: SubappJob): SubappJob => {

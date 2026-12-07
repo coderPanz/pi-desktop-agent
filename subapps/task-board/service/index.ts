@@ -6,13 +6,17 @@ window.piSubapp.service.handle("create_task", async ({ title, labels = [] }: { t
   if (task.title.length === 0) throw new Error("任务名称不能为空。")
   if (normalizedLabels.length > 0) task.labels = normalizedLabels
   if (!window.piSubapp.supports("storage.records.transaction")) throw new Error("当前宿主不支持记录事务，请升级宿主。")
-  const result = await window.piSubapp.storage.records.transaction([
+  const actions = [
     { type: "put", collection: "tasks", key: task.id, value: task },
     ...normalizedLabels.map((label, index) => ({ type: "put", collection: "task_labels", key: `${task.id}:${index}`, value: { ...task, label } })),
     { type: "get", collection: "tasks", key: task.id },
-  ], [{ collection: "tasks", key: task.id, exists: false }])
+  ]
+  const conditions = [{ collection: "tasks", key: task.id, exists: false }]
+  const result = window.piSubapp.supports("storage.records.transactionAndEmit")
+    ? await window.piSubapp.storage.records.transactionAndEmit(actions, { name: "summary_requested", eventId: task.id, data: {} }, conditions)
+    : await window.piSubapp.storage.records.transaction(actions, conditions)
   if (!result.ok) throw new Error("任务编号已存在，请重试。")
-  const saved = result.results[result.results.length - 1]?.record as Task | undefined
+  const saved = result.results[result.results.length - 1]?.record?.value as Task | undefined
   if (saved === undefined || saved === null) throw new Error("事务没有返回已保存的任务。")
   return { id: saved.id, title: saved.title }
 })

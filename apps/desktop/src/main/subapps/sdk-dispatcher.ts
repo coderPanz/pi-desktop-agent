@@ -1,5 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappInstallation, SubappJob, SubappJobEvent, SubappJobStatus, SubappRecordModel, SubappSdkRequest } from "@pi/shared-types"
+import type { SubappInstallation, SubappJob, SubappJobEvent, SubappJobStatus, SubappRecordModel, SubappSdkRequest, SubappTransactionalEvent } from "@pi/shared-types"
 import type { SubappJobResource } from "./job-resource-governor.ts"
 
 import { constants } from "node:fs"
@@ -30,19 +30,24 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
   readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>
-  readonly #charge?: (input: { installationId: string; jobId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void
-  readonly #jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean> }
+  readonly #charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void
+  readonly #jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }
+  readonly #onJobRequest?: (jobId: string, occurrenceId: string) => () => void
+  readonly #outboxRunning = new Map<string, Promise<void>>()
+  #outboxTimer: ReturnType<typeof setInterval> | undefined
+  #closing = false
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean> }) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal }) => Promise<{ output: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }, onJobRequest?: (jobId: string, occurrenceId: string) => () => void) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
     this.#aiRun = aiRun
     this.#charge = charge
     this.#jobs = jobs
+    this.#onJobRequest = onJobRequest
   }
 
-  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
+  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown> {
     const installationId = input.installation.installationId
     const active = this.#requests.get(installationId) ?? 0
     if (active >= maxRequestsPerInstallation) {
@@ -50,6 +55,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       throw new SubappResourceQuotaError("当前应用的并发 SDK 请求已达到上限。")
     }
     this.#requests.set(installationId, active + 1)
+    const finishJobRequest = input.jobId === undefined ? undefined : this.#onJobRequest?.(input.jobId, input.occurrenceId ?? input.jobId)
     try {
       const result = await this.#dispatch(input)
       await this.#audit(input, "allowed")
@@ -63,10 +69,11 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const remaining = (this.#requests.get(installationId) ?? 1) - 1
       if (remaining === 0) this.#requests.delete(installationId)
       else this.#requests.set(installationId, remaining)
+      try { finishJobRequest?.() } catch (error) { console.error("[subapp] Job 资源账本清理失败", error) }
     }
   }
 
-  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown> {
+  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown> {
     input.signal?.throwIfAborted()
     const { installation, request } = input
     if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.scheduleRecurring" || request.operation === "jobs.emitEvent" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel" || request.operation === "jobs.delete") {
@@ -125,10 +132,10 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const prompt = request.payload["prompt"]
       if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
       if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
-      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: 0 })
+      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "aiTokens", amount: 0 })
       const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt, signal: input.signal })
+      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "aiTokens", amount: result.chargedTokens, consumed: true })
       input.signal?.throwIfAborted()
-      this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "aiTokens", amount: result.chargedTokens, consumed: true })
       return { output: result.output }
     }
     if (request.operation === "network.fetch") {
@@ -144,7 +151,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (scope === undefined || !scope.scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scope.scopes.includes(`method:${normalizedMethod}`))
         throw new SubappPackageError("网络 host 或 method 不在最终 grant scope 中。")
       const installationId = installation.installationId
-      this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount: 0 })
+      this.#charge?.({ installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "networkBytes", amount: 0 })
       const active = this.#networkRequests.get(installationId) ?? 0
       if (active >= maxNetworkRequestsPerInstallation) throw new SubappPackageError("当前应用的并发网络请求已达到上限。")
       this.#networkRequests.set(installationId, active + 1)
@@ -161,7 +168,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
           await response.body?.cancel().catch(() => {})
           throw new SubappPackageError("网络响应超过 1 MiB 限制。")
         }
-        const bytes = await readNetworkBody(response, amount => this.#charge?.({ installationId, jobId: input.jobId, resource: "networkBytes", amount, consumed: true }))
+        const bytes = await readNetworkBody(response, amount => this.#charge?.({ installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "networkBytes", amount, consumed: true }))
         return { status: response.status, body: new TextDecoder().decode(bytes) }
       } finally {
         const remaining = (this.#networkRequests.get(installationId) ?? 1) - 1
@@ -194,12 +201,26 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     // 打开 Storage Broker 会创建数据目录和数据库，必须先拒绝未授权或未知操作。
     const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete" ? "storage.kv"
       : request.operation === "storage.blobs.put" || request.operation === "storage.blobs.get" || request.operation === "storage.blobs.delete" ? "storage.blobs"
-        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" || request.operation === "storage.records.transaction" ? "storage.records"
+        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" || request.operation === "storage.records.transaction" || request.operation === "storage.records.transactionAndEmit" ? "storage.records"
           : undefined
     if (storageCapability === undefined) throw new SubappPackageError("该 Subapp SDK capability 尚未启用。")
     if (!installation.grant.capabilities.includes(storageCapability)) throw new SubappPackageError(`用户未授予 ${storageCapability} capability。`)
-    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
+    if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
       throw new SubappPackageError("当前应用只允许 Service 写入存储。")
+    if (request.operation === "storage.records.transactionAndEmit") {
+      if (input.source !== "service" || !installation.grant.capabilities.includes("jobs.manage")) throw new SubappPackageError("事务事件仅允许获 jobs.manage 授权的 Service 发布。")
+      if (this.#jobs?.canDeliver === undefined || !await this.#jobs.canDeliver(installation.installationId)) throw new SubappPackageError("仅 ready 且获授权的 Subapp 可以发布事务事件。")
+      const value = request.payload["event"]
+      if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SubappPackageError("事务事件参数无效。")
+      const event = value as Record<string, unknown>
+      if (Object.keys(event).some(key => !["name", "eventId", "data"].includes(key)) || typeof event["name"] !== "string" || typeof event["eventId"] !== "string" || event["eventId"].length === 0 || Buffer.byteLength(event["eventId"], "utf8") > 128 || typeof event["data"] !== "object" || event["data"] === null || Array.isArray(event["data"]) || !this.#matchesEvent(installation.installationId, event)) throw new SubappPackageError("事务事件未声明或输入不符合 schema。")
+      if (!isServiceJson({ event })) throw new SubappPackageError("事务事件输入超过任务大小限制。")
+      const storage = await this.#storageFor(installation.installationId)
+      input.signal?.throwIfAborted()
+      const result = storage.transactionRecordsAndEmit({ installationId: installation.installationId }, request.payload["conditions"], request.payload["actions"], event as unknown as SubappTransactionalEvent)
+      if (result.ok) this.kickOutbox(installation.installationId)
+      return result
+    }
     const storage = await this.#storageFor(installation.installationId)
     input.signal?.throwIfAborted()
     if (request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete") {
@@ -216,7 +237,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (request.operation === "storage.blobs.put") {
         const bytes = request.payload["bytes"]
         if (!(bytes instanceof Uint8Array)) throw new SubappPackageError("blob bytes 必须是 Uint8Array。")
-        this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, resource: "blobBytes", amount: bytes.byteLength })
+        this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "blobBytes", amount: bytes.byteLength })
         return await storage.putBlob({ installationId: installation.installationId }, "installation", bytes)
       }
       const id = request.payload["id"]
@@ -251,6 +272,9 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   }
 
   async close(): Promise<void> {
+    this.#closing = true
+    if (this.#outboxTimer !== undefined) clearInterval(this.#outboxTimer)
+    await Promise.allSettled([...this.#outboxRunning.values()])
     await Promise.all([...this.#storage.values()].map(async opening => await (await opening).close()))
     this.#storage.clear()
   }
@@ -262,10 +286,54 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     storage.configureModels(models)
   }
 
-  configureJobEvents(installationId: string, events: readonly SubappJobEvent[]): void { this.#jobEvents.set(installationId, events) }
+  configureJobEvents(installationId: string, events: readonly SubappJobEvent[]): void {
+    this.#jobEvents.set(installationId, events)
+    if (this.#outboxTimer === undefined && this.#jobs?.canDeliver !== undefined) {
+      this.#outboxTimer = setInterval(() => { for (const id of this.#jobEvents.keys()) this.kickOutbox(id) }, 10_000)
+      this.#outboxTimer.unref()
+    }
+  }
+
+  #matchesEvent(installationId: string, event: Record<string, unknown>): boolean {
+    const declaration = this.#jobEvents.get(installationId)?.find(item => item.name === event["name"])
+    return declaration !== undefined && isServiceJson(event["data"]) && matchesServiceSchema(event["data"], declaration.inputSchema)
+  }
+
+  canRunTransactionalEvent(installationId: string, job: SubappJob): boolean {
+    const event = job.input["event"]
+    return typeof event === "object" && event !== null && !Array.isArray(event) && this.#matchesEvent(installationId, event as Record<string, unknown>)
+  }
+
+  async canDeleteJob(job: SubappJob): Promise<boolean> {
+    if (job.idempotencyNamespace !== "outbox") return true
+    return !(await this.#storageFor(job.installationId)).hasPendingEvent(job.jobId)
+  }
+
+  kickOutbox(installationId: string): void {
+    if (this.#closing || this.#outboxRunning.has(installationId) || this.#jobs?.canDeliver === undefined || !this.#jobEvents.has(installationId)) return
+    const jobs = this.#jobs
+    const operation = (async () => {
+      if (!await jobs.canDeliver!(installationId) || this.#closing || !this.#jobEvents.has(installationId)) return
+      const storage = await this.#storageFor(installationId)
+      for (const { jobId, ...event } of storage.pendingEvents()) {
+        if (this.#closing || !this.#jobEvents.has(installationId) || !await jobs.canDeliver!(installationId)) break
+        if (!this.#matchesEvent(installationId, event)) continue
+        try {
+          await jobs.scheduler.enqueue({ installationId, trigger: "event", origin: "subapp", input: { event }, idempotencyKey: jobId, idempotencyNamespace: "outbox", jobId, onAccepted: () => storage.markEventDelivered(jobId) })
+        } catch (error) {
+          // 队列或任务历史已满时，逐条重试只会重复扫描相同的调度器文件。
+          console.error("[subapp] 事务事件投递等待重试", error)
+          break
+        }
+      }
+    })().catch(error => console.error("[subapp] 事务事件读取失败", error))
+    this.#outboxRunning.set(installationId, operation)
+    void operation.finally(() => { if (this.#outboxRunning.get(installationId) === operation) this.#outboxRunning.delete(installationId) })
+  }
 
   async closeInstallation(installationId: string): Promise<void> {
     this.#jobEvents.delete(installationId)
+    await this.#outboxRunning.get(installationId)
     const opening = this.#storage.get(installationId)
     if (opening === undefined) return
     this.#storage.delete(installationId)

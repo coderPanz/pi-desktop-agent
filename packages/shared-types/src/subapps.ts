@@ -73,6 +73,14 @@ export type SubappStorageMigrationOperation =
   | { type: "renameField"; collection: string; from: string; to: string }
   | { type: "removeField"; collection: string; field: string }
   | { type: "setDefault"; collection: string; field: string; value: string | number | boolean | null }
+  /** 缺省为 installation；workspace/conversation 操作分别作用于已有的各个持久 scope。 */
+  | { type: "renameKvKey"; scope?: "installation" | "workspace" | "conversation"; from: string; to: string }
+  | { type: "removeKvKey"; scope?: "installation" | "workspace" | "conversation"; key: string }
+  | { type: "setKvDefault"; scope?: "installation" | "workspace" | "conversation"; key: string; value: string | number | boolean | null }
+  /** 只修改同 scope 记录指定字段引用的 JSON object Blob。 */
+  | { type: "renameBlobJsonField"; collection: string; blobField: string; from: string; to: string }
+  | { type: "removeBlobJsonField"; collection: string; blobField: string; field: string }
+  | { type: "setBlobJsonDefault"; collection: string; blobField: string; field: string; value: string | number | boolean | null }
 
 export interface SubappStorageMigration {
   from: number
@@ -220,7 +228,7 @@ export interface SubappJob {
   lastSucceededAt?: number
   /** 提交去重键的摘要；只在该任务记录保留期间有效。 */
   idempotencyKeyHash?: string
-  idempotencyNamespace?: "event"
+  idempotencyNamespace?: "event" | "outbox"
   input: Record<string, unknown>
   /** 已启动次数；retry 由 Host Scheduler 记录，Subapp 不可伪造。 */
   attempt: number
@@ -228,7 +236,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }
@@ -265,6 +273,11 @@ export type SubappRecordTransactionAction = SubappRecordMutation
 export type SubappRecordTransactionResult =
   | { ok: true; results: readonly (null | { record: { key: string; value: unknown } | null } | { page: SubappRecordPage })[] }
   | { ok: false; conflictIndex: number }
+
+export interface SubappTransactionalEvent { name: string; eventId: string; data: Record<string, unknown> }
+export type SubappRecordEventTransactionResult =
+  | (Extract<SubappRecordTransactionResult, { ok: true }> & { jobId: string })
+  | Extract<SubappRecordTransactionResult, { ok: false }>
 
 export interface SubappSdkRequest {
   operation: SubappSdkOperation

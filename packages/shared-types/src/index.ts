@@ -110,6 +110,8 @@ export type {
   SubappRecordPage,
   SubappRecordTransactionAction,
   SubappRecordTransactionResult,
+  SubappRecordEventTransactionResult,
+  SubappTransactionalEvent,
   SubappSdkRequest,
   SubappInstallReview,
   SubappInstallConfirmation,

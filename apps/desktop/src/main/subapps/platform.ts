@@ -24,7 +24,7 @@ import { SubappJobResourceGovernor } from "./job-resource-governor.ts"
 import { SubappDiagnostics } from "./diagnostics.ts"
 import { SubappStorageMigrations } from "./storage-migrations.ts"
 import { SubappStorageUpgrade } from "./storage-upgrade.ts"
-import { migrationSteps } from "./migration-plan.ts"
+import { migrationCapabilities, migrationSteps } from "./migration-plan.ts"
 import { assertSubappUpgradeCompatibility } from "./upgrade-compatibility.ts"
 import { SubappPackageTrustStore } from "./package-trust.ts"
 
@@ -77,6 +77,7 @@ export class SubappPlatform {
   readonly #installationOperations = new Map<string, Promise<void>>()
   readonly #crashedInstallations = new Set<string>()
   #closing = false
+  #restoring = false
 
   private constructor(input: { host: BrowserWindow; hostVersion: string; dataRoot: string; buildWorker: string; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
@@ -115,7 +116,7 @@ export class SubappPlatform {
     const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
     const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps"), models: input.models })
     const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
-    const jobResources = new SubappJobResourceGovernor()
+    const jobResources = new SubappJobResourceGovernor({}, { dataRoot: input.dataRoot })
     const diagnostics = new SubappDiagnostics(input.dataRoot)
     const migrations = new SubappStorageMigrations(input.dataRoot)
     const loadPackageTrust = input.loadPackageTrust ?? (async () => input.packageTrust ?? new SubappPackageTrustStore())
@@ -125,10 +126,11 @@ export class SubappPlatform {
       executor: createElectronSubappJobExecutor(),
       canExecute: async (installationId, job): Promise<boolean> => {
         const installation = await installations.get(installationId)
-        return runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && (job.origin !== "subapp" || installation.grant.capabilities.includes("jobs.manage"))
+        return !self.#restoring && runtimes.status(installationId)?.service === "ready" && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && (job.origin !== "subapp" || installation.grant.capabilities.includes("jobs.manage")) && (job.idempotencyNamespace !== "outbox" || (installation.grant.capabilities.includes("storage.records") && sdk.canRunTransactionalEvent(installationId, job)))
       },
-      onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId) },
-      onOccurrenceFinished: event => { jobResources.releaseJob(event.jobId) },
+      canDelete: async job => await sdk.canDeleteJob(job),
+      onEvent: event => { if (["succeeded", "failed", "cancelled"].includes(event.state)) jobResources.releaseJob(event.jobId, event.occurrenceId) },
+      onOccurrenceFinished: event => { jobResources.releaseJob(event.jobId, event.occurrenceId) },
     })
     const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal, readWorkspace: async (filePath, signal) => {
       const result = await sdk.dispatch({ installation: request.installation, source: "service", request: { operation: "workspace.read", payload: { path: filePath } }, signal })
@@ -140,7 +142,11 @@ export class SubappPlatform {
         const installation = await installations.get(installationId)
         return installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && runtimes.status(installationId)?.service === "ready"
       },
-    })
+      canDeliver: async (installationId): Promise<boolean> => {
+        const installation = await installations.get(installationId)
+        return !self.#restoring && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && runtimes.status(installationId)?.service === "ready" && installation.grant.capabilities.includes("jobs.manage") && installation.grant.capabilities.includes("storage.records")
+      },
+    }, (jobId, occurrenceId) => jobResources.beginJobRequest(jobId, occurrenceId))
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
     const runtimes: SubappRuntimeManager = new SubappRuntimeManager({
       installations,
@@ -253,7 +259,12 @@ export class SubappPlatform {
         .filter(capability => requests.has(capability.name))
         .map(capability => ({ ...capability, scopes: capability.scopes.filter(scope => (requests.get(capability.name)?.scopes ?? []).includes(scope)) })),
       }
-    if (nextSchema > currentSchema && !grant.capabilities.includes("storage.records")) throw new SubappPackageError("数据迁移需要授予 storage.records。")
+    if (nextSchema > currentSchema) {
+      const required = new Set(migrationCapabilities(steps))
+      if ((candidate.manifest.recordModels?.length ?? 0) > 0) required.add("storage.records")
+      for (const capability of required) if (!grant.capabilities.includes(capability)) throw new SubappPackageError(`数据迁移需要授予 ${capability}。`)
+      if (required.size === 0 && !grant.capabilities.some(capability => capability === "storage.records" || capability === "storage.kv")) throw new SubappPackageError("数据迁移需要授予存储能力。")
+    }
     // 候选只能被一个安装操作使用；完成全部校验后，在停止 Runtime 前同步消费。
     this.#candidates.consume(input.candidateId, input.trustedSenderId)
     await this.#storageUpgrade.complete(current.installationId, currentSchema)
@@ -547,6 +558,8 @@ export class SubappPlatform {
 
   /** 先收敛未完成的升级，再启动应用和恢复后台任务。 */
   async restore(): Promise<void> {
+    // 不允许新任务在 recover 扫描旧 running 状态时启动。
+    this.#restoring = true
     const installations = await this.installations.list()
     for (const installation of installations) {
       try {
@@ -580,7 +593,11 @@ export class SubappPlatform {
         console.error(`[subapp] 恢复 ${installation.packageId} 失败`, error)
       }
     }
-    await this.jobs.recover().catch(error => console.error("[subapp] Job 恢复失败", error))
+    try { await this.jobs.recover() }
+    catch (error) { console.error("[subapp] Job 恢复失败", error); return }
+    this.#restoring = false
+    for (const installation of installations) this.#sdk.kickOutbox(installation.installationId)
+    void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
   }
 
   async close(): Promise<void> {
@@ -596,6 +613,7 @@ export class SubappPlatform {
     this.#extensions.close()
     await this.#sdk.close()
     await this.aiSessions.close()
+    this.jobResources.close()
   }
 
   async #startInstallation(installationId: string, options: { resumeJobs?: boolean; deferJobs?: boolean } = {}): Promise<void> {
@@ -613,6 +631,7 @@ export class SubappPlatform {
       if (this.#crashedInstallations.has(installationId)) throw new SubappPackageError("Subapp Service 在启动期间崩溃。")
       if (options.deferJobs !== true) {
         this.jobs.resumeInstallation(installationId)
+        this.#sdk.kickOutbox(installationId)
         if (options.resumeJobs !== false) void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
       }
     } catch (error) {
@@ -631,6 +650,7 @@ export class SubappPlatform {
 
   #resumeJobs(installationId: string): void {
     this.jobs.resumeInstallation(installationId)
+    this.#sdk.kickOutbox(installationId)
     void this.jobs.drain().catch(error => console.error("[subapp] Job 调度失败", error))
   }
 

@@ -121,7 +121,19 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                       <p className="font-semibold">数据迁移：{target.storageSchemaVersion} → {review.manifest.storageSchemaVersion}</p>
                       <p>迁移会改变应用数据；新版本启动后不能自动恢复旧快照。</p>
                       {(review.manifest.storageMigrations ?? []).filter(step => step.from >= target.storageSchemaVersion && step.to <= (review.manifest.storageSchemaVersion ?? target.storageSchemaVersion)).map(step => (
-                        <p key={step.from} className="break-all">版本 {step.from} → {step.to}：{step.operations.length === 0 ? "校验现有数据" : step.operations.map(operation => operation.type === "renameField" ? `${operation.collection}.${operation.from} 重命名为 ${operation.to}` : operation.type === "removeField" ? `删除 ${operation.collection}.${operation.field}` : `为 ${operation.collection}.${operation.field} 设置默认值 ${JSON.stringify(operation.value)}`).join("；")}</p>
+                        <p key={step.from} className="break-all">版本 {step.from} → {step.to}：{step.operations.length === 0 ? "校验现有数据" : step.operations.map(operation => {
+                          switch (operation.type) {
+                            case "renameField": return `${operation.collection}.${operation.from} 重命名为 ${operation.to}`
+                            case "removeField": return `删除 ${operation.collection}.${operation.field}`
+                            case "setDefault": return `为 ${operation.collection}.${operation.field} 设置默认值 ${JSON.stringify(operation.value)}`
+                            case "renameKvKey": return `${operation.scope ?? "installation"} KV 键 ${operation.from} 重命名为 ${operation.to}`
+                            case "removeKvKey": return `删除 ${operation.scope ?? "installation"} KV 键 ${operation.key}`
+                            case "setKvDefault": return `为 ${operation.scope ?? "installation"} KV 键 ${operation.key} 设置默认值 ${JSON.stringify(operation.value)}`
+                            case "renameBlobJsonField": return `将 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.from} 重命名为 ${operation.to}`
+                            case "removeBlobJsonField": return `删除 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.field}`
+                            case "setBlobJsonDefault": return `为 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.field} 设置默认值 ${JSON.stringify(operation.value)}`
+                          }
+                        }).join("；")}</p>
                       ))}
                     </div>
                   )}

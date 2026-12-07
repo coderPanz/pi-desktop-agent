@@ -154,7 +154,7 @@ export function SubappWorkshop(props: {
                 </div>
                 {props.diagnostics === undefined ? <p className="mt-4 text-[12px] text-secondary">尚未读取审计记录。</p> : props.diagnostics.length === 0 ? <p className="mt-4 text-[12px] text-secondary">暂无可展示的脱敏审计事件。</p> : (
                   <ul className="mt-4 max-h-32 space-y-2 overflow-y-auto text-[11px]">
-                    {props.diagnostics.map((event, index) => <li key={`${event.at}-${event.installationId}-${index}`} className="rounded-lg border border-divider bg-canvas/60 p-2"><span className="font-medium">{event.installationId}</span><span className="ml-2 text-tertiary">{new Date(event.at).toLocaleString()}</span><span className="ml-2 text-secondary">{event.operation ?? event.state ?? "event"}{event.outcome ? ` · ${event.outcome}` : ""}{event.code ? ` · ${event.code}` : ""}{event.usage ? ` · AI ${event.usage.aiTokens} tokens · 网络 ${event.usage.networkBytes} B · Blob 写入 ${event.usage.blobBytes} B` : ""}</span></li>)}
+                    {props.diagnostics.map((event, index) => <li key={`${event.at}-${event.installationId}-${index}`} className="rounded-lg border border-divider bg-canvas/60 p-2"><span className="font-medium">{event.installationId}</span><span className="ml-2 text-tertiary">{new Date(event.at).toLocaleString()}</span><span className="ml-2 text-secondary">{event.operation ?? event.state ?? "event"}{event.outcome ? ` · ${event.outcome}` : ""}{event.code ? ` · ${event.code}` : ""}{event.usage ? ` · UTC 当日 AI ${event.usage.aiTokens} tokens · 网络 ${event.usage.networkBytes} B · Blob 写入 ${event.usage.blobBytes} B` : ""}</span></li>)}
                   </ul>
                 )}
               </section>

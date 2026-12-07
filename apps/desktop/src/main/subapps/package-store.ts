@@ -8,7 +8,7 @@ import { validateSubappExtensionManifest } from "./extension-manifest.ts"
 import { SubappPackageTrustStore } from "./package-trust.ts"
 import { validateJsonSchema, validateServiceMethods } from "./service-schema.ts"
 import { validateRecordModels } from "./record-models.ts"
-import { validateMigrationPlan } from "./migration-plan.ts"
+import { migrationCapabilities, validateMigrationPlan } from "./migration-plan.ts"
 
 const idPattern = /^[a-z][a-z0-9-]{0,63}$/
 const versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/
@@ -163,9 +163,12 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
     catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "记录模型无效。") }
   }
   if (manifest.storageMigrations !== undefined) {
-    if (manifest.formatVersion !== 3 || manifest.storageSchemaVersion === undefined || !manifest.capabilities.some(capability => capability.name === "storage.records")) throw new SubappPackageError("数据迁移需要 v3、storageSchemaVersion 和 storage.records。")
+    if (manifest.formatVersion !== 3 || manifest.storageSchemaVersion === undefined || !manifest.capabilities.some(capability => capability.name === "storage.records" || capability.name === "storage.kv")) throw new SubappPackageError("数据迁移需要 v3、storageSchemaVersion 和存储能力。")
     try { validateMigrationPlan(manifest.storageMigrations, manifest.storageSchemaVersion) }
     catch (error) { throw new SubappPackageError(error instanceof Error ? error.message : "数据迁移声明无效。") }
+    for (const required of migrationCapabilities(manifest.storageMigrations)) {
+      if (!manifest.capabilities.some(capability => capability.name === required)) throw new SubappPackageError(`数据迁移需要声明 ${required}。`)
+    }
   }
   if (manifest.jobEvents !== undefined) {
     if (manifest.formatVersion !== 3 || !manifest.capabilities.some(capability => capability.name === "jobs.manage") || !Array.isArray(manifest.jobEvents) || manifest.jobEvents.length === 0 || manifest.jobEvents.length > 32) throw new SubappPackageError("任务事件需要 v3、jobs.manage 和 1 至 32 个声明。")

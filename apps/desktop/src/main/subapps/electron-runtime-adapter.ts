@@ -22,7 +22,7 @@ const serviceRestarters = new Map<number, () => Promise<void>>()
 const uiServiceCancellers = new Map<number, (callId: string) => void>()
 const pendingServiceCalls = new Map<string, { senderId: number; resolve: (value: { ok: boolean; value?: unknown }) => void }>()
 const pendingToolCalls = new Map<string, { installationId: string; resolve: (response: SubappToolRpcResponse) => void }>()
-const activeJobByInstallation = new Map<string, { jobId: string; signal: AbortSignal }>()
+const activeJobByInstallation = new Map<string, { jobId: string; occurrenceId: string; signal: AbortSignal }>()
 const pendingJobs = new Map<string, { installationId: string; executionId: string; cancelled: boolean; finishCancellation: () => Promise<void>; resolve: () => void; reject: (error: Error) => void; reportProgress: (progress: { current: number; total?: number; message?: string }) => Promise<void> }>()
 const toolTimeoutMs = 60_000
 const jobCancellationGraceMs = 500
@@ -110,8 +110,9 @@ export const createElectronSubappJobExecutor = (): SubappJobExecutor => ({
       }
       signal.addEventListener("abort", abort, { once: true })
       pendingJobs.set(job.jobId, { installationId: job.installationId, executionId, cancelled: false, finishCancellation, reportProgress, resolve: () => { cleanup(); resolve() }, reject: error => { cleanup(); reject(error) } })
-      activeJobByInstallation.set(job.installationId, { jobId: job.jobId, signal })
-      try { service.send("pi-subapp:job-request", { jobId: job.jobId, executionId, occurrenceId: job.recurrence === undefined ? job.jobId : `${job.jobId}:${job.scheduledAt}`, input: job.input }) }
+      const occurrenceId = job.recurrence === undefined ? job.jobId : `${job.jobId}:${job.scheduledAt}`
+      activeJobByInstallation.set(job.installationId, { jobId: job.jobId, occurrenceId, signal })
+      try { service.send("pi-subapp:job-request", { jobId: job.jobId, executionId, occurrenceId, input: job.input }) }
       catch (error) {
         const pending = pendingJobs.get(job.jobId)
         pendingJobs.delete(job.jobId)
@@ -136,7 +137,7 @@ export const createElectronSubappToolRpc = (): SubappToolRpc => ({
 })
 
 export interface SubappSdkDispatcher {
-  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; signal?: AbortSignal }): Promise<unknown>
+  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown>
 }
 
 /** 必须在 app.whenReady() 前调用；否则 Electron 不会把自定义 scheme 当成安全标准 origin。 */
@@ -385,7 +386,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
         return await this.#callService(view, request.payload)
       }
       const job = source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined
-      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, jobId: job?.jobId, signal: job?.signal })
+      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, jobId: job?.jobId, occurrenceId: job?.occurrenceId, signal: job?.signal })
       this.#inflightSdk.add(pending)
       if (source === "service") this.#inflightServiceSdk.add(pending)
       try { return await pending } finally { this.#inflightSdk.delete(pending); this.#inflightServiceSdk.delete(pending) }
