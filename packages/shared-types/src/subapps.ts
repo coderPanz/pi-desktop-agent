@@ -81,6 +81,8 @@ export type SubappStorageMigrationOperation =
   | { type: "renameBlobJsonField"; collection: string; blobField: string; from: string; to: string }
   | { type: "removeBlobJsonField"; collection: string; blobField: string; field: string }
   | { type: "setBlobJsonDefault"; collection: string; blobField: string; field: string; value: string | number | boolean | null }
+  /** 原字节校验通过后替换二进制片段；Base64 使用标准编码。 */
+  | { type: "spliceBlobBytes"; collection: string; blobField: string; offset: number; expectedBase64: string; replacementBase64: string }
 
 export interface SubappStorageMigration {
   from: number

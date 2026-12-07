@@ -132,6 +132,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                             case "renameBlobJsonField": return `将 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.from} 重命名为 ${operation.to}`
                             case "removeBlobJsonField": return `删除 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.field}`
                             case "setBlobJsonDefault": return `为 ${operation.collection}.${operation.blobField} 引用的 JSON Blob 字段 ${operation.field} 设置默认值 ${JSON.stringify(operation.value)}`
+                            case "spliceBlobBytes": return `校验并替换 ${operation.collection}.${operation.blobField} 引用的 Blob 在偏移 ${operation.offset} 处的字节`
                           }
                         }).join("；")}</p>
                       ))}

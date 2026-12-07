@@ -201,7 +201,7 @@ const applySteps = (db: DatabaseSync, steps: readonly SubappStorageMigration[], 
         }
         continue
       }
-      if (operation.type === "renameBlobJsonField" || operation.type === "removeBlobJsonField" || operation.type === "setBlobJsonDefault") {
+      if (operation.type === "renameBlobJsonField" || operation.type === "removeBlobJsonField" || operation.type === "setBlobJsonDefault" || operation.type === "spliceBlobBytes") {
         const rows = select.all(operation.collection) as unknown as { scope: string; key: string; value: string }[]
         processed += rows.length
         if (processed > 100_000) throw new Error("数据迁移超过处理上限。")
@@ -220,25 +220,39 @@ const applySteps = (db: DatabaseSync, steps: readonly SubappStorageMigration[], 
           seen.add(id)
           if (!previousBlobBytes.has(row.scope)) previousBlobBytes.set(row.scope, Number((blobBytes.get(row.scope) as { used: number | bigint }).used))
           const originalBytes = Number(blob.bytes)
-          if (!Number.isSafeInteger(originalBytes) || originalBytes < 1 || originalBytes > 64 * 1024) throw new Error("Blob 迁移仅支持 64 KiB 以内的 JSON object。")
+          const maxBytes = operation.type === "spliceBlobBytes" ? 10 * 1024 * 1024 : 64 * 1024
+          if (!Number.isSafeInteger(originalBytes) || originalBytes < 1 || originalBytes > maxBytes) throw new Error("Blob 迁移文件大小无效或超过上限。")
           processedBlobBytes += originalBytes
           if (processedBlobBytes > 16 * 1024 * 1024) throw new Error("Blob 迁移内容超过 16 MiB 上限。")
           const filename = path.join(blobDirectory, id)
-          const { value, identity } = readMigrationBlob(filename, originalBytes)
-          if (operation.type === "renameBlobJsonField") {
-            if (!Object.hasOwn(value, operation.from)) continue
-            if (Object.hasOwn(value, operation.to)) throw new Error("Blob 迁移目标字段已存在。")
-            value[operation.to] = value[operation.from]
-            delete value[operation.from]
-          } else if (operation.type === "removeBlobJsonField") {
-            if (!Object.hasOwn(value, operation.field)) continue
-            delete value[operation.field]
+          const { contents, identity } = readMigrationBlob(filename, originalBytes)
+          let encoded: Buffer
+          if (operation.type === "spliceBlobBytes") {
+            const expected = Buffer.from(operation.expectedBase64, "base64")
+            const replacement = Buffer.from(operation.replacementBase64, "base64")
+            const end = operation.offset + expected.byteLength
+            if (expected.byteLength === 0 || end > contents.byteLength || !contents.subarray(operation.offset, end).equals(expected)) throw new Error("二进制 Blob 迁移原字节不匹配。")
+            if (expected.equals(replacement)) continue
+            const nextBytes = contents.byteLength - expected.byteLength + replacement.byteLength
+            if (nextBytes > maxBytes || processedBlobBytes + nextBytes > 16 * 1024 * 1024) throw new Error("二进制 Blob 迁移内容超过上限。")
+            encoded = Buffer.concat([contents.subarray(0, operation.offset), replacement, contents.subarray(end)], nextBytes)
           } else {
-            if (Object.hasOwn(value, operation.field)) continue
-            value[operation.field] = operation.value
+            const value = parseMigrationJsonBlob(contents)
+            if (operation.type === "renameBlobJsonField") {
+              if (!Object.hasOwn(value, operation.from)) continue
+              if (Object.hasOwn(value, operation.to)) throw new Error("Blob 迁移目标字段已存在。")
+              value[operation.to] = value[operation.from]
+              delete value[operation.from]
+            } else if (operation.type === "removeBlobJsonField") {
+              if (!Object.hasOwn(value, operation.field)) continue
+              delete value[operation.field]
+            } else {
+              if (Object.hasOwn(value, operation.field)) continue
+              value[operation.field] = operation.value
+            }
+            if (!isServiceJson(value)) throw new Error("迁移后的 Blob 超出 JSON 大小或深度限制。")
+            encoded = Buffer.from(JSON.stringify(value), "utf8")
           }
-          if (!isServiceJson(value)) throw new Error("迁移后的 Blob 超出 JSON 大小或深度限制。")
-          const encoded = Buffer.from(JSON.stringify(value), "utf8")
           processedBlobBytes += encoded.byteLength
           if (processedBlobBytes > 16 * 1024 * 1024) throw new Error("Blob 迁移内容超过 16 MiB 上限。")
           replaceMigrationBlob(filename, encoded, identity)
@@ -282,7 +296,7 @@ const validScopeId = (value: unknown): value is string => typeof value === "stri
 
 const sameBlobIdentity = (left: Stats, right: Stats): boolean => right.isFile() && right.nlink === 1 && left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs
 
-const readMigrationBlob = (filename: string, bytes: number): { value: Record<string, unknown>; identity: Stats } => {
+const readMigrationBlob = (filename: string, bytes: number): { contents: Buffer; identity: Stats } => {
   if (typeof constants.O_NOFOLLOW !== "number" || constants.O_NOFOLLOW === 0 || typeof constants.O_NONBLOCK !== "number" || constants.O_NONBLOCK === 0) throw new Error("当前平台不支持安全读取 Blob 迁移文件。")
   const file = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   let identity: Stats
@@ -300,11 +314,15 @@ const readMigrationBlob = (filename: string, bytes: number): { value: Record<str
     if (used !== bytes || !sameBlobIdentity(identity, fstatSync(file))) throw new Error("Blob 迁移读取期间文件发生变化。")
     contents = contents.subarray(0, used)
   } finally { closeSync(file) }
+  return { contents, identity }
+}
+
+const parseMigrationJsonBlob = (contents: Buffer): Record<string, unknown> => {
   let value: unknown
   try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(contents)) as unknown }
   catch { throw new Error("Blob 迁移仅支持 UTF-8 JSON object。") }
   if (typeof value !== "object" || value === null || Array.isArray(value) || !isServiceJson(value)) throw new Error("Blob 迁移仅支持有限大小和深度的 JSON object。")
-  return { value: value as Record<string, unknown>, identity }
+  return value as Record<string, unknown>
 }
 
 const replaceMigrationBlob = (filename: string, contents: Uint8Array, identity: Stats): void => {
