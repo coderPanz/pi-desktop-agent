@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordQuery, SubappRecordTransactionResult, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionResult, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
 
 import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
 import { validateRecordModels } from "./record-models.ts"
@@ -117,6 +117,19 @@ export class StorageBroker {
         delivered_at INTEGER,
         PRIMARY KEY (name, event_id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS storage_revision (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL CHECK (revision >= 0 AND revision <= 9007199254740991)
+      ) STRICT;
+      INSERT OR IGNORE INTO storage_revision (id, revision) VALUES (1, 0);
+    `)
+    // SQLite 触发器也覆盖其他连接和升级迁移，避免应用回调漏掉中间写入或 ABA 变化。
+    for (const table of ["kv", "records"] as const) for (const operation of ["INSERT", "UPDATE", "DELETE"] as const) database.exec(`
+      CREATE TRIGGER IF NOT EXISTS subapp_revision_${table}_${operation.toLowerCase()} AFTER ${operation} ON ${table}
+      BEGIN
+        UPDATE storage_revision SET revision = revision + 1 WHERE id = 1;
+        SELECT CASE WHEN changes() != 1 THEN RAISE(ABORT, 'storage revision unavailable') END;
+      END;
     `)
     return new StorageBroker({
       installationId: input.installationId,
@@ -281,11 +294,44 @@ export class StorageBroker {
     return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, true, event) as SubappStorageEventTransactionResult
   }
 
-  #transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown, allowKv: boolean, event?: SubappTransactionalEvent): SubappStorageTransactionResult | SubappStorageEventTransactionResult {
+  storageRevision(context: StorageContext): number {
+    this.#namespace(context, "installation")
+    return this.#readStorageRevision()
+  }
+
+  transactionStorageAtRevision(context: StorageContext, revision: unknown, actionsInput: unknown): { ok: boolean } {
+    const parsed = parseCallbackTransaction(revision, actionsInput)
+    const result = this.#transactionRecords(context, "installation", [], parsed.actions, true, undefined, parsed.revision)
+    return { ok: result.ok }
+  }
+
+  transactionStorageAtRevisionAndEmit(context: StorageContext, revision: unknown, actionsInput: unknown, event: SubappTransactionalEvent): SubappStorageEventTransactionResult {
+    const parsed = parseCallbackTransaction(revision, actionsInput)
+    return this.#transactionRecords(context, "installation", [], parsed.actions, true, event, parsed.revision) as SubappStorageEventTransactionResult
+  }
+
+  queryStorageAtRevision(context: StorageContext, revision: unknown, actionsInput: unknown, collection: unknown, options: unknown): { ok: true; page: SubappRecordPage } | { ok: false } {
+    const parsed = parseCallbackTransaction(revision, actionsInput)
+    const query = { type: "query", collection, ...(options === undefined ? {} : { options }) }
+    const result = this.#transactionRecords(context, "installation", [], [...parsed.actions, query], true, undefined, parsed.revision, true)
+    if (!result.ok) return { ok: false }
+    const last = result.results.at(-1)
+    if (last === null || last === undefined || !("page" in last)) throw new StorageDeniedError("回调事务查询结果无效。")
+    return { ok: true, page: last.page }
+  }
+
+  #readStorageRevision(): number {
+    const row = this.#database.prepare("SELECT revision FROM storage_revision WHERE id = 1").get() as { revision: number } | undefined
+    if (row === undefined || !Number.isSafeInteger(row.revision) || row.revision < 0) throw new StorageDeniedError("存储事务版本不可用。")
+    return row.revision
+  }
+
+  #transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown, allowKv: boolean, event?: SubappTransactionalEvent, expectedRevision?: number, preview = false): SubappStorageTransactionResult | SubappStorageEventTransactionResult {
+    if (preview && (scope !== "installation" || event !== undefined || expectedRevision === undefined)) throw new StorageDeniedError("存储事务预览参数无效。")
     const namespace = this.#namespace(context, scope)
     if (!isServiceJson({ conditions: conditionsInput, actions: actionsInput, ...(event === undefined ? {} : { event }) })) throw new StorageDeniedError("Records 事务请求必须为不超过 64 KiB 的 JSON。")
     const conditions = parseTransactionConditions(conditionsInput, allowKv)
-    const actions = parseTransactionActions(actionsInput, allowKv)
+    const actions = parseTransactionActions(actionsInput, allowKv, expectedRevision !== undefined)
     if (conditions.length + actions.length > 100) throw new StorageDeniedError("Records 事务条件和操作合计不能超过 100 项。")
     const requestHash = event === undefined ? undefined : createHash("sha256").update(JSON.stringify({ conditions: conditionsInput, actions: actionsInput, event })).digest("hex")
     return this.#withRecordTransaction(scope, namespace, () => {
@@ -296,6 +342,8 @@ export class StorageBroker {
           return JSON.parse(existing.result) as SubappStorageEventTransactionResult
         }
       }
+      // 已提交事件的重试必须先返回原结果；只有新请求才检查回调读取的版本。
+      if (expectedRevision !== undefined && this.#readStorageRevision() !== expectedRevision) return { ok: false, conflictIndex: -1 }
       for (const [index, condition] of conditions.entries()) {
         const value = "type" in condition
           ? this.getKv(context, scope, condition.key)
@@ -331,7 +379,7 @@ export class StorageBroker {
         throw new StorageQuotaError("事务事件队列或保留记录已达到上限。")
       this.#database.prepare("INSERT INTO event_outbox (name, event_id, request_hash, data, result, job_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(event.name, event.eventId, requestHash!, data, encoded, jobId, now)
       return result
-    })
+    }, preview)
   }
 
   pendingEvents(): readonly (SubappTransactionalEvent & { jobId: string })[] {
@@ -358,7 +406,7 @@ export class StorageBroker {
     }
   }
 
-  #withRecordTransaction<T>(scope: StorageScope, namespace: string, apply: () => T): T {
+  #withRecordTransaction<T>(scope: StorageScope, namespace: string, apply: () => T, preview = false): T {
     if (scope === "ephemeral") {
       const previous = this.#ephemeralRecords.get(namespace)
       const copy = new Map([...previous ?? []].map(([collection, records]) => [collection, new Map(records)]))
@@ -371,7 +419,11 @@ export class StorageBroker {
       }
     }
     this.#database.exec("BEGIN IMMEDIATE")
-    try { const result = apply(); this.#validateModels(namespace, this.#models); this.#database.exec("COMMIT"); return result }
+    let result: T
+    try {
+      result = apply()
+      if (!preview) { this.#validateModels(namespace, this.#models); this.#database.exec("COMMIT"); return result }
+    }
     catch (error) {
       try { this.#database.exec("ROLLBACK") }
       catch (rollbackError) {
@@ -380,6 +432,10 @@ export class StorageBroker {
       }
       throw error
     }
+    // 查询预览仅在短事务中重放写入，始终回滚；失败后不能继续使用该连接。
+    try { this.#database.exec("ROLLBACK") }
+    catch (error) { this.#failed = true; throw new AggregateError([error], "回调事务查询回滚失败，存储已停用。") }
+    return result
   }
 
   #validateModels(namespace: string, models: readonly SubappRecordModel[], ephemeral = false): void {
@@ -654,8 +710,14 @@ const parseTransactionConditions = (input: unknown, allowKv: boolean): readonly 
   return input as SubappStorageTransactionCondition[]
 }
 
-const parseTransactionActions = (input: unknown, allowKv: boolean): readonly SubappStorageTransactionAction[] => {
-  if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new StorageDeniedError("Records 事务须包含 1 至 100 项操作。")
+const parseCallbackTransaction = (revision: unknown, actions: unknown): { revision: number; actions: readonly SubappStorageTransactionAction[] } => {
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) throw new StorageDeniedError("存储事务版本无效。")
+  if (!Array.isArray(actions) || actions.length > 100 || actions.some(item => typeof item !== "object" || item === null || Array.isArray(item) || !["kv.set", "kv.delete", "put", "delete"].includes((item as Record<string, unknown>)["type"] as string))) throw new StorageDeniedError("回调事务仅支持 KV 和记录写入操作。")
+  return { revision, actions: actions as SubappStorageTransactionAction[] }
+}
+
+const parseTransactionActions = (input: unknown, allowKv: boolean, allowEmpty = false): readonly SubappStorageTransactionAction[] => {
+  if (!Array.isArray(input) || (!allowEmpty && input.length === 0) || input.length > 100) throw new StorageDeniedError("Records 事务操作数量无效。")
   for (const item of input as unknown[]) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) throw new StorageDeniedError("Records 事务操作无效。")
     const action = item as Record<string, unknown>

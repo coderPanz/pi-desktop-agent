@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from "electron"
 
 import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
 
+import { runCallbackTransaction, runCallbackTransactionAndEmit } from "./callback-transaction.ts"
+
 /** 仅此处可见 ipcRenderer；Subapp bundle 只能调用固定、版本化 SDK。 */
 const invoke = async <T>(operation: SubappSdkOperation, payload: Record<string, unknown>): Promise<T> =>
   await ipcRenderer.invoke("pi-subapp:sdk", { operation, payload }) as T
@@ -91,7 +93,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.kv.delete", "storage.transaction", "storage.transactionAndEmit", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "service.call"])
+const features = new Set(["storage.kv", "storage.kv.delete", "storage.transaction", "storage.transactionAndEmit", "storage.transaction.callback", "storage.transaction.callback.query", "storage.transaction.callback.emit", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "service.call"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -102,6 +104,8 @@ const api = Object.freeze({
     delete: async (key: string): Promise<boolean> => await invoke("storage.kv.delete", { key }),
     transaction: async (actions: readonly SubappStorageTransactionAction[], conditions: readonly SubappStorageTransactionCondition[] = []): Promise<SubappStorageTransactionResult> => await invoke("storage.transaction", { actions, conditions }),
     transactionAndEmit: async (actions: readonly SubappStorageTransactionAction[], event: SubappTransactionalEvent, conditions: readonly SubappStorageTransactionCondition[] = []): Promise<SubappStorageEventTransactionResult> => await invoke("storage.transactionAndEmit", { actions, conditions, event }),
+    runTransaction: async <T>(callback: Parameters<typeof runCallbackTransaction<T>>[1]): Promise<Awaited<ReturnType<typeof runCallbackTransaction<T>>>> => await runCallbackTransaction(invoke, callback),
+    runTransactionAndEmit: async (callback: Parameters<typeof runCallbackTransactionAndEmit>[1]): Promise<Awaited<ReturnType<typeof runCallbackTransactionAndEmit>>> => await runCallbackTransactionAndEmit(invoke, callback),
     records: Object.freeze({
       get: async (collection: string, key: string): Promise<{ key: string; value: unknown } | undefined> => await invoke("storage.records.get", { collection, key }),
       put: async (collection: string, key: string, value: unknown): Promise<void> => await invoke("storage.records.put", { collection, key, value }),

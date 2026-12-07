@@ -238,7 +238,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.transaction" | "storage.transactionAndEmit" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.transaction" | "storage.transactionAndEmit" | "storage.transaction.callback.version" | "storage.transaction.callback.commit" | "storage.transaction.callback.commitAndEmit" | "storage.transaction.callback.query" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }
@@ -288,6 +288,22 @@ export type SubappStorageTransactionAction = SubappRecordTransactionAction
 export type SubappStorageTransactionResult =
   | { ok: true; results: readonly (null | { record: { key: string; value: unknown } | null } | { page: SubappRecordPage } | { kv: { exists: false } | { exists: true; value: unknown } })[] }
   | { ok: false; conflictIndex: number }
+
+export interface SubappCallbackTransaction {
+  kv: {
+    get(key: string): Promise<unknown>
+    set(key: string, value: unknown): void
+    delete(key: string): void
+  }
+  records: {
+    get(collection: string, key: string): Promise<{ key: string; value: unknown } | undefined>
+    query(collection: string, options?: SubappRecordQuery): Promise<SubappRecordPage>
+    put(collection: string, key: string, value: unknown): void
+    delete(collection: string, key: string): void
+  }
+}
+export type SubappCallbackTransactionResult<T> = { ok: true; value: T } | { ok: false; reason: "conflict" }
+export type SubappCallbackEventTransactionResult = { ok: true; jobId: string } | { ok: false; reason: "conflict" }
 
 export interface SubappTransactionalEvent { name: string; eventId: string; data: Record<string, unknown> }
 export type SubappRecordEventTransactionResult =
