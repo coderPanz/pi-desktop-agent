@@ -179,7 +179,15 @@ PATH 会在系统目录后补常见安装位置（Homebrew、`~/.local/bin`、nv
 
 `subapps/task-board/` 展示了 UI 调用 Service 并使用托管 records 保存数据：在 manifest 中声明方法、输入输出 Schema 和所需能力，UI 使用 `piSubapp.service.call` 调用，Service 使用 `piSubapp.service.handle` 注册。每次调用使用独立 Service 环境，跨调用状态应保存在获授权的存储中。调用可用 `timeoutMs` 或 `AbortSignal` 取消；失败时可读取错误的 `code`。
 
-Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` profile 在同时获得 `workspace.read` 授权时可使用 `read_workspace` 工具读取获授权目录中的文本文件，单次工具输出最多 64 KiB。经 UI–Service RPC 调用时，方法还须声明这两项能力。文件内容会进入该会话和模型上下文；会话历史不会随撤权自动删除。目前尚未接入工作区写入、命令或网络的 AI 工具代理。
+Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` profile 可在获得 `workspace.read` 授权时使用 `read_workspace`，`coding-networked` 和 `automation` 可在获得 `network.fetch` 的 host 与 GET 授权时使用 `fetch_network`。工具输出最多 64 KiB，网络不自动跟随重定向；经 UI–Service RPC 调用时，方法还须声明相关能力。读取的内容会进入会话和模型上下文，会话历史不会随撤权自动删除。
+
+在 macOS 上，`coding-workspace`、`coding-git`、`coding-networked` 和 `automation` 可在 `workspace.write` 授权范围内请求创建最多 4 KiB 的新文本文件；`coding-git`、`coding-networked` 和 `automation` 可在 `command.run` 授权下请求读取 Git 已跟踪文件状态。两者均需工作区 scope 和逐次确认；Git 还需 `command:git-status` scope。文件不能覆盖，命令不能自选参数或执行其他程序，取消或失败可能留下不完整文件。这些代理、沙箱及确认流程尚未行为验证；具体 scope 和限制见 [对话式构建指南](docs/Subapp-对话式构建指南.md)。
+
+通过 SDK 发起除 GET、HEAD 以外的网络请求时，除现有 host/method 授权外，还需要在主窗口逐次确认；地址可能包含敏感参数，确认结果会审计但不会记录地址。取消、超时、撤权或无法写入确认审计时请求会被拒绝，后台任务也需要确认。GET 仍可能产生服务端副作用，应用必须自行控制。此确认流程尚未进行行为验证。
+
+可检查 `supports("ai.run.outputSchema")` 后向 `ai.run` 的第四个参数传入 `outputSchema`，要求模型仅返回 JSON，宿主按支持的 Schema 子集校验后返回 `output` 字符串；业务规则仍由 Service 校验。即使结果校验失败，已经产生的模型用量仍会计入。新工具代理及输出校验尚未进行行为验证。
+
+主对话可用 `create_subapp_template` 创建 Web、React 或 Vue 源码，`inspect_subapp` 提供隔离构建和静态诊断；`diagnose_subapp` 可在临时环境检查启动、Job handler 和少量 Service 方法，并可选择独立空存储及网络模拟响应，不能验证真实数据、任务调度或外部服务。UI 构建固定使用宿主的 esbuild 0.28.2、React 19.3.1 或 Vue 3.5.30，Vue 当前使用 JS/TS 渲染函数。运行诊断的隔离和行为尚未手动验证；详细限制见 [对话式构建指南](docs/Subapp-对话式构建指南.md)。
 
 隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
 

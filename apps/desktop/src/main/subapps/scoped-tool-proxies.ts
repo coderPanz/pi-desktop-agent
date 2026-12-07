@@ -8,6 +8,24 @@ export type ScopedCodingToolProxies = {
   fetch?: (url: string, method?: string) => Promise<{ status: number; body: string }>
 }
 
+/** 实际 AI Session 只接入生产 Host 提供的受限代理。 */
+export type ScopedAiToolProxies = {
+  readWorkspace?: (path: string, signal: AbortSignal) => Promise<string>
+  writeWorkspace?: (path: string, content: string, signal: AbortSignal) => Promise<void>
+  gitStatus?: (signal: AbortSignal) => Promise<string>
+  fetchNetwork?: (url: string, signal: AbortSignal) => Promise<{ status: number; body: string }>
+}
+
+export const createScopedAiToolProxies = (allowedTools: readonly ScopedCodingTool[], available: ScopedAiToolProxies): ScopedAiToolProxies => {
+  const allowed = new Set(allowedTools)
+  return {
+    ...(allowed.has("workspace.read") && available.readWorkspace !== undefined ? { readWorkspace: available.readWorkspace } : {}),
+    ...(allowed.has("workspace.write") && available.writeWorkspace !== undefined ? { writeWorkspace: available.writeWorkspace } : {}),
+    ...(allowed.has("command.run") && available.gitStatus !== undefined ? { gitStatus: available.gitStatus } : {}),
+    ...(allowed.has("network.fetch") && available.fetchNetwork !== undefined ? { fetchNetwork: available.fetchNetwork } : {}),
+  }
+}
+
 /** Host proxy 的唯一实现：所有实际 I/O 仍回到 CapabilityBroker，不能调用 Node 工具。 */
 export const createScopedCodingToolProxies = (input: {
   allowedTools: readonly ScopedCodingTool[]

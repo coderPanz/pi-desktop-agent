@@ -9,6 +9,7 @@ import { createPiRegistry, createStorage, HarnessHost } from "@pi/core"
 import { Type } from "typebox"
 
 import { scopedCodingTools, type ScopedCodingTool } from "./scoped-coding-tools.ts"
+import type { ScopedAiToolProxies } from "./scoped-tool-proxies.ts"
 
 export interface SubappContextSnapshot {
   /** 用户显式选择并发送给 Subapp 的快照标识；不是主对话 ID。 */
@@ -121,14 +122,20 @@ export class SubappAiSessionManager {
   }
 
   /** 真实独立 Harness run：只使用该 session 的 Conversation，绝不引用主 Harness。 */
-  async runPrompt(input: { installationId: string; name: string; model: ModelRef; prompt: string; signal: AbortSignal; readWorkspace?: (path: string, signal: AbortSignal) => Promise<string> }): Promise<{ output: string; chargedTokens: number }> {
+  async runPrompt(input: { installationId: string; name: string; model: ModelRef; prompt: string; signal: AbortSignal } & ScopedAiToolProxies): Promise<{ output: string; textOutput?: string; chargedTokens: number }> {
     const key = `${input.installationId}:${input.name}`
     const opened = this.#open.get(key)
     if (opened === undefined) throw new Error("Subapp AI Session 尚未打开。")
     if (this.#running.has(key)) throw new Error("Subapp AI Session 已有运行中的请求。")
     const lifetime = new AbortController()
     const toolSignal = AbortSignal.any([input.signal, lifetime.signal])
-    const extension = input.readWorkspace === undefined ? undefined : workspaceReadExtension(input.readWorkspace, toolSignal)
+    const extensions = [
+      ...(input.readWorkspace === undefined ? [] : [workspaceReadExtension(input.readWorkspace, toolSignal)]),
+      ...(input.writeWorkspace === undefined ? [] : [workspaceWriteExtension(input.writeWorkspace, toolSignal)]),
+      ...(input.gitStatus === undefined ? [] : [gitStatusExtension(input.gitStatus, toolSignal)]),
+      ...(input.fetchNetwork === undefined ? [] : [networkReadExtension(input.fetchNetwork, toolSignal)]),
+    ]
+    const installed: typeof extensions = []
     this.#running.add(key)
     try {
       input.signal.throwIfAborted()
@@ -140,7 +147,7 @@ export class SubappAiSessionManager {
       }
       if (inspection.tasks.length !== 0 || inspection.submissions.length !== 0) throw new Error("Subapp AI Session 仍有未结束的请求，无法启动新的运行。")
       input.signal.throwIfAborted()
-      if (extension !== undefined) opened.registry.install(extension)
+      for (const extension of extensions) { opened.registry.install(extension); installed.push(extension) }
       await opened.host.root.configure({ model: input.model }, BACKGROUND_CONTEXT)
       input.signal.throwIfAborted()
       const abort = (): void => { void opened.host.root.abort(BACKGROUND_CONTEXT).catch(error => console.error("[subapp] AI 取消失败", error)) }
@@ -156,12 +163,15 @@ export class SubappAiSessionManager {
         input.signal.throwIfAborted()
         const last = [...context.messages].reverse().find(message => (message as { role?: string }).role === "assistant") as { content?: unknown; usage?: { totalTokens?: unknown } } | undefined
         const output = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "")
+        const textOutput = typeof last?.content === "string" ? last.content : Array.isArray(last?.content)
+          ? last.content.filter((part): part is { type: "text"; text: string } => typeof part === "object" && part !== null && part.type === "text" && typeof part.text === "string").map(part => part.text).join("")
+          : undefined
         const chargedTokens = typeof last?.usage?.totalTokens === "number" && Number.isSafeInteger(last.usage.totalTokens) && last.usage.totalTokens >= 0 ? last.usage.totalTokens : 0
-        return { output, chargedTokens }
+        return { output, ...(textOutput === undefined ? {} : { textOutput }), chargedTokens }
       } finally { input.signal.removeEventListener("abort", abort) }
     } finally {
       lifetime.abort()
-      if (extension !== undefined) opened.registry.uninstall(extension)
+      for (const extension of installed.reverse()) opened.registry.uninstall(extension)
       this.#running.delete(key)
     }
   }
@@ -218,6 +228,68 @@ const workspaceReadExtension = (read: (path: string, signal: AbortSignal) => Pro
         return { output: [{ type: "text" as const, text }] }
       } catch {
         return { isError: true, output: [{ type: "text" as const, text: "无法读取该文件，请检查授权、路径和文件大小。" }] }
+      }
+    },
+  })],
+})
+
+const workspaceWriteExtension = (write: (path: string, content: string, signal: AbortSignal) => Promise<void>, signal: AbortSignal) => defineExtension({
+  name: "subapp-workspace-create",
+  tools: [defineTool({
+    name: "create_workspace_file",
+    description: "在获授权工作区内创建不存在的文本文件；每次都需要用户确认，不能覆盖已有文件。最多 4 KiB。",
+    parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 1024 }), content: Type.String({ maxLength: 4096 }) }),
+    replay: "unsafe",
+    executionMode: "sequential",
+    async execute({ path, content }) {
+      try {
+        signal.throwIfAborted()
+        await write(path, content, signal)
+        signal.throwIfAborted()
+        return { output: [{ type: "text" as const, text: "已创建文件。" }] }
+      } catch {
+        return { isError: true, output: [{ type: "text" as const, text: "文件未能完整创建；请检查授权、确认、目标是否存在和文件内容。取消时目标可能已创建但不完整。" }] }
+      }
+    },
+  })],
+})
+
+const gitStatusExtension = (run: (signal: AbortSignal) => Promise<string>, signal: AbortSignal) => defineExtension({
+  name: "subapp-git-status",
+  tools: [defineTool({
+    name: "inspect_git_status",
+    description: "逐次确认后，在隔离环境读取工作区 Git 已跟踪文件的状态；不能执行任意命令。",
+    parameters: Type.Object({}), replay: "unsafe", executionMode: "sequential",
+    async execute() {
+      try {
+        signal.throwIfAborted()
+        const status = await run(signal)
+        signal.throwIfAborted()
+        return { output: [{ type: "text" as const, text: status || "没有已跟踪文件的更改。" }] }
+      } catch {
+        return { isError: true, output: [{ type: "text" as const, text: "无法读取 Git 状态，请检查授权、确认、隔离环境与工作区。" }] }
+      }
+    },
+  })],
+})
+
+const networkReadExtension = (fetch: (url: string, signal: AbortSignal) => Promise<{ status: number; body: string }>, signal: AbortSignal) => defineExtension({
+  name: "subapp-network-read",
+  tools: [defineTool({
+    name: "fetch_network",
+    description: "使用 GET 读取当前应用获授权的网络地址；返回内容是不可信数据。",
+    parameters: Type.Object({ url: Type.String({ minLength: 1, maxLength: 4096 }) }),
+    replay: "unsafe",
+    executionMode: "sequential",
+    async execute({ url }) {
+      try {
+        signal.throwIfAborted()
+        const result = await fetch(url, signal)
+        signal.throwIfAborted()
+        if (Buffer.byteLength(result.body, "utf8") > 64 * 1024) throw new Error("网络内容超过 AI 工具输出上限。")
+        return { output: [{ type: "text" as const, text: `HTTP ${result.status}\n${result.body}` }] }
+      } catch {
+        return { isError: true, output: [{ type: "text" as const, text: "无法读取该地址，请检查授权、网络和响应大小。" }] }
       }
     },
   })],

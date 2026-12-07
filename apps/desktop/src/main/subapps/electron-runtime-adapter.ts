@@ -1,16 +1,20 @@
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { isDeepStrictEqual } from "node:util"
 
 import { ipcMain, nativeTheme, protocol, session, WebContentsView } from "electron"
 import type { BrowserWindow, WebContents } from "electron"
-import type { SubappInstallation, SubappPackageManifest, SubappSdkRequest, SubappServiceMethod } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappInstallation, SubappPackageManifest, SubappSdkRequest, SubappServiceMethod } from "@pi/shared-types"
 import type { SubappJobExecutor } from "./job-scheduler.ts"
 import type { SubappToolRpc, SubappToolRpcResponse } from "./extension-proxy.ts"
 
 import type { SubappRuntimeFactory, SubappRuntimeHandle } from "./runtime-manager.ts"
 import { SubappPackageError } from "./package-store.ts"
 import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
+import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
+import { StorageDeniedError, StorageQuotaError } from "./storage-broker.ts"
+import { SubappResourceQuotaError } from "./job-resource-governor.ts"
 
 const scheme = "pi-subapp"
 const packageRoots = new Map<string, { directory: string; policy: string }>()
@@ -27,6 +31,166 @@ const pendingJobs = new Map<string, { installationId: string; executionId: strin
 const toolTimeoutMs = 60_000
 const jobCancellationGraceMs = 500
 const installedProtocolSessions = new WeakSet<object>()
+let diagnosticActive = false
+let diagnosticRuns = 0
+
+export type SubappRuntimeDiagnosticCase = { method: string; input: unknown; expected?: unknown }
+export type SubappRuntimeDiagnosticNetworkFixture = { url: string; method: string; status: number; body: string }
+export type SubappRuntimeDiagnosticResult = {
+  startup: "loaded"
+  consoleErrors: number
+  consoleLocations: { source: string; line: number }[]
+  deniedRequests: number
+  storageMode: "denied" | "temporary"
+  temporaryStorageCapabilities: SubappCapabilityName[]
+  networkMode: "denied" | "fixtures"
+  job?: { status: "passed" | "failed" | "skipped"; code?: string; progressCount?: number }
+  cases: { method: string; status: "passed" | "failed" | "skipped"; code?: string }[]
+}
+
+const diagnosticStorageCapabilities: readonly SubappCapabilityName[] = ["storage.kv", "storage.records", "storage.blobs"]
+const diagnosticStorageOperations = new Set([
+  "storage.kv.get", "storage.kv.set", "storage.kv.delete", "storage.blobs.put", "storage.blobs.get", "storage.blobs.delete",
+  "storage.records.get", "storage.records.put", "storage.records.list", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction",
+  "storage.transaction", "storage.transaction.callback.version", "storage.transaction.callback.commit", "storage.transaction.callback.query",
+])
+
+/** 诊断 Session 不允许请求任何外部地址，也不能读取其他应用的 package。 */
+const restrictDiagnosticSession = (target: Electron.Session, installationId: string): void => {
+  target.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  target.setPermissionCheckHandler(() => false)
+  target.webRequest.onBeforeRequest((details, callback) => {
+    try {
+      const url = new URL(details.url)
+      callback({ cancel: !(url.protocol === "data:" || url.protocol === "blob:" || (url.protocol === `${scheme}:` && url.hostname === installationId)) })
+    } catch { callback({ cancel: true }) }
+  })
+}
+
+/** 临时诊断仅使用独立空存储和显式模拟响应；不访问生产数据或外网。 */
+export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; preload: string; manifest: SubappPackageManifest; directory: string; cases: readonly SubappRuntimeDiagnosticCase[]; temporaryStorage?: boolean; networkFixtures?: readonly SubappRuntimeDiagnosticNetworkFixture[]; jobInput?: Record<string, unknown> }): Promise<SubappRuntimeDiagnosticResult> => {
+  if (input.manifest.externalUi !== undefined) throw new SubappPackageError("外部 UI 不支持离线运行诊断。")
+  if (input.cases.length > 4 || input.cases.some(item => typeof item.method !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(item.method) || !isServiceJson(item.input) || (Object.hasOwn(item, "expected") && !isServiceJson(item.expected)))) throw new SubappPackageError("诊断用例必须包含最多四个有限大小的 JSON 输入与预期结果。")
+  if (input.jobInput !== undefined && (typeof input.jobInput !== "object" || input.jobInput === null || Array.isArray(input.jobInput) || !isServiceJson(input.jobInput))) throw new SubappPackageError("诊断 Job 输入必须是有限大小的 JSON 对象。")
+  const fixtures = new Map<string, { status: number; body: string; host: string; method: string }>()
+  const networkScope = input.manifest.capabilities.find(capability => capability.name === "network.fetch")?.scopes ?? []
+  if ((input.networkFixtures?.length ?? 0) > 4) throw new SubappPackageError("网络诊断最多提供四个模拟响应。")
+  for (const fixture of input.networkFixtures ?? []) {
+    if (typeof fixture.url !== "string" || fixture.url.length > 2_048 || typeof fixture.method !== "string" || typeof fixture.body !== "string" || Buffer.byteLength(fixture.body, "utf8") > 65_536 || !Number.isInteger(fixture.status) || fixture.status < 200 || fixture.status > 599 || (fixture.status >= 300 && fixture.status < 400)) throw new SubappPackageError("网络诊断模拟响应无效。")
+    let url: URL
+    try { url = new URL(fixture.url) } catch { throw new SubappPackageError("网络诊断地址无效。") }
+    const method = fixture.method.toUpperCase()
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "" || !/^[!#$%&'*+.^_`|~0-9A-Z-]{1,64}$/.test(method) || !networkScope.includes(`host:${url.hostname.toLowerCase()}`) || !networkScope.includes(`method:${method}`)) throw new SubappPackageError("网络诊断地址和方法必须在 manifest scope 中。")
+    url.hash = ""
+    const key = `${method} ${url.href}`
+    if (fixtures.has(key)) throw new SubappPackageError("网络诊断模拟响应不能重复。")
+    fixtures.set(key, { status: fixture.status, body: fixture.body, host: url.hostname.toLowerCase(), method })
+  }
+  // Electron 内存 Session 不能显式销毁；限制总次数，避免不受控增长。
+  if (diagnosticActive || diagnosticRuns >= 16) throw new SubappPackageError("当前进程的 Subapp 运行诊断正在使用或已达到次数上限。")
+  diagnosticActive = true
+  diagnosticRuns += 1
+  const installationId = `diagnostic-${randomUUID()}`
+  const now = Date.now()
+  const capabilities = input.temporaryStorage === true ? diagnosticStorageCapabilities.filter(name => input.manifest.capabilities.some(capability => capability.name === name)) : []
+  if (fixtures.size > 0) capabilities.push("network.fetch")
+  if (input.jobInput !== undefined && input.manifest.capabilities.some(capability => capability.name === "jobs.manage")) capabilities.push("jobs.manage")
+  const networkScopes = [...new Set([...fixtures.values()].flatMap(fixture => [`host:${fixture.host}`, `method:${fixture.method}`]))]
+  const installation: SubappInstallation = {
+    installationId, packageId: input.manifest.packageId, packageVersion: input.manifest.packageVersion,
+    packageHash: "0".repeat(64), state: "starting", createdAt: now, updatedAt: now,
+    grant: { installationId, packageId: input.manifest.packageId, packageVersion: input.manifest.packageVersion, grantedAt: now, capabilities, scopedCapabilities: networkScopes.length === 0 ? [] : [{ name: "network.fetch", scopes: networkScopes }] },
+  }
+  let deniedRequests = 0
+  let fixtureRequests = 0
+  let runtime: ElectronSubappRuntime | undefined
+  let storageRoot: string | undefined
+  let storage: SubappSdkBrokerDispatcher | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    if (input.temporaryStorage === true) {
+      // 位于构建任务临时目录，不复用生产 installation、workspace 或审计数据。
+      storageRoot = await mkdtemp(path.join(path.dirname(input.directory), "diagnostic-data-"))
+      storage = new SubappSdkBrokerDispatcher(storageRoot, { id: "diagnostic", root: storageRoot })
+      await storage.configureRecordModels(installationId, input.manifest.recordModels ?? [])
+    }
+    runtime = new ElectronSubappRuntime({
+      host: input.host, preload: input.preload, installation, packageRoot: input.directory,
+      dispatcher: { async dispatch(request) {
+        if (request.request.operation === "network.fetch") {
+          request.signal?.throwIfAborted()
+          const value = request.request.payload["url"]
+          const requestedMethod = request.request.payload["method"]
+          const scopes = request.installation.grant.scopedCapabilities.find(capability => capability.name === "network.fetch")?.scopes ?? []
+          try {
+            if (typeof value !== "string" || value.length > 2_048 || typeof requestedMethod !== "string" || !request.installation.grant.capabilities.includes("network.fetch")) throw new Error()
+            const url = new URL(value)
+            url.hash = ""
+            const method = requestedMethod.toUpperCase()
+            const fixture = fixtures.get(`${method} ${url.href}`)
+            if (fixture === undefined || !scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scopes.includes(`method:${method}`) || fixtureRequests >= 32) throw new Error()
+            fixtureRequests += 1
+            return { status: fixture.status, body: fixture.body }
+          } catch {
+            deniedRequests += 1
+            throw new SubappPackageError("网络诊断没有匹配的已声明模拟响应。")
+          }
+        }
+        if (storage !== undefined && diagnosticStorageOperations.has(request.request.operation)) {
+          try { return await storage.dispatch(request) }
+          catch (error) {
+            if (error instanceof SubappPackageError || error instanceof StorageDeniedError || error instanceof StorageQuotaError || error instanceof SubappResourceQuotaError) deniedRequests += 1
+            throw error
+          }
+        }
+        deniedRequests += 1
+        throw new SubappPackageError("运行诊断不授予该平台能力。")
+      } },
+      methods: input.manifest.service.methods ?? [], uiStorageWritesAllowed: false, allowedOrigins: new Set(), diagnostic: true,
+    })
+    const start = runtime.start()
+    const timeout = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new SubappPackageError("Subapp 运行诊断启动超时。")), 8_000) })
+    await Promise.race([start, timeout])
+    if (timer !== undefined) clearTimeout(timer)
+    let job: SubappRuntimeDiagnosticResult["job"]
+    let jobTimedOut = false
+    if (input.jobInput !== undefined) {
+      if (!capabilities.includes("jobs.manage")) job = { status: "skipped", code: "capability_required" }
+      else {
+        const jobId = randomUUID()
+        const controller = new AbortController()
+        let progressCount = 0
+        const execution = createElectronSubappJobExecutor().execute({ jobId, installationId, trigger: "manual", origin: "subapp", state: "running", createdAt: now, updatedAt: now, input: input.jobInput, attempt: 1 }, controller.signal, async progress => {
+          if (controller.signal.aborted || !Number.isFinite(progress.current) || progress.current < 0 || (progress.total !== undefined && (!Number.isFinite(progress.total) || progress.total < progress.current)) || progressCount >= 100) throw new SubappPackageError("诊断 Job progress 无效或超过上限。")
+          progressCount += 1
+        }).then(() => "passed" as const, () => "failed" as const)
+        const jobTimeout = new Promise<"timeout">(resolve => { timer = setTimeout(() => resolve("timeout"), 3_000) })
+        const outcome = await Promise.race([execution, jobTimeout])
+        if (timer !== undefined) clearTimeout(timer)
+        if (outcome === "timeout") {
+          jobTimedOut = true
+          controller.abort()
+          await runtime.stop()
+          await execution
+          job = { status: "failed", code: "timeout", progressCount }
+        } else job = outcome === "passed" ? { status: "passed", progressCount } : { status: "failed", code: "execution_failed", progressCount }
+      }
+    }
+    const cases: SubappRuntimeDiagnosticResult["cases"] = []
+    for (let index = 0; index < input.cases.length; index += 1) cases.push(jobTimedOut ? { method: input.cases[index]!.method, status: "skipped", code: "runtime_unavailable" } : await runtime.diagnoseCase(input.cases[index]!, index))
+    return { startup: "loaded", consoleErrors: runtime.diagnosticConsoleErrors, consoleLocations: runtime.diagnosticConsoleLocations, deniedRequests, storageMode: input.temporaryStorage === true ? "temporary" : "denied", temporaryStorageCapabilities: capabilities.filter(capability => diagnosticStorageCapabilities.includes(capability)), networkMode: fixtures.size === 0 ? "denied" : "fixtures", ...(job === undefined ? {} : { job }), cases }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    try { await runtime?.stop() }
+    finally {
+      try { await storage?.close() }
+      finally {
+        try { if (storageRoot !== undefined) await rm(storageRoot, { recursive: true, force: true }) }
+        finally { diagnosticActive = false }
+      }
+    }
+  }
+}
 
 const normalizedOrigin = (value: string): string | undefined => {
   try { return new URL(value).origin } catch { return undefined }
@@ -217,7 +381,7 @@ const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">)
     if (!target.startsWith(`${packageInfo.directory}${path.sep}`)) return new Response("forbidden", { status: 403 })
     try {
       const bytes = await readFile(target)
-      const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript; charset=utf-8" : "application/octet-stream"
+      const type = target.endsWith(".html") ? "text/html; charset=utf-8" : target.endsWith(".js") ? "text/javascript; charset=utf-8" : target.endsWith(".css") ? "text/css; charset=utf-8" : "application/octet-stream"
       return new Response(bytes, { headers: { "content-type": type, "content-security-policy": packageInfo.policy } })
     } catch {
       return new Response("not found", { status: 404 })
@@ -289,6 +453,10 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #onUiClose?: (installationId: string) => void
   readonly #externalUi: string | undefined
   readonly #allowedOrigins: ReadonlySet<string>
+  readonly #diagnostic: boolean
+  #diagnosticConsoleErrors = 0
+  readonly #diagnosticConsoleLocations: { source: string; line: number }[] = []
+  readonly #lifetime = new AbortController()
   #ui: WebContentsView | undefined
   #uiVisible = false
   #uiBounds: { x: number; y: number; width: number; height: number } | undefined
@@ -301,7 +469,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   #stopThemeListener: (() => void) | undefined
   #stopFrameHeaders: (() => void) | undefined
 
-  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; methods: readonly SubappServiceMethod[]; uiStorageWritesAllowed: boolean; externalUi?: string; allowedOrigins: ReadonlySet<string>; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void }) {
+  constructor(input: { host: BrowserWindow; preload: string; installation: SubappInstallation; packageRoot: string; dispatcher: SubappSdkDispatcher; methods: readonly SubappServiceMethod[]; uiStorageWritesAllowed: boolean; externalUi?: string; allowedOrigins: ReadonlySet<string>; onServiceCrash?: (installationId: string, message: string, runtime: SubappRuntimeHandle) => void; onUiClose?: (installationId: string) => void; diagnostic?: boolean }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#installation = input.installation
@@ -313,6 +481,31 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     this.#onUiClose = input.onUiClose
     this.#externalUi = input.externalUi
     this.#allowedOrigins = input.allowedOrigins
+    this.#diagnostic = input.diagnostic === true
+  }
+
+  get diagnosticConsoleErrors(): number { return this.#diagnosticConsoleErrors }
+  get diagnosticConsoleLocations(): { source: string; line: number }[] { return [...this.#diagnosticConsoleLocations] }
+
+  #recordDiagnosticConsole(sourceId: string, line: number): void {
+    this.#diagnosticConsoleErrors = Math.min(100, this.#diagnosticConsoleErrors + 1)
+    if (this.#diagnosticConsoleLocations.length >= 8 || !Number.isSafeInteger(line) || line < 1 || line > 1_000_000) return
+    try {
+      const url = new URL(sourceId)
+      const source = url.pathname.replace(/^\/+/, "")
+      if (url.protocol !== `${scheme}:` || url.hostname !== this.#installation.installationId || source.length > 180 || !/^(?:ui|service)\/[a-zA-Z0-9._/-]+$/.test(source) || source.split("/").some(part => part === ".." || part === "." || part === "")) return
+      if (!this.#diagnosticConsoleLocations.some(item => item.source === source && item.line === line)) this.#diagnosticConsoleLocations.push({ source, line })
+    } catch { /* 不返回页面自定义日志或外部地址。 */ }
+  }
+
+  async diagnoseCase(item: SubappRuntimeDiagnosticCase, index: number): Promise<SubappRuntimeDiagnosticResult["cases"][number]> {
+    if (!this.#diagnostic || this.#ui === undefined) throw new SubappPackageError("运行诊断尚未启动。")
+    const method = this.#methods.get(item.method)
+    if (method !== undefined && method.requiredCapabilities.some(capability => !this.#installation.grant.capabilities.includes(capability))) return { method: item.method, status: "skipped", code: "capability_required" }
+    const result = await this.#callService(this.#ui, { callId: String(index + 1), method: item.method, input: item.input, timeoutMs: 3_000 })
+    if (!result.ok) return { method: item.method, status: "failed", code: result.code }
+    if (Object.hasOwn(item, "expected") && !isDeepStrictEqual(result.value, item.expected)) return { method: item.method, status: "failed", code: "unexpected_result" }
+    return { method: item.method, status: "passed" }
   }
 
   async start(): Promise<void> {
@@ -320,16 +513,18 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     packageRoots.set(this.#installation.installationId, { directory: this.#packageRoot, policy: localContentPolicy(this.#installation) })
     const embedOrigins = allowedEmbedOrigins(this.#installation)
     const redirectOrigins = allowedEmbedRedirectOrigins(this.#installation)
-    const isolatedSession = session.fromPartition(`persist:subapp-${this.#installation.installationId}`)
+    const partition = `${this.#diagnostic ? "" : "persist:"}subapp-${this.#installation.installationId}`
+    const isolatedSession = session.fromPartition(partition)
     installPackageProtocol(isolatedSession.protocol)
+    if (this.#diagnostic) restrictDiagnosticSession(isolatedSession, this.#installation.installationId)
     isolatedSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write" && embedOrigins.size > 0))
     isolatedSession.setPermissionCheckHandler((_contents, permission) => permission === "clipboard-sanitized-write" && embedOrigins.size > 0)
     // 第三方嵌入不接管系统下载；避免意外写入用户目录或触发未知文件类型。
     isolatedSession.on("will-download", event => event.preventDefault())
-    const options = { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false }
+    const options = { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, ...(this.#diagnostic ? { disableDialogs: true, disableWakeLocks: true, devTools: false } : {}) }
     // 单独持久 partition 保存第三方登录态；不混入 Host 主窗口 cookie。
-    this.#ui = new WebContentsView({ webPreferences: { ...options, ...(this.#externalUi === undefined ? {} : { preload: undefined }), partition: `persist:subapp-${this.#installation.installationId}` } })
-    this.#service = new WebContentsView({ webPreferences: options })
+    this.#ui = new WebContentsView({ webPreferences: { ...options, ...(this.#externalUi === undefined ? {} : { preload: undefined }), partition } })
+    this.#service = new WebContentsView({ webPreferences: { ...options, ...(this.#diagnostic ? { partition } : {}) } })
     this.#host.contentView.addChildView(this.#ui)
     this.#host.contentView.addChildView(this.#service)
     this.#ui.setBorderRadius(12)
@@ -377,16 +572,22 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   }
 
   #configureView(source: "ui" | "service", view: WebContentsView): void {
+    if (this.#diagnostic) {
+      view.webContents.setAudioMuted(true)
+      view.webContents.on("console-message", details => { if (details.level === "error") this.#recordDiagnosticConsole(details.sourceId, details.lineNumber) })
+    }
     const embedOrigins = allowedEmbedOrigins(this.#installation)
     const redirectOrigins = allowedEmbedRedirectOrigins(this.#installation)
     sdkSenders.set(view.webContents.id, async request => {
       if (this.#stopping) throw new SubappPackageError("Subapp Runtime 正在停止。")
       if (request.operation === "service.call") {
+        if (this.#diagnostic) return serviceError("denied", "诊断期间 UI 不自动调用 Service。")
         if (source !== "ui" || this.#externalUi !== undefined) return serviceError("denied", "仅本地 UI 可以调用 Service。")
         return await this.#callService(view, request.payload)
       }
       const job = source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined
-      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, jobId: job?.jobId, occurrenceId: job?.occurrenceId, signal: job?.signal })
+      const signal = job?.signal === undefined ? this.#lifetime.signal : AbortSignal.any([this.#lifetime.signal, job.signal])
+      const pending = this.#dispatcher.dispatch({ installation: this.#installation, source, request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, jobId: job?.jobId, occurrenceId: job?.occurrenceId, signal })
       this.#inflightSdk.add(pending)
       if (source === "service") this.#inflightServiceSdk.add(pending)
       try { return await pending } finally { this.#inflightSdk.delete(pending); this.#inflightServiceSdk.delete(pending) }
@@ -483,9 +684,14 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       const partition = `subapp-rpc-${this.#installation.installationId}`
       const rpcSession = session.fromPartition(partition)
       installPackageProtocol(rpcSession.protocol)
+      if (this.#diagnostic) restrictDiagnosticSession(rpcSession, this.#installation.installationId)
       rpcSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
       rpcSession.setPermissionCheckHandler(() => false)
-      view = new WebContentsView({ webPreferences: { preload: this.#preload, partition, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false } })
+      view = new WebContentsView({ webPreferences: { preload: this.#preload, partition, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, ...(this.#diagnostic ? { disableDialogs: true, disableWakeLocks: true, devTools: false } : {}) } })
+      if (this.#diagnostic) {
+        view.webContents.setAudioMuted(true)
+        view.webContents.on("console-message", details => { if (details.level === "error") this.#recordDiagnosticConsole(details.sourceId, details.lineNumber) })
+      }
       this.#host.contentView.addChildView(view)
       view.setBounds({ x: 0, y: 0, width: 1, height: 1 })
       const contents = view.webContents
@@ -546,7 +752,13 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     // 已经进入 Broker 的操作必须先收敛，终态不能承诺撤回其外部副作用。
     await Promise.allSettled([...this.#inflightServiceSdk])
     if (this.#stopping || this.#host.isDestroyed()) return
-    const view = new WebContentsView({ webPreferences: { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false } })
+    const partition = `subapp-${this.#installation.installationId}`
+    if (this.#diagnostic) {
+      const isolatedSession = session.fromPartition(partition)
+      installPackageProtocol(isolatedSession.protocol)
+      restrictDiagnosticSession(isolatedSession, this.#installation.installationId)
+    }
+    const view = new WebContentsView({ webPreferences: { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, ...(this.#diagnostic ? { partition, disableDialogs: true, disableWakeLocks: true, devTools: false } : {}) } })
     this.#service = view
     this.#host.contentView.addChildView(view)
     view.setBounds({ x: 0, y: 0, width: 1, height: 1 })
@@ -628,6 +840,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
 
   async stop(): Promise<void> {
     this.#stopping = true
+    this.#lifetime.abort()
     const serviceCall = this.#activeServiceCall
     serviceCall?.cancel("runtime_unavailable")
     this.#stopThemeListener?.()
