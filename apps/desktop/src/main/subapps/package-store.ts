@@ -40,7 +40,7 @@ export class SubappPackageStore {
   async publish(manifest: SubappPackageManifest, sourceDirectory: string, signatureOrSigner?: SubappPackageSignature | ((packageHash: string) => SubappPackageSignature)): Promise<{ packageHash: string; directory: string; trust: SubappInstallCandidate["trust"] }> {
     validateManifest(manifest)
     const source = path.resolve(sourceDirectory)
-    await assertBundle(source)
+    await assertSubappBundle(source)
     for (const name of await readdir(source)) if (metadataFiles.has(name)) throw new SubappPackageError("package bundle 包含保留的元数据文件。")
     const packageHash = await hashSubappPackage(manifest, source)
     const signature = typeof signatureOrSigner === "function" ? signatureOrSigner(packageHash) : signatureOrSigner
@@ -84,7 +84,7 @@ export const verifySubappPackage = async (
 ): Promise<{ manifest: SubappPackageManifest; trust: SubappInstallCandidate["trust"] }> => {
   if (!idPattern.test(expected.packageId) || !versionPattern.test(expected.packageVersion) || !/^[a-f0-9]{64}$/.test(expected.packageHash))
     throw new SubappPackageError("installation package 引用无效。")
-  await assertBundle(directory)
+  await assertSubappBundle(directory)
   let manifest: SubappPackageManifest
   let signature: SubappPackageSignature | undefined
   let hashVersion: string | undefined
@@ -228,7 +228,17 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
   }
 }
 
-const assertBundle = async (directory: string): Promise<void> => {
+/** 不可信 manifest 在构建前验证，结构错误不向调用方暴露内部异常。 */
+export const validateSubappPackageManifest = (value: unknown): SubappPackageManifest => {
+  try { validateManifest(value as SubappPackageManifest) }
+  catch (error) {
+    if (error instanceof SubappPackageError) throw error
+    throw new SubappPackageError("package manifest 结构无效。")
+  }
+  return value as SubappPackageManifest
+}
+
+export const assertSubappBundle = async (directory: string): Promise<void> => {
   const required = ["ui/index.html", "service/index.js"]
   const root = await lstat(directory)
   if (!root.isDirectory() || root.isSymbolicLink()) throw new SubappPackageError("package bundle 根目录无效。")

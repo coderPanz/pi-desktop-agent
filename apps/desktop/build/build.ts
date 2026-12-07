@@ -95,6 +95,12 @@ async function buildSubappWorker(): Promise<void> {
       child.once("exit", resolve)
     })
     if (result !== 0) throw new Error("无法编译 Subapp 安全快照程序，请安装 macOS 命令行开发工具。")
+    const writer = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn("/usr/bin/clang", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64", path.join(appRoot, "build/subapp-create-file.c"), "-o", path.join(directory, "subapp-create-file")], { stdio: "inherit" })
+      child.once("error", reject)
+      child.once("exit", resolve)
+    })
+    if (writer !== 0) throw new Error("无法编译 Subapp 文件创建程序，请安装 macOS 命令行开发工具。")
   }
   // electron-builder 的 pnpm 依赖扫描可能遗漏 esbuild；worker 使用显式打包的固定版本。
   const require = createRequire(import.meta.url)
@@ -113,6 +119,19 @@ async function buildSubappWorker(): Promise<void> {
     copyFile(esbuildBinary, path.join(vendor, "bin", binaryName)),
   ])
   if (process.platform !== "win32") await chmod(path.join(vendor, "bin", binaryName), 0o755)
+  // 框架依赖随宿主固定版本构建；应用构建过程不安装或执行依赖脚本。
+  await esbuild({
+    entryPoints: {
+      react: path.join(appRoot, "build/subapp-frameworks/react.mjs"),
+      "react-dom-client": path.join(appRoot, "build/subapp-frameworks/react-dom-client.mjs"),
+      "react-jsx-runtime": path.join(appRoot, "build/subapp-frameworks/react-jsx-runtime.mjs"),
+      vue: path.join(appRoot, "build/subapp-frameworks/vue.mjs"),
+    },
+    outdir: path.join(directory, "vendor/frameworks"),
+    bundle: true, splitting: true, format: "esm", platform: "browser", target: "es2022", minify: true,
+    define: { "process.env.NODE_ENV": '"production"', __VUE_OPTIONS_API__: "true", __VUE_PROD_DEVTOOLS__: "false", __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: "false" },
+    logLevel: "warning",
+  })
 }
 
 // 构建渲染进程

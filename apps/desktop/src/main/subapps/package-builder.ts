@@ -5,11 +5,16 @@ import path from "node:path"
 
 import type { SubappInstallCandidate, SubappPackageManifest, SubappPackageSignature } from "@pi/shared-types"
 
-import { SubappPackageError, SubappPackageStore } from "./package-store.ts"
+import { assertSubappBundle, SubappPackageError, SubappPackageStore, validateSubappPackageManifest } from "./package-store.ts"
 import type { SubappPackageTrustStore } from "./package-trust.ts"
 
 const sandboxExec = "/usr/bin/sandbox-exec"
 const buildTimeoutMs = 60_000
+export type SubappBuildStage = "source" | "manifest" | "build" | "bundle" | "publish" | "runtime"
+
+export class SubappBuildError extends SubappPackageError {
+  constructor(readonly stage: SubappBuildStage, message: string) { super(message); this.name = "SubappBuildError" }
+}
 const workerErrors = [
   "Subapp 源码目录不能是符号链接。",
   "Subapp 源码目录在构建时发生变化。",
@@ -29,6 +34,13 @@ const workerErrors = [
   "本地应用源码必须包含 ui/index.html",
   "Service 源码须使用 service/index.ts；service/index.js 是构建产物",
   "声明工具、Service 方法或后台任务的应用必须包含 service/index.ts",
+  "UI 源码入口不唯一。",
+  "UI 入口必须使用 script 标签加载 ./app.js。",
+  "UI 构建产物与已有文件冲突。",
+  "UI 依赖必须位于源码快照或宿主框架目录内。",
+  "UI 构建产物无效。",
+  "UI 引入 CSS 时必须在 index.html 加载 ./app.css。",
+  "缺少 Subapp UI 构建依赖，请重新构建应用。",
 ] as const
 
 // The runtime needs to inspect ancestors of allowed paths, but not unrelated files.
@@ -40,7 +52,7 @@ const buildSandboxProfile = (ancestorKeys: readonly string[]): string => `
 (allow file-read*
   (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/dev")
   (literal (param "WORKER")) (literal (param "WORKER_ARCHIVE")) (literal (param "ESBUILD")) (literal (param "SNAPSHOT"))
-  (subpath (param "RUNTIME")) (subpath (param "DEPENDENCY"))
+  (subpath (param "RUNTIME")) (subpath (param "DEPENDENCY")) (subpath (param "FRAMEWORK"))
   (subpath (param "JOB")) (subpath (param "SOURCE")))
 (deny file-write*)
 (allow file-write* (subpath (param "JOB")) (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))
@@ -64,8 +76,25 @@ export class SubappPackageBuilder {
   }
 
   async buildAndPublish(manifest: SubappPackageManifest | undefined, source: string, options: { sourceBoundary?: string; validateManifest?: (manifest: SubappPackageManifest) => void } = {}): Promise<{ packageHash: string; directory: string; trust: SubappInstallCandidate["trust"]; manifest: SubappPackageManifest }> {
+    return await this.#build(manifest, source, options, async (effectiveManifest, output) => {
+      const published = await this.#store.publish(effectiveManifest, output, this.#sign)
+      return { ...published, manifest: effectiveManifest }
+    })
+  }
+
+  async inspect(manifest: SubappPackageManifest | undefined, source: string, options: { sourceBoundary?: string; validateManifest?: (manifest: SubappPackageManifest) => void } = {}): Promise<SubappPackageManifest> {
+    return await this.#build(manifest, source, options, async effectiveManifest => effectiveManifest)
+  }
+
+  /** 临时构建产物只在回调期间存在；运行诊断不能发布或安装它。 */
+  async inspectRuntime<T>(source: string, options: { sourceBoundary?: string; validateManifest?: (manifest: SubappPackageManifest) => void }, inspect: (manifest: SubappPackageManifest, output: string) => Promise<T>): Promise<T> {
+    return await this.#build(undefined, source, options, inspect, "runtime")
+  }
+
+  async #build<T>(manifest: SubappPackageManifest | undefined, source: string, options: { sourceBoundary?: string; validateManifest?: (manifest: SubappPackageManifest) => void }, finish: (manifest: SubappPackageManifest, output: string) => Promise<T>, finishStage: "publish" | "runtime" = "publish"): Promise<T> {
     await mkdir(this.#buildRoot, { recursive: true, mode: 0o700 })
     const job = await realpath(await mkdtemp(path.join(this.#buildRoot, "job-")))
+    let stage: SubappBuildStage = "source"
     try {
       const sourcePath = path.resolve(source)
       const root = await lstat(sourcePath, { bigint: true })
@@ -82,6 +111,7 @@ export class SubappPackageBuilder {
       const input = path.join(job, "input")
       const output = path.join(job, "output")
       await this.#runWorker(job, sourceRoot, ["snapshot", sourceRoot, input, String(root.dev), String(root.ino)])
+      stage = "manifest"
       const manifestFile = path.join(input, "manifest.json")
       const manifestStat = await lstat(manifestFile).catch(error => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
@@ -98,13 +128,20 @@ export class SubappPackageBuilder {
         throw new SubappPackageError("Subapp manifest 在构建期间发生变化，请重试。")
       const effectiveManifest = manifest ?? snapshotManifest
       if (effectiveManifest === undefined) throw new SubappPackageError("无法读取 subapp manifest.json。")
+      validateSubappPackageManifest(effectiveManifest)
       options.validateManifest?.(effectiveManifest)
       const mode = effectiveManifest.externalUi === undefined ? "local-ui" : "external-ui"
       const service = (effectiveManifest.extension?.tools.length ?? 0) > 0 || (effectiveManifest.service.methods?.length ?? 0) > 0 || effectiveManifest.capabilities.some(capability => capability.name === "jobs.manage") ? "service-required" : "service-optional"
       // 编译阶段不再允许读取原源码目录，确保 esbuild 只使用快照。
+      stage = "build"
       await this.#runWorker(job, job, ["build", input, output, mode, service])
-      const published = await this.#store.publish(effectiveManifest, output, this.#sign)
-      return { ...published, manifest: effectiveManifest }
+      stage = "bundle"
+      await assertSubappBundle(output)
+      stage = finishStage
+      return await finish(effectiveManifest, output)
+    } catch (error) {
+      if (error instanceof SubappBuildError) throw error
+      throw new SubappBuildError(stage, error instanceof SubappPackageError ? error.message : "无法读取源码或完成构建，请检查源码路径及本机构建环境。")
     } finally {
       await rm(job, { recursive: true, force: true })
     }
@@ -113,6 +150,11 @@ export class SubappPackageBuilder {
   async #runWorker(job: string, source: string, args: readonly string[]): Promise<void> {
     if (process.platform !== "darwin") throw new SubappPackageError("当前平台无法提供所需的 Subapp 构建沙箱。")
     const worker = await realpath(this.#worker)
+    const frameworkPath = path.join(path.dirname(worker), "vendor", "frameworks").replace(/\.asar\//, ".asar.unpacked/")
+    const frameworks = await realpath(frameworkPath).catch(async error => {
+      if (worker !== path.resolve(process.cwd(), "apps/desktop/build/subapp-build-worker.mjs")) throw error
+      return await realpath(path.resolve(process.cwd(), "apps/desktop/dist/build/vendor/frameworks"))
+    }).catch(() => undefined)
     const helperPath = path.join(path.dirname(worker), "subapp-snapshot").replace(/\.asar\//, ".asar.unpacked/")
     const snapshot = await realpath(helperPath).catch(async error => {
       // Only the repository's source worker may use the development build output.
@@ -135,7 +177,7 @@ export class SubappPackageBuilder {
     const appIndex = executable.indexOf(appMarker)
     const runtime = appIndex >= 0 && executable.slice(0, appIndex).endsWith(".app") ? executable.slice(0, appIndex) : executable
     const archive = worker.match(/^(.+?\.asar)(?:\/|$)/)?.[1] ?? worker
-    const parameters: Record<string, string> = { WORKER: worker, WORKER_ARCHIVE: archive, ESBUILD: binary, SNAPSHOT: snapshot, RUNTIME: runtime, DEPENDENCY: dependency, JOB: job, SOURCE: source, EXECUTABLE: executable }
+    const parameters: Record<string, string> = { WORKER: worker, WORKER_ARCHIVE: archive, ESBUILD: binary, SNAPSHOT: snapshot, RUNTIME: runtime, DEPENDENCY: dependency, FRAMEWORK: frameworks ?? job, JOB: job, SOURCE: source, EXECUTABLE: executable }
     const ancestors = new Set<string>()
     for (const value of Object.values(parameters)) {
       let current = path.dirname(value)
@@ -155,7 +197,7 @@ export class SubappPackageBuilder {
     await writeFile(profile, buildSandboxProfile(ancestorKeys), { mode: 0o600 })
     const prefix = Object.entries(parameters).flatMap(([key, value]) => ["-D", `${key}=${value}`])
     const result = await new Promise<{ code: number | null; stderr: string; timedOut: boolean }>((resolve, reject) => {
-      const command = args[0] === "snapshot" ? [snapshot, ...args.slice(1)] : [executable, worker, ...args]
+      const command = args[0] === "snapshot" ? [snapshot, ...args.slice(1)] : [executable, worker, ...args, frameworks ?? ""]
       const child = spawn(sandboxExec, [...prefix, "-f", profile, ...command], {
         cwd: job,
         stdio: ["ignore", "ignore", "pipe"],
