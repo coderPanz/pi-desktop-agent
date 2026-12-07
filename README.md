@@ -187,7 +187,7 @@ Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` p
 
 可检查 `supports("ai.run.outputSchema")` 后向 `ai.run` 的第四个参数传入 `outputSchema`，要求模型仅返回 JSON，宿主按支持的 Schema 子集校验后返回 `output` 字符串；业务规则仍由 Service 校验。即使结果校验失败，已经产生的模型用量仍会计入。新工具代理及输出校验尚未进行行为验证。
 
-主对话可用 `create_subapp_template` 创建 Web、React 或 Vue 源码；有任务管理和后台统计需求时，可选择 Web 任务清单起点，它声明 records 和任务权限。`inspect_subapp` 提供隔离构建和静态诊断；`diagnose_subapp` 可在临时环境检查页面交互、经临时调度器执行 Job 和事务事件及少量 Service 方法，用例可引用前序结果或断言有限的错误码，并可选择独立空存储、网络或 AI 模拟响应，不能验证生产任务队列、真实数据、模型或外部服务。UI 构建固定使用宿主的 esbuild 0.28.2、React 19.3.1 或 Vue 3.5.30，Vue 当前使用 JS/TS 渲染函数。任务清单起点、页面诊断、构建沙箱的收紧及运行诊断的隔离和行为尚未手动验证；详细限制见 [对话式构建指南](docs/Subapp-对话式构建指南.md)。
+主对话可用 `create_subapp_template` 创建 Web、React 或 Vue 源码；有任务管理和后台统计需求时，可选择 Web 任务清单起点，它声明 records 和任务权限。单集合记录管理也可使用 `create_declarative_subapp` 按字段声明生成 Web 页面、CRUD Service 和数据模型，复杂业务仍需修改源码。`inspect_subapp` 提供隔离构建和静态诊断；`diagnose_subapp` 可在临时环境检查页面交互、经临时调度器执行 Job 和事务事件及少量 Service 方法，用例可引用前序结果或断言有限的错误码，并可选择独立空存储、网络或 AI 模拟响应，不能验证生产任务队列、真实数据、模型或外部服务。UI 构建固定使用宿主的 esbuild 0.28.2、React 19.3.1 或 Vue 3.5.30，Vue 当前使用 JS/TS 渲染函数。声明式生成、任务清单起点、页面诊断、构建沙箱的收紧及运行诊断的隔离和行为尚未手动验证；详细限制见 [对话式构建指南](docs/Subapp-对话式构建指南.md)。
 
 隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
 

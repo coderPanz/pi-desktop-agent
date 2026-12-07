@@ -25,6 +25,34 @@ subapps/hello-subapp/
 
 需要任务清单、托管记录和后台统计时，可调用 `create_subapp_template({ packageId: "my-tasks", name: "我的任务", framework: "web", starter: "task-board" })`。此起点复用随桌面应用打包的任务清单示例，包含任务及标签模型、Service、事务事件和后台统计，并声明 `storage.records` 与 `jobs.manage`；生成后应根据实际需求修改或删减功能及权限。该起点目前仅支持 `web`，React 和 Vue 可从基础模板开始。模板只生成源码，不安装或授予权限；打包和运行行为尚未手动验证。
 
+单集合记录管理需求也可以先将自然语言整理为字段声明，再生成源码：
+
+```text
+create_declarative_subapp({
+  packageId: "contacts", name: "联系人", collection: "contacts",
+  fields: [
+    { name: "name", label: "姓名", type: "text", required: true },
+    { name: "age", label: "年龄", type: "number", required: false },
+    { name: "active", label: "活跃", type: "boolean", required: true }
+  ]
+})
+```
+
+工具只创建不存在的新目录，保存 `subapp.spec.json`，同时生成 Web 页面、Service 方法及 v3 records 模型。页面支持新增、分页、编辑和二次确认删除，编辑与删除使用记录旧值检测冲突；仅声明 `storage.records`，安装仍须用户审核。支持一个集合、最多八个文本、数字或布尔字段，文本最多 120 字符，`id` 由 Service 生成；布尔字段在表单中总有值。冲突检测不识别值变化后恢复原值的 ABA。声明文件是生成时的记录，修改它不会自动重新生成源码；修改已有模型须按现有规则编写迁移。多集合关系、复杂业务规则、后台任务和其他技术栈需要 Agent 继续编写源码，任务清单起点可提供后台任务示例。生成、安装及运行行为尚未验收。
+
+生成后仍应调用 `inspect_subapp` 和 `diagnose_subapp`；因为页面启动会读取 Service，运行诊断需启用 `temporaryStorage` 并提供 `uiSteps`，例如对上述声明检查一次创建与列表：
+
+```text
+diagnose_subapp({
+  sourceDirectory: "subapps/contacts", temporaryStorage: true,
+  uiSteps: [{ action: "exists", selector: "form" }],
+  setupCases: [{ method: "create_record", input: { name: "小明", active: true }, expectedSubset: { name: "小明", active: true } }],
+  cases: [{ method: "list_records", input: {}, expectedSubset: { items: [{ name: "小明", active: true }] } }]
+})
+```
+
+该诊断使用临时数据，不能证明真实安装、持久化或业务规则正确。
+
 ## 最小 manifest
 
 ```json
