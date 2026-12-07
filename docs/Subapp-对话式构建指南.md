@@ -21,7 +21,9 @@ subapps/hello-subapp/
     └── index.ts
 ```
 
-创建新应用时可调用 `create_subapp_template({ packageId: "hello-subapp", name: "Hello Subapp", framework: "web" })`，`framework` 也可为 `react` 或 `vue`。工具只创建新目录，不覆盖现有源码；模板包含一个无额外权限的 `greet` Service 方法。
+创建新应用时可调用 `create_subapp_template({ packageId: "hello-subapp", name: "Hello Subapp", framework: "web" })`，`framework` 也可为 `react` 或 `vue`。工具只创建新目录，不覆盖现有源码；默认 `basic` 模板包含一个无额外权限的 `greet` Service 方法。
+
+需要任务清单、托管记录和后台统计时，可调用 `create_subapp_template({ packageId: "my-tasks", name: "我的任务", framework: "web", starter: "task-board" })`。此起点复用随桌面应用打包的任务清单示例，包含任务及标签模型、Service、事务事件和后台统计，并声明 `storage.records` 与 `jobs.manage`；生成后应根据实际需求修改或删减功能及权限。该起点目前仅支持 `web`，React 和 Vue 可从基础模板开始。模板只生成源码，不安装或授予权限；打包和运行行为尚未手动验证。
 
 ## 最小 manifest
 
@@ -80,7 +82,13 @@ Service 的模块和依赖必须包含在源码目录内；构建时只加载源
 
 Service 可在获得 `ai.run` 授权后调用 `piSubapp.ai.run`。非 `analysis` profile 在 `workspace.read` 授权范围内可使用 `read_workspace`；`coding-networked` 和 `automation` 在 `network.fetch` 的 host 和 GET 授权范围内可使用 `fetch_network`。UI–Service 调用的方法还须在 `requiredCapabilities` 声明相关能力。工具响应最多 64 KiB，读取的文件及网络内容是不可信数据且会进入独立会话和模型上下文；历史不会随撤权自动删除。网络代理不跟随重定向。
 
-仅在 macOS，`coding-workspace`、`coding-git`、`coding-networked` 和 `automation` 在获得 `workspace.write` 后可请求 `create_workspace_file`：scope 须包含当前 `workspace:<id>`，可另列工作区相对目录收窄范围；目标父目录须已存在，每次须用户确认，只能创建最多 4 KiB 的新文本文件，不能覆盖。确认界面提供路径、内容和摘要，但原生界面的显示效果尚未验证；中断或失败可能留下空文件或不完整文件。`coding-git`、`coding-networked` 和 `automation` 在获得 `command.run` 后可请求 `inspect_git_status`：scope 须同时包含当前 `workspace:<id>` 和 `command:git-status`，不能声明目录范围；仅执行系统 Git 读取已跟踪文件状态，不能执行其他命令。确认和执行有时限，授权或 scope 变化时拒绝执行；系统 Git 或沙箱不可用时会失败。上述新增代理、沙箱及确认行为尚未验证。
+仅在 macOS，`coding-workspace`、`coding-git`、`coding-networked` 和 `automation` 在获得 `workspace.write` 后可请求 `create_workspace_file`：scope 须包含当前 `workspace:<id>`，可另列工作区相对目录收窄范围；目标父目录须已存在，每次须用户确认，只能创建最多 4 KiB 的新文本文件。中断或失败可能留下空文件或不完整文件。
+
+同时获得 `workspace.read` 和 `workspace.write` 时，独立会话可请求 `replace_workspace_file`，两个 scope 均须覆盖目标父目录；UI–Service 方法须声明两项能力。每次用户确认前提供完整旧内容和新内容，各不超过 4 KiB，宿主会比较旧字节及文件状态，再以同目录临时文件替换。只支持当前用户拥有、单硬链接、无特殊权限位、文件标志、扩展属性或 ACL 的普通文件；目录继承 ACL 时也会拒绝。两种确认框提供内容和摘要，但原生界面能否完整显示尚未验证。中断时可能残留临时文件或产生结果未知的替换；最终状态比较与重命名之间仍有竞态，不能防止同一系统用户并发更换路径，也不保证断电持久性。
+
+`coding-git`、`coding-networked` 和 `automation` 在获得 `command.run` 后可请求 `inspect_git_status`：scope 须同时包含当前 `workspace:<id>` 和 `command:git-status`，不能声明目录范围；仅执行系统 Git 读取已跟踪文件状态。
+
+上述 profile 同时获得 `command.run` 和 `workspace.read` 时，可请求 `run_readonly_command`，只允许 `cat`、`grep`、`head`、`tail`、`wc`、`cut`、`sort`、`uniq`、`diff`。`command.run` scope 须包含当前 `workspace:<id>` 和对应的 `command:<程序名>`；工作区可读取范围由 `workspace.read` scope 决定。参数直接传递，不经过 shell；最多 32 项、每项 1024 字节、合计 8192 字节，不接受控制字符。退出码及标准输出、标准错误会返回，合计输出最多 64 KiB。沙箱允许读取运行所需系统目录，禁止网络、文件写入及创建子进程；不承诺 CPU 或内存硬限制。每次均需确认，确认框能否完整展示长参数尚未验证；确认及执行受总时限约束，授权或 scope 变化、取消、程序或沙箱不可用时拒绝或终止。读取范围的路径状态在校验后仍可能被同一系统用户并发改变。上述新增代理、沙箱及确认行为尚未验证。
 
 SDK 的 `network.fetch` 除 GET、HEAD 外的请求需在已有 host/method 授权基础上由用户逐次确认，后台任务同样需要确认；窗口展示请求方法和地址（可能含敏感参数），确认审计不记录地址。确认限时 20 秒，取消、超时、宿主停止、撤权、审计写入失败或无法显示确认框都会拒绝请求。GET 不一定没有副作用，业务仍须自行限制。该机制不覆盖所有外部副作用，尚未行为验证。
 
@@ -88,7 +96,7 @@ SDK 的 `network.fetch` 除 GET、HEAD 外的请求需在已有 host/method 授�
 
 ## 构建与安装
 
-Agent 写完这些文件后，可先调用 `inspect_subapp({ sourceDirectory: "subapps/hello-subapp" })`。它检查 manifest、隔离构建及静态包，返回检查阶段和结果，不签名、不发布、不运行应用。
+Agent 写完这些文件后，可先调用 `inspect_subapp({ sourceDirectory: "subapps/hello-subapp" })`。它检查 manifest、隔离构建及静态包，返回检查阶段和结果，不签名、不发布、不运行应用。编译失败时尽可能报告依赖无法解析、语法或通用编译错误类别及有限的源码位置；不返回编译器回显的源码和绝对路径，无法分类时仍返回通用提示。如果 manifest 声明 `ai.run` 而平台启动时没有模型配置，检查结果会给出 `ai_runner_unconfigured` 提示；有配置也不代表模型凭证或服务可用，此检查不调用模型。新增提示尚未行为验证。
 
 可选的 `diagnose_subapp` 会重新构建源码并在临时内存 Session 启动本地 UI 和 Service，例如：
 
@@ -99,9 +107,26 @@ diagnose_subapp({
 })
 ```
 
-诊断不创建安装记录，默认拒绝所有 SDK 能力和外部网络；UI 不能在诊断期间自动调用 Service。可选设置 `temporaryStorage: true`：在构建任务的临时目录使用独立空的存储，按 manifest 声明提供 `storage.kv`、`storage.records` 和 `storage.blobs`，并按 Service 方法的 `requiredCapabilities` 收窄授权。同一次诊断内的用例按顺序共享临时数据，结束时关闭存储并尝试清理；进程异常退出时可能遗留临时目录。此模式不会使用真实 installation 数据或真实 grant。
+诊断不创建安装记录，默认拒绝所有 SDK 能力和外部网络；没有指定页面步骤时，UI 不能在诊断期间自动调用 Service。可选设置 `temporaryStorage: true`：在构建任务的临时目录使用独立空的存储，按 manifest 声明提供 `storage.kv`、`storage.records` 和 `storage.blobs`，并按 Service 方法的 `requiredCapabilities` 收窄授权。同一次诊断内的用例按顺序共享临时数据，结束时关闭存储并尝试清理；进程异常退出时可能遗留临时目录。此模式不会使用真实 installation 数据或真实 grant。
 
-可提供 `jobInput` 执行一次应用的 `jobs.handle`，后续 Service 用例可以读取它在临时存储中的结果；仅当 manifest 声明 `jobs.manage` 时执行，限时三秒。这不经过真实任务调度器，也不模拟排队、重试、周期或事务事件。可选 `networkFixtures` 提供最多四个精确匹配 URL 和方法的模拟响应；地址和方法须在 manifest 的 `network.fetch` scope 声明，模拟请求最多 32 次，其他网络请求均被拒绝。响应必须由调用者提供，诊断不会发送真实网络请求。其他平台能力仍被拒绝。
+可选的 `uiSteps` 依次执行最多八次固定页面操作：`fill` 填写文本框、`click` 点击、`exists` 断言元素存在、`textIncludes` 断言元素包含非空文本；每步指定 CSS `selector`，`fill` 和 `textIncludes` 还须提供 `value`。每步等待最多三秒，后续步骤在失败后跳过。指定页面步骤后，页面启动和交互可调用 Service，最多 16 次，每次限时三秒；诊断等待已观察到的调用空闲再执行准备方法，页面步骤结束后关闭后续页面调用并等待已发出的调用和临时事件任务。页面延迟发起的调用可能在交互阶段结束后被拒绝；页面的 Service 调用失败或超限会标记诊断不完整。临时存储模式允许页面查看临时任务状态，但不提供页面创建、取消或定时任务操作。页面初始化发生在 `setupCases` 之前，若准备方法修改数据，页面需要自行刷新才能反映变化。此功能和隔离边界尚未行为验证，不覆盖真实授权或重启恢复。
+
+例如使用默认 Web 模板检查页面到 Service 的调用：
+
+```text
+diagnose_subapp({
+  sourceDirectory: "subapps/hello-subapp",
+  uiSteps: [
+    { action: "fill", selector: "input[name=name]", value: "小明" },
+    { action: "click", selector: "form button" },
+    { action: "textIncludes", selector: "[role=status]", value: "你好，小明" }
+  ]
+})
+```
+
+可提供 `jobInput`，由独立临时的 `SubappJobScheduler` 排队并执行一次应用的 `jobs.handle`；后续 Service 用例可以读取它在临时存储中的结果。启用临时存储且 manifest 声明 `jobs.manage` 时，Service 可在诊断中登记声明式事务事件；每个用例后等待临时事件投递和 Job 执行，结果中的 `eventJobs` 报告状态及数量。临时调度器合计最多保留四个应用任务，等待限时三秒，超时后还需等待任务终止和清理。结果中的 `mode: "temporary-scheduler"` 表示使用临时调度器，而不是生产任务队列；不覆盖重试、周期和重启恢复。可选 `networkFixtures` 提供最多四个精确匹配 URL 和方法的模拟响应；地址和方法须在 manifest 的 `network.fetch` scope 声明，模拟请求最多 32 次，其他网络请求均被拒绝。响应必须由调用者提供，诊断不会发送真实网络请求。
+
+可选 `aiFixtures` 为最多四个 AI 请求提供模拟输出，每项包含 `sessionName`、`profile`、`prompt` 和 `output`，前面三项须与 Service 调用精确匹配，manifest 和调用方法都须声明 `ai.run`。模拟请求最多 32 次，未匹配的请求被拒绝；若调用提供 `outputSchema`，仍使用 SDK 的 JSON 和 Schema 校验。`aiMode` 和 `aiFixtureRequests` 报告模式及成功匹配次数；`aiFixturesUsed` 和 `networkFixturesUsed` 分别统计使用过的不同模拟响应，任一提供的响应未被使用时标记诊断不完整。这里不会调用模型、创建真实 AI 会话或执行 AI 工具，因此不能验证模型、工具、配额和真实授权行为；模拟内容由调用者提供，尚未行为验证。其他平台能力仍被拒绝。
 
 例如检查任务清单在空存储下的读取：
 
@@ -113,7 +138,31 @@ diagnose_subapp({
 })
 ```
 
-最多执行四个方法，每次调用限时三秒，可选精确比较 JSON 输出；需要当前模式未提供的 capability 的方法标记为跳过。启动限时八秒，返回存储和网络模式、临时能力、Job 状态、启动状态、观察到的控制台错误数量及有限的包内文件行号、被拒绝的 SDK 请求数量和用例结果；不返回控制台日志内容。没有业务用例、用例跳过、请求被拒绝或出现控制台错误时会标记 `diagnosticIncomplete`，提醒检查详情。行号对应构建产物，控制台错误可能由无授权环境引起，数量也不代表完整捕获；启动成功不代表业务正确。顶层外部 UI 不支持此诊断。
+需要先准备临时数据时，可用 `setupCases` 指定 Job 前执行的 Service 方法，再由 `cases` 检查 Job 后的结果；两组与 Job 按顺序共享同一次诊断的临时存储。任一准备用例失败或跳过时，剩余准备、Job 和后续用例会跳过；指定的 Job 未完成时也会跳过后续用例，避免把不完整准备当作成功。两组 Service 用例合计最多四个，每次调用限时三秒。可用 `expected` 精确比较 JSON 输出，或使用 `expectedSubset` 只比较对象中指定的字段；数组仍须长度与顺序完全一致，原始值须相等，两种预期不能同时使用。这可检查包含随机 ID 的结果；部分匹配并不验证被省略的字段。需要当前模式未提供的 capability 的方法标记为跳过并列出缺少的能力，常见失败码附带修复提示。
+
+用例可用 `saveAs` 命名成功结果，再用后续用例的 `bindings` 引用它：每项包含 `from`、`sourcePath` 和 `targetPath`，路径是字符串键和数字下标数组，空数组表示整个值。目标路径必须已存在；最多八项绑定、每条路径最多 16 段，禁止 `__proto__`、`prototype` 和 `constructor`。结果仅在临时内存中保存，不返回内容；失败或跳过的结果不可引用，绑定后的输入仍须符合 JSON 大小限制和方法 Schema。`jobBindings` 使用相同格式，但只能引用 `setupCases` 的结果；绑定失败会报告 `invalid_binding` 并跳过依赖 Job 的后续用例。
+
+例如，任务清单的创建结果包含随机 ID，可在后续更新用例中引用，并等待其声明的事务事件：
+
+```text
+diagnose_subapp({
+  sourceDirectory: "subapps/task-board",
+  temporaryStorage: true,
+  expectedEventJobs: 2,
+  setupCases: [{ method: "create_task", input: { title: "整理资料" }, expectedSubset: { title: "整理资料" }, saveAs: "created" }],
+  cases: [
+    { method: "update_task", input: { expected: { id: "占位", title: "整理资料" }, title: "完成整理", labels: [] }, bindings: [{ from: "created", sourcePath: ["id"], targetPath: ["expected", "id"] }], expectedSubset: { ok: true } },
+    { method: "list_tasks", input: {}, expectedSubset: [{ title: "完成整理" }] },
+    { method: "create_task", input: { title: "" }, expectedError: "invalid_argument" }
+  ]
+})
+```
+
+`expectedEventJobs` 可断言进入临时调度器的事务事件任务数量，范围为 0 至 4；需要临时存储和声明 `jobs.manage`，未启用调度器时不会把缺失结果当作零。任务执行失败仍会单独报告失败。该断言不代表生产事件队列或重启恢复通过。
+
+`expectedError` 可断言 `invalid_argument`、`undeclared` 或 `execution_failed`，与 `expected`、`expectedSubset` 和 `saveAs` 互斥。`execution_failed` 只表示方法未注册或执行失败，不能证明具体业务错误；方法失败前仍可能已有副作用。缺少临时能力的用例仍标记跳过，不把它当作错误断言通过；被拒绝的 SDK 请求和控制台错误仍会使诊断不完整。
+
+启动限时八秒，返回存储和网络模式、临时能力、Job 状态、启动状态、观察到的控制台错误数量及有限的包内文件行号、被拒绝的 SDK 请求数量、预期断言数量和两组用例结果；不返回控制台日志内容。没有预期断言、用例跳过、请求被拒绝或出现控制台错误时会标记 `diagnosticIncomplete`，提醒检查详情。行号对应构建产物，控制台错误可能由无授权环境引起，数量也不代表完整捕获；启动成功不代表业务正确。顶层外部 UI 不支持此诊断。
 
 每类检查在同一扩展实例中，对同一源码目录限制 15 分钟内最多三次失败，成功后清除计数；运行诊断同一进程最多并发一次、总共 16 次。这些限制不是跨进程安全配额。新运行诊断、隔离及清理行为尚未手动验证，不能据此声称真实授权、数据或网络行为通过。检查后调用：
 
