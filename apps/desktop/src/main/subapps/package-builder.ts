@@ -48,9 +48,10 @@ const buildSandboxProfile = (ancestorKeys: readonly string[]): string => `
 (version 1)
 (allow default)
 (deny file-read*)
-(allow file-read-metadata ${ancestorKeys.map(key => `(literal (param "${key}"))`).join(" ")})
+(allow file-read-metadata ${ancestorKeys.map(key => `(literal (param "${key}"))`).join(" ")} (literal "/System") (literal "/usr") (literal "/dev"))
 (allow file-read*
-  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/dev")
+  (literal "/") (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
+  (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom")
   (literal (param "WORKER")) (literal (param "WORKER_ARCHIVE")) (literal (param "ESBUILD")) (literal (param "SNAPSHOT"))
   (subpath (param "RUNTIME")) (subpath (param "DEPENDENCY")) (subpath (param "FRAMEWORK"))
   (subpath (param "JOB")) (subpath (param "SOURCE")))
@@ -220,16 +221,21 @@ const formatWorkerFailure = (stderr: string): string => {
   const lines = stderr.split(/\r?\n/)
   const known = workerErrors.find(message => lines.some(line => line.trim() === `Error: ${message}`))
   if (known !== undefined) return `隔离构建失败：${known}`
+  const categories: Readonly<Record<string, string>> = {
+    "unresolved-import": "无法解析依赖；检查导入路径、源码快照和宿主支持的框架。",
+    syntax: "源码语法或 JSX 配置无效；检查代码和文件扩展名。",
+    compiler: "源码编译失败；检查导入、语法及构建限制。",
+  }
+  const category = lines.map(line => /^SUBAPP_COMPILER_FAILURE:(unresolved-import|syntax|compiler)$/.exec(line)?.[1]).find(value => value !== undefined)
   const locations = new Set<string>()
   for (const line of lines) {
     const match = /^[ \t]*input\/([^\r\n:]+):(\d{1,7}):(\d{1,7}):/.exec(line)
     if (match === null) continue
     const filename = match[1]!
-    if (filename.length > 240 || [...filename].some(char => char === "\\" || char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || filename.split("/").some(part => part === "" || part === "." || part === "..")) continue
+    if (filename.length > 240 || [...filename].some(char => { const code = char.codePointAt(0)!; return char === "\\" || code < 32 || (code >= 127 && code <= 159) || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) }) || filename.split("/").some(part => part === "" || part === "." || part === "..")) continue
     locations.add(`${filename}:${match[2]}:${Number(match[3]) + 1}`)
     if (locations.size >= 5) break
   }
-  return locations.size === 0
-    ? "隔离构建失败，请检查源码和本机构建环境。"
-    : `隔离构建失败，请检查源码位置：${[...locations].join("、")}。`
+  const reason = category === undefined ? "请检查源码和本机构建环境。" : categories[category]!
+  return `隔离构建失败：${reason}${locations.size === 0 ? "" : ` 源码位置：${[...locations].join("、")}。`}`
 }

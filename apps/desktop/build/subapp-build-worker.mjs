@@ -9,6 +9,15 @@ const [mode, source, target, uiMode, serviceMode, frameworks] = process.argv.sli
 if (source === undefined || target === undefined) throw new Error("需要 source 与 target 参数")
 const maxBundleBytes = 20 * 1024 * 1024
 
+// 只向 Host 传递固定类别，避免把编译器回显的源码和依赖路径带入模型上下文。
+const reportCompilerFailure = error => {
+  const messages = Array.isArray(error?.errors) ? error.errors.map(item => item?.text).filter(text => typeof text === "string") : []
+  const category = messages.some(text => text.startsWith("Could not resolve ")) ? "unresolved-import"
+    : messages.some(text => /^(Expected |Unexpected |Unterminated |The JSX syntax extension is not currently enabled)/.test(text)) ? "syntax"
+      : "compiler"
+  process.stderr.write(`SUBAPP_COMPILER_FAILURE:${category}\n`)
+}
+
 if (mode === "build") {
   const ui = path.join(source, "ui")
   const service = path.join(source, "service", "index.ts")
@@ -59,7 +68,8 @@ if (mode === "build") {
       result = await build({ entryPoints: uiSources, bundle: true, platform: "browser", format: "iife", target: "es2022", jsx: "automatic", outfile: path.join(target, "ui", "app.js"), write: false, tsconfigRaw: {}, plugins: [snapshotOnly] })
     } catch (error) {
       if (outsideDependency) throw new Error("UI 依赖必须位于源码快照或宿主框架目录内。")
-      throw error
+      reportCompilerFailure(error)
+      throw new Error("Subapp UI compiler failed.")
     }
     const files = result.outputFiles
     if (files.length < 1 || files.some(file => !["app.js", "app.css"].includes(path.basename(file.path)))) throw new Error("UI 构建产物无效。")
@@ -90,7 +100,8 @@ if (mode === "build") {
       result = await build({ entryPoints: [service], bundle: true, platform: "browser", format: "iife", target: "es2022", outfile: path.join(target, "service", "index.js"), write: false, tsconfigRaw: {}, plugins: [snapshotOnly] })
     } catch (error) {
       if (outsideDependency) throw new Error("Service 依赖必须位于源码快照内。")
-      throw error
+      reportCompilerFailure(error)
+      throw new Error("Subapp Service compiler failed.")
     }
     const bundle = result.outputFiles[0]
     if (bundle === undefined || result.outputFiles.length !== 1) throw new Error("Service 构建产物无效。")
