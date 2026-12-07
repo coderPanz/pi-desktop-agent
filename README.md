@@ -225,6 +225,21 @@ v3 应用可在 `jobEvents` 中声明事件名和 `inputSchema`。获 `jobs.mana
 
 `supports("storage.records.transactionAndEmit")` 表示 Service 可调用 `transactionAndEmit(actions, { name, eventId, data }, conditions = [])`，在同一 SQLite 事务提交 records 和一个已声明事件。需要 `storage.records` 与 `jobs.manage` 授权；由 UI 调用的 Service 方法也必须在 `requiredCapabilities` 声明这两项。条件冲突不登记事件，成功返回事务结果及稳定的 `jobId`，不表示任务已进入调度器或已执行，投递前查询该 ID 可能提示任务不存在。宿主将待投递事件转交现有调度器，停用、撤权、队列已满或事件声明不兼容时保留待投递记录，恢复可执行条件后重试；改变事件 schema 前应保持对已有事件的兼容。相同事件名和 ID 搭配完全相同的事务请求会返回原结果，不同请求会被拒绝；比较包含 JSON 属性顺序。此去重与 `jobs.emitEvent` 分开计算。已投递的去重记录至少保留七天，之后可能在新事务中清理；任务记录删除不立即清除去重记录。每实例最多保留 128 条待投递事件、1,000 条事件记录及 4 MiB 事件数据和结果，超限时事务整体失败。任务恢复和执行仍是至少一次，外部副作用需要应用自行幂等；文件系统断电持久性及本轮新增行为尚未验证。
 
+`supports("storage.transaction")` 表示 Service 可使用 `piSubapp.storage.transaction(actions, conditions = [])` 在一个 SQLite 事务中顺序操作本安装实例的 records 和 KV。除上述 records 操作外，actions 可包含 `{ type: "kv.get", key }`、`{ type: "kv.set", key, value }` 和 `{ type: "kv.delete", key }`；KV 读取结果为 `{ kv: { exists: false } }` 或 `{ kv: { exists: true, value } }`，可以区分缺失和 `null`。条件除原 records 条件外，还可使用 `{ type: "kv", key, exists: false }` 或 `{ type: "kv", key, exists: true, value }`。事务开始时检查条件，依次执行操作并检查 KV、records 配额及记录模型，冲突不写入，其他失败回滚。事务数量、请求大小和读取结果上限与 records 事务相同；按值比较无法检测值改变后恢复。Service 必须同时获得 `storage.kv` 和 `storage.records` 授权，UI 调用的 Service 方法也必须声明这两项。
+
+例如，在 Service 中原子保存任务和最近任务 ID：
+
+```js
+if (!window.piSubapp.supports("storage.transaction")) throw new Error("请升级宿主。")
+const result = await window.piSubapp.storage.transaction([
+  { type: "put", collection: "tasks", key: task.id, value: task },
+  { type: "kv.set", key: "last_task_id", value: task.id },
+], [{ collection: "tasks", key: task.id, exists: false }])
+if (!result.ok) throw new Error("任务编号已存在。")
+```
+
+`supports("storage.transactionAndEmit")` 表示 Service 可使用 `piSubapp.storage.transactionAndEmit(actions, event, conditions)` 同时提交 KV、records 和一个声明式事件；除以上存储授权外，还需 `jobs.manage`。事件队列、去重和投递语义与 records 事务事件相同。混合事务不包含 Blob、应用回调或外部副作用；本轮新增能力尚未进行行为和恢复验证。
+
 Service 方法目前支持有限的 JSON Schema 子集：对象、数组、字符串、数字、整数、布尔值、null、基础范围与标量枚举；引用、正则和组合 Schema 尚不支持。同一安装实例一次只执行一个 UI–Service 调用，单次输入和输出分别不超过 64 KiB。
 
 后台 Job 的 handler 可用 `job.id` 作为幂等键，并通过 `job.isCancelled()`、`job.onCancel()` 响应取消。中断后的 Job 可能使用同一 ID 再次执行；应用需要自行保证副作用幂等，取消不会撤回已经发生的副作用。

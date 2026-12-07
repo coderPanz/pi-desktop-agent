@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { isDeepStrictEqual } from "node:util"
 
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordFilter, SubappRecordModel, SubappRecordMutation, SubappRecordQuery, SubappRecordTransactionResult, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
 
 import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
 import { validateRecordModels } from "./record-models.ts"
@@ -266,18 +266,26 @@ export class StorageBroker {
   }
 
   transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown): SubappRecordTransactionResult {
-    return this.#transactionRecords(context, scope, conditionsInput, actionsInput)
+    return this.#transactionRecords(context, scope, conditionsInput, actionsInput, false) as SubappRecordTransactionResult
   }
 
   transactionRecordsAndEmit(context: StorageContext, conditionsInput: unknown, actionsInput: unknown, event: SubappTransactionalEvent): SubappRecordEventTransactionResult {
-    return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, event) as SubappRecordEventTransactionResult
+    return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, false, event) as SubappRecordEventTransactionResult
   }
 
-  #transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown, event?: SubappTransactionalEvent): SubappRecordTransactionResult | SubappRecordEventTransactionResult {
+  transactionStorage(context: StorageContext, conditionsInput: unknown, actionsInput: unknown): SubappStorageTransactionResult {
+    return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, true)
+  }
+
+  transactionStorageAndEmit(context: StorageContext, conditionsInput: unknown, actionsInput: unknown, event: SubappTransactionalEvent): SubappStorageEventTransactionResult {
+    return this.#transactionRecords(context, "installation", conditionsInput, actionsInput, true, event) as SubappStorageEventTransactionResult
+  }
+
+  #transactionRecords(context: StorageContext, scope: StorageScope, conditionsInput: unknown, actionsInput: unknown, allowKv: boolean, event?: SubappTransactionalEvent): SubappStorageTransactionResult | SubappStorageEventTransactionResult {
     const namespace = this.#namespace(context, scope)
     if (!isServiceJson({ conditions: conditionsInput, actions: actionsInput, ...(event === undefined ? {} : { event }) })) throw new StorageDeniedError("Records 事务请求必须为不超过 64 KiB 的 JSON。")
-    const conditions = Array.isArray(conditionsInput) && conditionsInput.length === 0 ? [] : parseRecordConditions(conditionsInput)
-    const actions = parseTransactionActions(actionsInput)
+    const conditions = parseTransactionConditions(conditionsInput, allowKv)
+    const actions = parseTransactionActions(actionsInput, allowKv)
     if (conditions.length + actions.length > 100) throw new StorageDeniedError("Records 事务条件和操作合计不能超过 100 项。")
     const requestHash = event === undefined ? undefined : createHash("sha256").update(JSON.stringify({ conditions: conditionsInput, actions: actionsInput, event })).digest("hex")
     return this.#withRecordTransaction(scope, namespace, () => {
@@ -285,20 +293,27 @@ export class StorageBroker {
         const existing = this.#database.prepare("SELECT request_hash, result FROM event_outbox WHERE name = ? AND event_id = ?").get(event.name, event.eventId) as { request_hash: string; result: string } | undefined
         if (existing !== undefined) {
           if (existing.request_hash !== requestHash) throw new StorageDeniedError("事件 ID 已用于不同的事务请求。")
-          return JSON.parse(existing.result) as SubappRecordEventTransactionResult
+          return JSON.parse(existing.result) as SubappStorageEventTransactionResult
         }
       }
       for (const [index, condition] of conditions.entries()) {
-        const record = this.getRecord(context, scope, condition.collection, condition.key)
-        if (condition.exists ? record === undefined || !isDeepStrictEqual(record.value, parseValue(JSON.stringify(condition.value))) : record !== undefined)
+        const value = "type" in condition
+          ? this.getKv(context, scope, condition.key)
+          : this.getRecord(context, scope, condition.collection, condition.key)?.value
+        if (condition.exists ? value === undefined || !isDeepStrictEqual(value, parseValue(JSON.stringify(condition.value))) : value !== undefined)
           return { ok: false, conflictIndex: index }
       }
-      const results: (null | { record: { key: string; value: unknown } | null } | { page: { records: ReadonlyArray<{ key: string; value: unknown }>; nextCursor?: string } })[] = []
+      const results: Extract<SubappStorageTransactionResult, { ok: true }>["results"][number][] = []
       let bytes = 0
       for (const action of actions) {
         let result: (typeof results)[number] = null
         if (action.type === "get") result = { record: this.getRecord(context, scope, action.collection, action.key) ?? null }
         else if (action.type === "query") result = { page: this.queryRecords(context, scope, action.collection, action.options) }
+        else if (action.type === "kv.get") {
+          const value = this.getKv(context, scope, action.key)
+          result = { kv: value === undefined ? { exists: false } : { exists: true, value } }
+        } else if (action.type === "kv.set") this.setKv(context, scope, action.key, action.value as JsonValue)
+        else if (action.type === "kv.delete") this.deleteKv(context, scope, action.key)
         else this.#applyRecordMutations(scope, namespace, [action])
         bytes += Buffer.byteLength(JSON.stringify(result), "utf8")
         if (bytes > 1024 * 1024) throw new StorageDeniedError("Records 事务读取结果超过 1 MiB。")
@@ -624,11 +639,32 @@ const parseRecordMutations = (input: unknown): readonly SubappRecordMutation[] =
   return input as SubappRecordMutation[]
 }
 
-const parseTransactionActions = (input: unknown): readonly SubappRecordTransactionAction[] => {
+const parseTransactionConditions = (input: unknown, allowKv: boolean): readonly SubappStorageTransactionCondition[] => {
+  if (!Array.isArray(input) || input.length > 100) throw new StorageDeniedError("存储事务条件须为 0 至 100 项。")
+  for (const item of input as unknown[]) {
+    if (allowKv && typeof item === "object" && item !== null && !Array.isArray(item) && (item as Record<string, unknown>)["type"] === "kv") {
+      const condition = item as Record<string, unknown>
+      const { key, exists } = condition
+      if (typeof key !== "string" || typeof exists !== "boolean") throw new StorageDeniedError("KV 事务条件无效。")
+      const fields = exists ? ["type", "key", "exists", "value"] : ["type", "key", "exists"]
+      if (Object.keys(condition).some(field => !fields.includes(field)) || (exists && !Object.hasOwn(condition, "value"))) throw new StorageDeniedError("KV 事务条件字段无效。")
+      assertKey(key)
+    } else parseRecordConditions([item])
+  }
+  return input as SubappStorageTransactionCondition[]
+}
+
+const parseTransactionActions = (input: unknown, allowKv: boolean): readonly SubappStorageTransactionAction[] => {
   if (!Array.isArray(input) || input.length === 0 || input.length > 100) throw new StorageDeniedError("Records 事务须包含 1 至 100 项操作。")
   for (const item of input as unknown[]) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) throw new StorageDeniedError("Records 事务操作无效。")
     const action = item as Record<string, unknown>
+    if (allowKv && (action["type"] === "kv.get" || action["type"] === "kv.set" || action["type"] === "kv.delete")) {
+      const fields = action["type"] === "kv.set" ? ["type", "key", "value"] : ["type", "key"]
+      if (typeof action["key"] !== "string" || Object.keys(action).some(key => !fields.includes(key)) || (action["type"] === "kv.set" && !Object.hasOwn(action, "value"))) throw new StorageDeniedError("KV 事务操作无效。")
+      assertKey(action["key"])
+      continue
+    }
     if (action["type"] === "put" || action["type"] === "delete") { parseRecordMutations([item]); continue }
     const allowed = action["type"] === "get" ? ["type", "collection", "key"] : action["type"] === "query" ? ["type", "collection", "options"] : []
     if (allowed.length === 0 || Object.keys(action).some(key => !allowed.includes(key)) || typeof action["collection"] !== "string") throw new StorageDeniedError("Records 事务读取操作无效。")
@@ -638,7 +674,7 @@ const parseTransactionActions = (input: unknown): readonly SubappRecordTransacti
       assertKey(action["key"])
     } else parseRecordQuery(action["options"])
   }
-  return input as SubappRecordTransactionAction[]
+  return input as SubappStorageTransactionAction[]
 }
 
 const parseRecordQuery = (input: unknown): SubappRecordQuery => {

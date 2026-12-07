@@ -236,7 +236,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.transaction" | "storage.transactionAndEmit" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }
@@ -274,10 +274,26 @@ export type SubappRecordTransactionResult =
   | { ok: true; results: readonly (null | { record: { key: string; value: unknown } | null } | { page: SubappRecordPage })[] }
   | { ok: false; conflictIndex: number }
 
+export type SubappStorageTransactionCondition = SubappRecordCondition
+  | { type: "kv"; key: string; exists: false }
+  | { type: "kv"; key: string; exists: true; value: unknown }
+
+export type SubappStorageTransactionAction = SubappRecordTransactionAction
+  | { type: "kv.get"; key: string }
+  | { type: "kv.set"; key: string; value: unknown }
+  | { type: "kv.delete"; key: string }
+
+export type SubappStorageTransactionResult =
+  | { ok: true; results: readonly (null | { record: { key: string; value: unknown } | null } | { page: SubappRecordPage } | { kv: { exists: false } | { exists: true; value: unknown } })[] }
+  | { ok: false; conflictIndex: number }
+
 export interface SubappTransactionalEvent { name: string; eventId: string; data: Record<string, unknown> }
 export type SubappRecordEventTransactionResult =
   | (Extract<SubappRecordTransactionResult, { ok: true }> & { jobId: string })
   | Extract<SubappRecordTransactionResult, { ok: false }>
+export type SubappStorageEventTransactionResult =
+  | (Extract<SubappStorageTransactionResult, { ok: true }> & { jobId: string })
+  | Extract<SubappStorageTransactionResult, { ok: false }>
 
 export interface SubappSdkRequest {
   operation: SubappSdkOperation

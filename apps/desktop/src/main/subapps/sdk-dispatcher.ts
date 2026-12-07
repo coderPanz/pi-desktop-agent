@@ -201,13 +201,17 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     // 打开 Storage Broker 会创建数据目录和数据库，必须先拒绝未授权或未知操作。
     const storageCapability = request.operation === "storage.kv.get" || request.operation === "storage.kv.set" || request.operation === "storage.kv.delete" ? "storage.kv"
       : request.operation === "storage.blobs.put" || request.operation === "storage.blobs.get" || request.operation === "storage.blobs.delete" ? "storage.blobs"
-        : request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" || request.operation === "storage.records.transaction" || request.operation === "storage.records.transactionAndEmit" ? "storage.records"
+        : request.operation === "storage.transaction" || request.operation === "storage.transactionAndEmit" || request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query" || request.operation === "storage.records.batch" || request.operation === "storage.records.conditionalBatch" || request.operation === "storage.records.transaction" || request.operation === "storage.records.transactionAndEmit" ? "storage.records"
           : undefined
     if (storageCapability === undefined) throw new SubappPackageError("该 Subapp SDK capability 尚未启用。")
     if (!installation.grant.capabilities.includes(storageCapability)) throw new SubappPackageError(`用户未授予 ${storageCapability} capability。`)
+    if (request.operation === "storage.transaction" || request.operation === "storage.transactionAndEmit") {
+      if (input.source !== "service") throw new SubappPackageError("混合存储事务仅允许 Service 调用。")
+      if (!installation.grant.capabilities.includes("storage.kv")) throw new SubappPackageError("用户未授予 storage.kv capability。")
+    }
     if (input.source === "ui" && input.uiStorageWritesAllowed !== true && ["storage.kv.set", "storage.kv.delete", "storage.records.put", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.blobs.put", "storage.blobs.delete"].includes(request.operation))
       throw new SubappPackageError("当前应用只允许 Service 写入存储。")
-    if (request.operation === "storage.records.transactionAndEmit") {
+    if (request.operation === "storage.records.transactionAndEmit" || request.operation === "storage.transactionAndEmit") {
       if (input.source !== "service" || !installation.grant.capabilities.includes("jobs.manage")) throw new SubappPackageError("事务事件仅允许获 jobs.manage 授权的 Service 发布。")
       if (this.#jobs?.canDeliver === undefined || !await this.#jobs.canDeliver(installation.installationId)) throw new SubappPackageError("仅 ready 且获授权的 Subapp 可以发布事务事件。")
       const value = request.payload["event"]
@@ -217,7 +221,9 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (!isServiceJson({ event })) throw new SubappPackageError("事务事件输入超过任务大小限制。")
       const storage = await this.#storageFor(installation.installationId)
       input.signal?.throwIfAborted()
-      const result = storage.transactionRecordsAndEmit({ installationId: installation.installationId }, request.payload["conditions"], request.payload["actions"], event as unknown as SubappTransactionalEvent)
+      const result = request.operation === "storage.transactionAndEmit"
+        ? storage.transactionStorageAndEmit({ installationId: installation.installationId }, request.payload["conditions"], request.payload["actions"], event as unknown as SubappTransactionalEvent)
+        : storage.transactionRecordsAndEmit({ installationId: installation.installationId }, request.payload["conditions"], request.payload["actions"], event as unknown as SubappTransactionalEvent)
       if (result.ok) this.kickOutbox(installation.installationId)
       return result
     }
@@ -253,6 +259,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       return storage.conditionalBatchRecords({ installationId: installation.installationId }, "installation", request.payload["conditions"], request.payload["operations"])
     if (request.operation === "storage.records.transaction")
       return storage.transactionRecords({ installationId: installation.installationId }, "installation", request.payload["conditions"], request.payload["actions"])
+    if (request.operation === "storage.transaction")
+      return storage.transactionStorage({ installationId: installation.installationId }, request.payload["conditions"], request.payload["actions"])
     if (request.operation === "storage.records.get" || request.operation === "storage.records.put" || request.operation === "storage.records.list" || request.operation === "storage.records.query") {
       const collection = request.payload["collection"]
       if (typeof collection !== "string") throw new SubappPackageError("storage collection 必须是字符串。")
