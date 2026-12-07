@@ -132,7 +132,9 @@ export class SubappAiSessionManager {
     const extensions = [
       ...(input.readWorkspace === undefined ? [] : [workspaceReadExtension(input.readWorkspace, toolSignal)]),
       ...(input.writeWorkspace === undefined ? [] : [workspaceWriteExtension(input.writeWorkspace, toolSignal)]),
+      ...(input.replaceWorkspace === undefined ? [] : [workspaceReplaceExtension(input.replaceWorkspace, toolSignal)]),
       ...(input.gitStatus === undefined ? [] : [gitStatusExtension(input.gitStatus, toolSignal)]),
+      ...(input.runReadOnlyCommand === undefined ? [] : [readOnlyCommandExtension(input.runReadOnlyCommand, toolSignal)]),
       ...(input.fetchNetwork === undefined ? [] : [networkReadExtension(input.fetchNetwork, toolSignal)]),
     ]
     const installed: typeof extensions = []
@@ -254,6 +256,26 @@ const workspaceWriteExtension = (write: (path: string, content: string, signal: 
   })],
 })
 
+const workspaceReplaceExtension = (replace: (path: string, expected: string, content: string, signal: AbortSignal) => Promise<void>, signal: AbortSignal) => defineExtension({
+  name: "subapp-workspace-replace",
+  tools: [defineTool({
+    name: "replace_workspace_file",
+    description: "逐次确认后替换已授权的现有文本文件；提供完整旧内容以检测冲突，新旧内容各最多 4 KiB。",
+    parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 1024 }), expected: Type.String({ maxLength: 4096 }), content: Type.String({ maxLength: 4096 }) }),
+    replay: "unsafe", executionMode: "sequential",
+    async execute({ path, expected, content }) {
+      try {
+        signal.throwIfAborted()
+        await replace(path, expected, content, signal)
+        signal.throwIfAborted()
+        return { output: [{ type: "text" as const, text: "文件已替换。" }] }
+      } catch {
+        return { isError: true, output: [{ type: "text" as const, text: "文件替换失败或结果未知；请检查授权、确认和旧内容，并重新读取文件后再操作。" }] }
+      }
+    },
+  })],
+})
+
 const gitStatusExtension = (run: (signal: AbortSignal) => Promise<string>, signal: AbortSignal) => defineExtension({
   name: "subapp-git-status",
   tools: [defineTool({
@@ -268,6 +290,26 @@ const gitStatusExtension = (run: (signal: AbortSignal) => Promise<string>, signa
         return { output: [{ type: "text" as const, text: status || "没有已跟踪文件的更改。" }] }
       } catch {
         return { isError: true, output: [{ type: "text" as const, text: "无法读取 Git 状态，请检查授权、确认、隔离环境与工作区。" }] }
+      }
+    },
+  })],
+})
+
+const readOnlyCommandExtension = (run: (program: string, args: readonly string[], signal: AbortSignal) => Promise<{ exitCode: number; stdout: string; stderr: string }>, signal: AbortSignal) => defineExtension({
+  name: "subapp-readonly-command",
+  tools: [defineTool({
+    name: "run_readonly_command",
+    description: "逐次确认后运行获授权的只读系统工具，程序仅限 cat、grep、head、tail、wc、cut、sort、uniq、diff；参数直接传递，不经 shell。",
+    parameters: Type.Object({ program: Type.Union([Type.Literal("cat"), Type.Literal("grep"), Type.Literal("head"), Type.Literal("tail"), Type.Literal("wc"), Type.Literal("cut"), Type.Literal("sort"), Type.Literal("uniq"), Type.Literal("diff")]), args: Type.Array(Type.String({ maxLength: 1024 }), { maxItems: 32 }) }),
+    replay: "unsafe", executionMode: "sequential",
+    async execute({ program, args }) {
+      try {
+        signal.throwIfAborted()
+        const result = await run(program, args, signal)
+        signal.throwIfAborted()
+        return { output: [{ type: "text" as const, text: `exitCode: ${result.exitCode}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}` }] }
+      } catch {
+        return { isError: true, output: [{ type: "text" as const, text: "只读命令未完成；请检查授权、参数、用户确认、系统程序和沙箱。" }] }
       }
     },
   })],

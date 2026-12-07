@@ -7,7 +7,7 @@ import type { Models } from "@earendil-works/pi-ai"
 import { createPiRegistry } from "@pi/core"
 import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappPackageManifest, SubappPackageSignature, SubappUpgradeConfirmation } from "@pi/shared-types"
 
-import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol, runSubappRuntimeDiagnostic, type SubappRuntimeDiagnosticCase, type SubappRuntimeDiagnosticNetworkFixture, type SubappRuntimeDiagnosticResult } from "./electron-runtime-adapter.ts"
+import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol, runSubappRuntimeDiagnostic, type SubappRuntimeDiagnosticAiFixture, type SubappRuntimeDiagnosticCase, type SubappRuntimeDiagnosticNetworkFixture, type SubappRuntimeDiagnosticResult, type SubappRuntimeDiagnosticUiStep } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
 import type { StoredInstallation } from "./installation-store.ts"
 import { createReviewedGrant, SubappInstaller } from "./installer.ts"
@@ -52,6 +52,7 @@ export class SubappPlatform {
   readonly runtimes: SubappRuntimeManager
   readonly #builder: SubappPackageBuilder
   readonly #buildWorker: string
+  readonly #aiRunnerConfigured: boolean
   readonly #prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>
   readonly #rotateLocalSigning?: () => Promise<void>
   readonly #loadPackageTrust: () => Promise<SubappPackageTrustStore>
@@ -82,7 +83,7 @@ export class SubappPlatform {
   #closing = false
   #restoring = false
 
-  private constructor(input: { host: BrowserWindow; preload: string; hostVersion: string; dataRoot: string; buildWorker: string; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
+  private constructor(input: { host: BrowserWindow; preload: string; hostVersion: string; dataRoot: string; buildWorker: string; aiRunnerConfigured: boolean; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#hostVersion = input.hostVersion
@@ -91,6 +92,7 @@ export class SubappPlatform {
     this.runtimes = input.runtimes
     this.#builder = input.builder
     this.#buildWorker = input.buildWorker
+    this.#aiRunnerConfigured = input.aiRunnerConfigured
     this.#prepareLocalBuild = input.prepareLocalBuild
     this.#rotateLocalSigning = input.rotateLocalSigning
     this.#loadPackageTrust = input.loadPackageTrust
@@ -141,15 +143,19 @@ export class SubappPlatform {
       const authorized = async (): Promise<boolean> => {
         if (!stillValid()) return false
         const current = await installations.get(request.installation.installationId)
-        const original = request.installation.grant.scopedCapabilities.find(capability => capability.name === "workspace.write")
-        const scope = current?.grant.scopedCapabilities.find(capability => capability.name === "workspace.write")
-        return stillValid() && current?.state === "ready" && current.packageHash === request.installation.packageHash && current.grant.capabilities.includes("ai.run") && current.grant.capabilities.includes("workspace.write") && original !== undefined && scope !== undefined && original.scopes.every(value => scope.scopes.includes(value)) && scope.scopes.every(value => original.scopes.includes(value))
+        const names = request.expected === undefined ? ["workspace.write" as const] : ["workspace.read" as const, "workspace.write" as const]
+        return stillValid() && current?.state === "ready" && current.packageHash === request.installation.packageHash && current.grant.capabilities.includes("ai.run") && names.every(name => {
+          const original = request.installation.grant.scopedCapabilities.find(capability => capability.name === name)
+          const scope = current.grant.scopedCapabilities.find(capability => capability.name === name)
+          return current.grant.capabilities.includes(name) && original !== undefined && scope !== undefined && original.scopes.every(value => scope.scopes.includes(value)) && scope.scopes.every(value => original.scopes.includes(value))
+        })
       }
       if (!await authorized()) return undefined
+      const replacing = request.expected !== undefined
       const result = await dialog.showMessageBox(input.host, {
-        type: "warning", title: "确认创建工作区文件", message: `${request.installation.packageId} 的 AI 请求创建新文件`,
-        detail: `路径：${request.relativePath}\nSHA-256：${request.contentHash}\n\n文件内容：\n${request.content}\n\n只允许创建新文件，取消或中断时可能留下不完整文件。`,
-        buttons: ["取消", "创建文件"], defaultId: 0, cancelId: 0, noLink: true, signal: request.signal,
+        type: "warning", title: replacing ? "确认替换工作区文件" : "确认创建工作区文件", message: `${request.installation.packageId} 的 AI 请求${replacing ? "替换现有文件" : "创建新文件"}`,
+        detail: replacing ? `路径：${request.relativePath}\n旧内容 SHA-256：${request.expectedHash}\n新内容 SHA-256：${request.contentHash}\n\n旧内容：\n${request.expected}\n\n新内容：\n${request.content}\n\n取消或中断时请检查文件；可能残留临时文件。` : `路径：${request.relativePath}\nSHA-256：${request.contentHash}\n\n文件内容：\n${request.content}\n\n只允许创建新文件，取消或中断时可能留下不完整文件。`,
+        buttons: ["取消", replacing ? "替换文件" : "创建文件"], defaultId: 0, cancelId: 0, noLink: true, signal: request.signal,
       })
       return result.response === 1 && await authorized() ? { revalidate: authorized, stillValid } : undefined
     } })
@@ -158,14 +164,17 @@ export class SubappPlatform {
       const authorized = async (): Promise<boolean> => {
         if (!stillValid()) return false
         const current = await installations.get(request.installation.installationId)
-        const original = request.installation.grant.scopedCapabilities.find(capability => capability.name === "command.run")
-        const scope = current?.grant.scopedCapabilities.find(capability => capability.name === "command.run")
-        return stillValid() && current?.state === "ready" && current.packageHash === request.installation.packageHash && current.grant.capabilities.includes("ai.run") && current.grant.capabilities.includes("command.run") && original !== undefined && scope !== undefined && original.scopes.every(value => scope.scopes.includes(value)) && scope.scopes.every(value => original.scopes.includes(value))
+        const names = request.kind === "read-only" ? ["command.run" as const, "workspace.read" as const] : ["command.run" as const]
+        return stillValid() && current?.state === "ready" && current.packageHash === request.installation.packageHash && current.grant.capabilities.includes("ai.run") && names.every(name => {
+          const original = request.installation.grant.scopedCapabilities.find(capability => capability.name === name)
+          const scope = current.grant.scopedCapabilities.find(capability => capability.name === name)
+          return current.grant.capabilities.includes(name) && original !== undefined && scope !== undefined && original.scopes.every(value => scope.scopes.includes(value)) && scope.scopes.every(value => original.scopes.includes(value))
+        })
       }
       if (!await authorized()) return undefined
       const result = await dialog.showMessageBox(input.host, {
-        type: "warning", title: "确认读取 Git 状态", message: `${request.installation.packageId} 的 AI 请求读取工作区 Git 状态`,
-        detail: "执行只读 Git 状态命令，结果会提供给该应用的 AI 会话。只检查已跟踪文件，命令不能联网。",
+        type: "warning", title: request.kind === "git-status" ? "确认读取 Git 状态" : "确认执行只读命令", message: `${request.installation.packageId} 的 AI 请求${request.kind === "git-status" ? "读取工作区 Git 状态" : "运行只读系统命令"}`,
+        detail: request.kind === "git-status" ? "执行只读 Git 状态命令，结果会提供给该应用的 AI 会话。只检查已跟踪文件，命令不能联网。" : `程序：${request.program}\n参数（JSON）：${JSON.stringify(request.args)}\n\n输出会提供给该应用的 AI 会话。命令可读取获授权工作区范围和运行所需系统目录，不能联网或写入文件。`,
         buttons: ["取消", "允许本次读取"], defaultId: 0, cancelId: 0, noLink: true, signal: request.signal,
       })
       return result.response === 1 && await authorized() ? { revalidate: authorized, stillValid } : undefined
@@ -176,8 +185,12 @@ export class SubappPlatform {
       return result
     }, writeWorkspace: async (filePath, content, signal) => {
       await workspaceWriter.write({ installation: request.installation, relativePath: filePath, content, signal })
+    }, replaceWorkspace: async (filePath, expected, content, signal) => {
+      await workspaceWriter.replace({ installation: request.installation, relativePath: filePath, expected, content, signal })
     }, gitStatus: async signal => {
       return await commandRunner.gitStatus({ installation: request.installation, signal })
+    }, runReadOnlyCommand: async (program, args, signal) => {
+      return await commandRunner.runReadOnly({ installation: request.installation, program, args, signal })
     }, fetchNetwork: async (url, signal) => {
       const result = await sdk.dispatch({ installation: request.installation, source: "service", request: { operation: "network.fetch", payload: { url, method: "GET" } }, signal, jobId: request.jobId, occurrenceId: request.occurrenceId })
       if (typeof result !== "object" || result === null || typeof (result as { status?: unknown }).status !== "number" || typeof (result as { body?: unknown }).body !== "string") throw new SubappPackageError("网络读取结果无效。")
@@ -247,6 +260,7 @@ export class SubappPlatform {
       hostVersion: input.hostVersion ?? "0.0.0",
       dataRoot: input.dataRoot,
       buildWorker: input.buildWorker,
+      aiRunnerConfigured: ai !== undefined,
       prepareLocalBuild: input.prepareLocalBuild,
       rotateLocalSigning: input.rotateLocalSigning,
       loadPackageTrust,
@@ -380,6 +394,8 @@ export class SubappPlatform {
     return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: published.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
 
+  get aiRunnerConfigured(): boolean { return this.#aiRunnerConfigured }
+
   /** 与安装候选使用相同快照、构建和包校验，但不签名、不发布、不创建候选。 */
   async inspectSubapp(input: { source: string; sourceBoundary?: string }): Promise<SubappPackageManifest> {
     return await this.#builder.inspect(undefined, input.source, {
@@ -391,7 +407,7 @@ export class SubappPlatform {
   }
 
   /** 启动临时构建产物，可选择使用独立空存储，不创建安装记录。 */
-  async diagnoseSubapp(input: { source: string; sourceBoundary?: string; cases: readonly SubappRuntimeDiagnosticCase[]; temporaryStorage?: boolean; networkFixtures?: readonly SubappRuntimeDiagnosticNetworkFixture[]; jobInput?: Record<string, unknown> }): Promise<{ packageId: string; runtime: SubappRuntimeDiagnosticResult }> {
+  async diagnoseSubapp(input: { source: string; sourceBoundary?: string; setupCases?: readonly SubappRuntimeDiagnosticCase[]; cases: readonly SubappRuntimeDiagnosticCase[]; uiSteps?: readonly SubappRuntimeDiagnosticUiStep[]; temporaryStorage?: boolean; networkFixtures?: readonly SubappRuntimeDiagnosticNetworkFixture[]; aiFixtures?: readonly SubappRuntimeDiagnosticAiFixture[]; jobInput?: Record<string, unknown>; jobBindings?: SubappRuntimeDiagnosticCase["bindings"] }): Promise<{ packageId: string; runtime: SubappRuntimeDiagnosticResult }> {
     if (this.#closing) throw new SubappPackageError("Host 正在关闭，无法运行 Subapp 诊断。")
     return await this.#builder.inspectRuntime(input.source, {
       sourceBoundary: input.sourceBoundary,
@@ -400,7 +416,7 @@ export class SubappPlatform {
       },
     }, async (manifest, directory) => {
       if (this.#closing) throw new SubappPackageError("Host 正在关闭，无法运行 Subapp 诊断。")
-      const runtime = await runSubappRuntimeDiagnostic({ host: this.#host, preload: this.#preload, manifest, directory, cases: input.cases, temporaryStorage: input.temporaryStorage, networkFixtures: input.networkFixtures, jobInput: input.jobInput })
+      const runtime = await runSubappRuntimeDiagnostic({ host: this.#host, preload: this.#preload, manifest, directory, setupCases: input.setupCases, cases: input.cases, uiSteps: input.uiSteps, temporaryStorage: input.temporaryStorage, networkFixtures: input.networkFixtures, aiFixtures: input.aiFixtures, jobInput: input.jobInput, jobBindings: input.jobBindings })
       return { packageId: manifest.packageId, runtime }
     })
   }

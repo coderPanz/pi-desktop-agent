@@ -387,6 +387,17 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     void operation.finally(() => { if (this.#outboxRunning.get(installationId) === operation) this.#outboxRunning.delete(installationId) })
   }
 
+  /** 等待当前待投递批次，返回仍未投递的事件数量；调用者须另行等待任务执行。 */
+  async flushPendingEvents(installationId: string): Promise<number> {
+    if (this.#closing) throw new SubappPackageError("SDK 正在关闭。")
+    this.kickOutbox(installationId)
+    await this.#outboxRunning.get(installationId)
+    if (this.#closing) throw new SubappPackageError("SDK 正在关闭。")
+    const storage = await this.#storageFor(installationId)
+    if (this.#closing) throw new SubappPackageError("SDK 正在关闭。")
+    return storage.pendingEvents().length
+  }
+
   async closeInstallation(installationId: string): Promise<void> {
     this.#jobEvents.delete(installationId)
     await this.#outboxRunning.get(installationId)

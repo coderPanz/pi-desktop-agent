@@ -25,25 +25,47 @@ const templateSchema = Type.Object({
   packageId: Type.String({ pattern: "^[a-z][a-z0-9-]{0,63}$", description: "新的 Subapp packageId；必须尚不存在。" }),
   name: Type.String({ minLength: 1, maxLength: 80, description: "面向用户的应用名称。" }),
   framework: Type.Union([Type.Literal("web"), Type.Literal("react"), Type.Literal("vue")]),
+  starter: Type.Optional(Type.Union([Type.Literal("basic"), Type.Literal("task-board")], { description: "默认 basic；仅需求涉及任务、托管记录和后台统计时选择 task-board，该起点只支持 web，并声明 storage.records 和 jobs.manage。" })),
+})
+
+const diagnosticPathSchema = Type.Array(Type.Union([Type.String({ minLength: 1, maxLength: 128 }), Type.Integer({ minimum: 0, maximum: 10000 })]), { maxItems: 16 })
+const diagnosticBindingSchema = Type.Object({ from: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$" }), sourcePath: diagnosticPathSchema, targetPath: diagnosticPathSchema })
+const diagnosticCaseSchema = Type.Object({
+  method: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$" }),
+  input: Type.Any({ description: "符合方法输入 Schema 的 JSON。" }),
+  expected: Type.Optional(Type.Any({ description: "可选的预期 JSON 输出；提供时进行精确比较。" })),
+  expectedSubset: Type.Optional(Type.Any({ description: "可选的部分预期：对象只比较给定字段，数组长度和顺序精确匹配；不可与 expected 同时使用。" })),
+  expectedError: Type.Optional(Type.Union([Type.Literal("invalid_argument"), Type.Literal("undeclared"), Type.Literal("execution_failed")], { description: "预期 Service 错误码，与输出预期及 saveAs 互斥；execution_failed 不区分具体业务异常。" })),
+  saveAs: Type.Optional(Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$", description: "保存成功的临时结果供后续用例引用，不返回结果内容。" })),
+  bindings: Type.Optional(Type.Array(diagnosticBindingSchema, { maxItems: 8, description: "将先前成功结果中的值填入本用例已有的输入路径；空路径代表整个值。" })),
 })
 
 const runtimeDiagnosticSchema = Type.Object({
   sourceDirectory: schema.properties.sourceDirectory,
-  cases: Type.Optional(Type.Array(Type.Object({
-    method: Type.String({ pattern: "^[a-z][a-z0-9_]{0,63}$" }),
-    input: Type.Any({ description: "符合方法输入 Schema 的 JSON。" }),
-    expected: Type.Optional(Type.Any({ description: "可选的预期 JSON 输出；提供时进行精确比较。" })),
-  }), { maxItems: 4, description: "最多四个 Service 用例；只执行所需能力可在当前诊断模式中使用的方法。" })),
+  setupCases: Type.Optional(Type.Array(diagnosticCaseSchema, { maxItems: 4, description: "在 Job 前顺序执行的 Service 用例，可用于准备临时数据；与 cases 合计最多四个。" })),
+  cases: Type.Optional(Type.Array(diagnosticCaseSchema, { maxItems: 4, description: "Job 后顺序执行的 Service 用例；与 setupCases 合计最多四个。" })),
+  uiSteps: Type.Optional(Type.Array(Type.Object({
+    action: Type.Union([Type.Literal("fill"), Type.Literal("click"), Type.Literal("exists"), Type.Literal("textIncludes")]),
+    selector: Type.String({ minLength: 1, maxLength: 256, description: "页面内 CSS 选择器。" }),
+    value: Type.Optional(Type.String({ maxLength: 512, description: "fill 的输入值或 textIncludes 的预期文本；其他操作不得提供。" })),
+  }), { minItems: 1, maxItems: 8, description: "可选页面交互和断言，按准备 Service 用例之后、Job 与结果用例之前执行；启用时允许最多 16 次页面 Service 调用。" })),
   temporaryStorage: Type.Optional(Type.Boolean({ description: "可选地使用独立空的临时 KV、records 和 Blob 存储；不会访问真实应用数据。" })),
   networkFixtures: Type.Optional(Type.Array(Type.Object({
     url: Type.String({ maxLength: 2048 }), method: Type.String({ minLength: 1, maxLength: 64 }),
     status: Type.Integer({ minimum: 200, maximum: 599 }), body: Type.String({ maxLength: 65536 }),
   }), { maxItems: 4, description: "仅返回这些模拟响应，不请求真实网络；地址和方法须已在 manifest scope 中声明。" })),
-  jobInput: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "可选运行一次 jobs.handle，执行在临时 Runtime 中且不接入真实任务调度器。" })),
+  aiFixtures: Type.Optional(Type.Array(Type.Object({
+    sessionName: Type.String({ pattern: "^[a-z][a-z0-9-]{0,63}$" }),
+    profile: Type.Union([Type.Literal("analysis"), Type.Literal("coding-readonly"), Type.Literal("coding-workspace"), Type.Literal("coding-git"), Type.Literal("coding-networked"), Type.Literal("automation")]),
+    prompt: Type.String({ minLength: 1, maxLength: 32768 }), output: Type.String({ maxLength: 65536 }),
+  }), { maxItems: 4, description: "按会话名、profile 和 prompt 精确匹配的 AI 模拟响应；不调用真实模型，不运行 AI 工具。" })),
+  jobInput: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "可选通过独立临时调度器执行一次 jobs.handle，不使用生产任务队列。" })),
+  jobBindings: Type.Optional(Type.Array(diagnosticBindingSchema, { maxItems: 8, description: "将前置用例的结果填入 jobInput。" })),
+  expectedEventJobs: Type.Optional(Type.Integer({ minimum: 0, maximum: 4, description: "可选断言临时事务事件 Job 数量；需要临时存储和 jobs.manage，仅统计成功进入临时调度器的事务事件。" })),
 })
 
 /** 主对话唯一可用的 authoring 入口：只能制作安装候选，最终安装仍由用户在主窗口确认。 */
-export const createSubappAuthoringExtension = (input: { platform: SubappPlatform; workspaceRoot: string; trustedSenderId: () => number; onCandidate: (candidateId: string) => void }): Extension<ToolRegistration> => {
+export const createSubappAuthoringExtension = (input: { platform: SubappPlatform; workspaceRoot: string; taskBoardTemplateRoot?: string; trustedSenderId: () => number; onCandidate: (candidateId: string) => void }): Extension<ToolRegistration> => {
   const inspections = new Map<string, { attempts: number; expiresAt: number }>()
   const runtimeInspections = new Map<string, { attempts: number; expiresAt: number }>()
   const workspaceScope = `workspace:${createHash("sha256").update(path.resolve(input.workspaceRoot)).digest("hex").slice(0, 24)}`
@@ -51,26 +73,26 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
     name: "subapp-authoring",
     sections: [{
       key: "subapp_creation_progress",
-      render: () => "当用户要求创建或修改 SubApp 时，先确定 subapps/ 下的源码目录并调用 report_subapp_progress 标记需求理解开始。新建应用可调用 create_subapp_template 创建 web、react 或 vue 模板，然后按需求修改 manifest、UI 和 Service。每个阶段开始、完成或失败时分别上报，phase 依次为 understanding、planning、building、verifying；同一任务始终使用相同的 sourceDirectory 和应用名称。使用 inspect_subapp 检查源码；本地 UI 还可使用 diagnose_subapp 检查临时 Runtime 启动、可选 Job handler 和 Service 用例，可选择 temporaryStorage 使用独立空存储，jobInput 和连续用例共享该临时数据；networkFixtures 只返回显式模拟响应。根据结构化诊断修复，每类检查对每个源码目录最多三次失败，达到上限应停止修复并向用户报告。运行诊断没有真实授权、真实网络或真实调度器，跳过需要其他 capability 的用例，不能声称完整业务已验证。检查后调用 prepare_subapp_install；构建安装候选不代表已经安装。普通对话无需调用该工具。",
+      render: () => "当用户要求创建或修改 SubApp 时，先确定 subapps/ 下的源码目录并调用 report_subapp_progress 标记需求理解开始。新建应用可调用 create_subapp_template 创建 web、react 或 vue 模板，然后按需求修改 manifest、UI 和 Service。每个阶段开始、完成或失败时分别上报，phase 依次为 understanding、planning、building、verifying；同一任务始终使用相同的 sourceDirectory 和应用名称。使用 inspect_subapp 检查源码；本地 UI 还可使用 diagnose_subapp，依次执行 setupCases、uiSteps、jobInput 和 cases，前后 Service 用例合计最多四个。uiSteps 可填入、点击、断言元素或文本，启用后页面可在临时 Runtime 中调用 Service；最多八步、16 次页面 Service 调用，每步最多三秒。可选择 temporaryStorage 使用独立空存储，jobInput 和事务事件通过独立临时调度器运行，共享该临时数据；networkFixtures 和 aiFixtures 只返回显式模拟响应，不访问真实服务或模型。可用 saveAs 保存前一个成功用例的结果，并用 bindings 的 from、sourcePath、targetPath 将值填入已有输入路径；jobBindings 只能引用 setupCases。可用 expectedError 检查非法输入、未声明方法或执行失败，但 execution_failed 不能说明具体失败原因。根据结构化诊断修复，每类检查对每个源码目录最多三次失败，达到上限应停止修复并向用户报告。运行诊断没有真实授权、真实网络、模型或生产任务队列，跳过需要其他 capability 的用例，不能声称完整业务已验证。检查后调用 prepare_subapp_install；构建安装候选不代表已经安装。普通对话无需调用该工具。",
     }, {
       key: "subapp_creation_runtime",
       render: () => [
-        "SubApp 使用隔离的本地 Web UI 和按需 Service，不要假设可以启动 Node、Python、HTTP 服务器或访问 Node/Electron API。新应用优先使用 formatVersion: 2、apiVersion: 1，manifest 固定入口为 ui/index.html 和 service/index.js；源码中的 Service 入口是 service/index.ts。静态 UI 直接复制；ui/src/main.ts、main.tsx、main.js 或 main.jsx 启用固定 esbuild 构建，入口必须唯一，index.html 加载 ./app.js。内置固定 React、react-dom/client、react/jsx-runtime 和 Vue runtime；Vue 使用 JS/TS 渲染函数，不支持单文件组件。构建禁网且不安装依赖，其他源码依赖必须位于源码快照内。",
+        "SubApp 使用隔离的本地 Web UI 和按需 Service，不要假设可以启动 Node、Python、HTTP 服务器或访问 Node/Electron API。新应用优先使用 formatVersion: 2、apiVersion: 1，manifest 固定入口为 ui/index.html 和 service/index.js；源码中的 Service 入口是 service/index.ts。静态 UI 直接复制；ui/src/main.ts、main.tsx、main.js 或 main.jsx 启用固定 esbuild 构建，入口必须唯一，index.html 加载 ./app.js。内置固定 React、react-dom/client、react/jsx-runtime 和 Vue runtime；Vue 使用 JS/TS 渲染函数，不支持单文件组件。构建禁网且不安装依赖，其他源码依赖必须位于源码快照内。需求确实涉及任务清单、托管记录和后台统计时，可选择 create_subapp_template 的 starter: task-board 和 framework: web；它预先声明 storage.records 与 jobs.manage，按需求删减功能和权限。其他场景使用默认 basic，避免添加不必要的权限。",
         "需要业务逻辑或持久化写入时，在 manifest 的 service.methods 声明方法名、inputSchema、outputSchema、allowedCallers: [\"ui\"] 和 requiredCapabilities，在 capabilities 中声明对应能力及用途；UI 使用 window.piSubapp.service.call(name, input)，Service 使用 window.piSubapp.service.handle(name, handler) 注册。输入输出必须符合声明的 JSON Schema，且只能使用 Host 支持的子集：object、array、string、number、integer、boolean、null 及其基本约束，不支持 $ref、oneOf、正则等。每次调用使用独立执行环境，跨调用状态保存在托管存储中。",
-        `仅在需要 AI 时声明 ai.run；涉及模型结果驱动业务时先检查 supports("ai.run.outputSchema")，调用 ai.run(sessionName, profile, prompt, { outputSchema }) 并要求模型只返回 JSON，宿主会校验结果，Service 仍须执行具体业务校验。独立会话支持受限的 workspace.read、workspace.write、command.run 和 GET network.fetch 代理；工作区 scope 必须包含 ${workspaceScope}，可另加目录相对路径收窄读写；command.run 仅允许 scope 中的 command:git-status 且不能声明目录范围。写入仅支持逐次确认后创建 4 KiB 内的新文件，不能覆盖；命令仅支持逐次确认后的只读 Git 状态，以上两种仅在 macOS 可用。UI 调用方法也必须声明相关能力。不要让模型绕过用户确认或直接执行其他敏感副作用。`,
+        `仅在需要 AI 时声明 ai.run；涉及模型结果驱动业务时先检查 supports("ai.run.outputSchema")，调用 ai.run(sessionName, profile, prompt, { outputSchema }) 并要求模型只返回 JSON，宿主会校验结果，Service 仍须执行具体业务校验。独立会话支持受限的 workspace.read、workspace.write、command.run 和 GET network.fetch 代理；工作区 scope 必须包含 ${workspaceScope}，可另加目录相对路径收窄读写；command.run scope 包含工作区和 command:git-status 或 command:<程序名>，不接受目录范围。macOS 上写入支持逐次确认后创建 4 KiB 内的新文件，或在同时取得读写授权后比对完整旧内容并替换受限普通文本文件。命令需逐次确认，只支持 Git 状态，以及同时获得 workspace.read 后使用 cat、grep、head、tail、wc、cut、sort、uniq、diff；不经 shell，沙箱禁止网络、写入及子进程，并允许读取运行所需系统目录。UI 调用方法也必须声明相关能力。不要让模型绕过用户确认或直接执行其他敏感副作用。`,
         "例如需要保存结构化记录时，声明 storage.records，由 Service 使用 window.piSubapp.storage.records.put(collection, key, value) 写入、list/get/query 读取；v2 界面不能直接写入。应用可选择 formatVersion: 3，并用 recordModels 声明 JSON Schema、keyField、标量 indexes 和引用字段 references；模型变更需提高 storageSchemaVersion 并声明连续的 storageMigrations，支持 renameField、removeField、setDefault 记录字段操作及 renameKvKey、removeKvKey、setKvDefault KV 操作；scope 可选 installation、workspace、conversation，省略为 installation，非 installation 仅迁移已有 scope；当前 SDK 仍只访问 installation 存储。可用 renameBlobJsonField、removeBlobJsonField、setBlobJsonDefault 迁移由记录顶层字段引用的同 scope 小型 JSON Blob，或用 spliceBlobBytes 在校验原字节后替换二进制片段；均需要 storage.records 和 storage.blobs，不支持任意转换脚本。迁移须声明并获得相应存储权限。只有确有后台任务需求才声明 jobs.manage，由 Service 注册 jobs.handle，UI 提交和查询任务；可选 jobs.idempotency 提供提交去重，jobs.scheduleRecurring 提供周期任务，每次执行使用 job.occurrenceId 做业务幂等。v3 可声明 jobEvents，由本地 UI 使用 jobs.emitEvent 发布；需要记录写入与事件原子登记时，获 storage.records 和 jobs.manage 授权的 Service 可检测并调用 storage.records.transactionAndEmit(actions, { name, eventId, data }, conditions)。需要同时操作 KV 和 records 时，Service 可检测并调用 storage.transaction，需同时获得 storage.kv 和 storage.records；若需根据读取结果决定写入，可检测并调用 storage.runTransaction 回调，使用 storage.transaction.callback 能力检测并处理版本冲突，回调内勿执行外部副作用；支持 storage.transaction.callback.query 时可用 tx.records.query 分页查询暂存写入；若需登记事件，可检测并调用 storage.transactionAndEmit；若事件取决于回调读取，可检测 storage.transaction.callback.emit 并用 runTransactionAndEmit 返回声明式事件；均还需 jobs.manage；UI 调用的 Service 方法须声明这些能力。事件和任务受配额约束，事件声明升级须兼容待投递事件。宿主关闭时不执行，恢复可能重复。按需声明最小权限，使用 supports 检测可选 SDK 能力，并在报告验证结果时区分静态检查与实际运行。",
       ].join("\n"),
     }],
     tools: [defineTool({
       name: "create_subapp_template",
-      description: "在工作区 subapps/ 下创建不会覆盖现有目录的 Web、React 或 Vue 应用模板；包含 UI、Service 方法和 manifest，不安装应用。",
+      description: "在工作区创建不覆盖已有源码的 Web、React 或 Vue 基础模板；可选择仅适用于 Web 的任务清单起点，包含记录模型和后台任务。不会安装应用。",
       parameters: templateSchema,
       replay: "unsafe",
       executionMode: "sequential",
       async execute(args) {
         try {
-          const sourceDirectory = await createSubappTemplate(input.workspaceRoot, args)
-          return { output: [{ type: "text" as const, text: `已创建 ${args.framework} 模板：${sourceDirectory}。请按需求修改代码和 manifest。` }], details: { sourceDirectory, framework: args.framework } }
+          const sourceDirectory = await createSubappTemplate(input.workspaceRoot, args, input.taskBoardTemplateRoot)
+          return { output: [{ type: "text" as const, text: `已创建 ${args.framework} ${args.starter ?? "basic"} 模板：${sourceDirectory}。请按需求修改代码和 manifest。` }], details: { sourceDirectory, framework: args.framework, starter: args.starter ?? "basic" } }
         } catch (error) {
           const message = error instanceof SubappPackageError ? error.message : "无法创建模板，请检查工作区目录和权限；已有文件不会被覆盖。"
           return { isError: true, output: [{ type: "text" as const, text: message }] }
@@ -98,7 +120,10 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
           const sourceBoundary = await assertSourceBoundary(input.workspaceRoot, source)
           const manifest = await input.platform.inspectSubapp({ source, sourceBoundary })
           inspections.delete(source)
-          return { output: [{ type: "text" as const, text: "manifest、隔离构建和包静态检查通过；应用运行与业务行为尚未验证。" }], details: { ok: true, checks: ["manifest", "build", "bundle"], runtimeVerified: false, packageId: manifest.packageId, packageVersion: manifest.packageVersion, capabilities: manifest.capabilities.map(capability => capability.name) } }
+          const usesAi = manifest.capabilities.some(capability => capability.name === "ai.run")
+          const missingAiRunner = usesAi && !input.platform.aiRunnerConfigured
+          const warning = missingAiRunner ? "该应用声明了 ai.run，但当前 SubApp 平台未配置 AI runner；请先配置模型并重启应用。" : undefined
+          return { output: [{ type: "text" as const, text: `manifest、隔离构建和包静态检查通过；应用运行与业务行为尚未验证。${warning === undefined ? "" : ` ${warning}`}` }], details: { ok: true, checks: ["manifest", "build", "bundle"], runtimeVerified: false, packageId: manifest.packageId, packageVersion: manifest.packageVersion, capabilities: manifest.capabilities.map(capability => capability.name), ...(usesAi ? { aiRunnerConfigured: input.platform.aiRunnerConfigured, aiAvailabilityVerified: false } : {}), warnings: warning === undefined ? [] : [{ code: "ai_runner_unconfigured", message: warning }] } }
         } catch (error) {
           const message = error instanceof SubappPackageError ? error.message : "无法读取源码或完成检查，请检查源码路径及本机构建环境。"
           return { isError: true, output: [{ type: "text" as const, text: `Subapp 检查失败：${message}` }], details: { ok: false, stage: error instanceof SubappBuildError ? error.stage : "source", message, remainingAttempts: 3 - attempt } }
@@ -106,7 +131,7 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
       },
     }), defineTool({
       name: "diagnose_subapp",
-      description: "在无外网的临时 Runtime 中检查启动、可选 Job handler 和最多四个 Service 用例；可选择独立空存储与模拟网络，不安装、不访问真实应用数据。",
+      description: "在无外网的临时 Runtime 中依次执行准备用例、可选页面交互、Job 和结果用例；Service 用例合计最多四个，可选择独立空存储与模拟响应，不安装、不访问真实应用数据。",
       parameters: runtimeDiagnosticSchema,
       replay: "unsafe",
       executionMode: "sequential",
@@ -123,14 +148,19 @@ export const createSubappAuthoringExtension = (input: { platform: SubappPlatform
         runtimeInspections.set(source, { attempts: attempt, expiresAt: previous?.expiresAt ?? now + 15 * 60_000 })
         try {
           const sourceBoundary = await assertSourceBoundary(input.workspaceRoot, source)
-          const result = await input.platform.diagnoseSubapp({ source, sourceBoundary, cases: args.cases ?? [], temporaryStorage: args.temporaryStorage, networkFixtures: args.networkFixtures, jobInput: args.jobInput })
-          const failed = result.runtime.job?.status === "failed" || result.runtime.cases.some(item => item.status === "failed")
-          const incomplete = result.runtime.consoleErrors > 0 || result.runtime.deniedRequests > 0 || result.runtime.job?.status === "skipped" || result.runtime.cases.some(item => item.status === "skipped") || (result.runtime.job === undefined && result.runtime.cases.length === 0)
+          const result = await input.platform.diagnoseSubapp({ source, sourceBoundary, setupCases: args.setupCases, cases: args.cases ?? [], uiSteps: args.uiSteps, temporaryStorage: args.temporaryStorage, networkFixtures: args.networkFixtures, aiFixtures: args.aiFixtures, jobInput: args.jobInput, jobBindings: args.jobBindings })
+          const allCases = [...result.runtime.setupCases, ...result.runtime.cases]
+          const assertions = [...(args.setupCases ?? []), ...(args.cases ?? [])].filter(item => Object.hasOwn(item, "expected") || Object.hasOwn(item, "expectedSubset") || Object.hasOwn(item, "expectedError")).length + (args.uiSteps ?? []).filter(step => step.action === "exists" || step.action === "textIncludes").length + (args.expectedEventJobs === undefined ? 0 : 1)
+          const eventCountMismatch = args.expectedEventJobs !== undefined && (result.runtime.eventJobs === undefined || result.runtime.eventJobs.count !== args.expectedEventJobs)
+          const failed = result.runtime.job?.status === "failed" || result.runtime.eventJobs?.status === "failed" || eventCountMismatch || !result.runtime.uiServiceSettled || allCases.some(item => item.status === "failed") || result.runtime.uiSteps.some(item => item.status === "failed")
+          const unusedAiFixtures = result.runtime.aiFixturesUsed < (args.aiFixtures?.length ?? 0)
+          const unusedNetworkFixtures = result.runtime.networkFixturesUsed < (args.networkFixtures?.length ?? 0)
+          const incomplete = result.runtime.consoleErrors > 0 || result.runtime.deniedRequests > 0 || result.runtime.uiServiceErrors > 0 || result.runtime.job?.status === "skipped" || allCases.some(item => item.status === "skipped") || result.runtime.uiSteps.some(item => item.status === "skipped") || assertions === 0 || unusedAiFixtures || unusedNetworkFixtures || (result.runtime.job === undefined && allCases.length === 0 && result.runtime.uiSteps.length === 0)
           if (!failed) runtimeInspections.delete(source)
           return {
             ...(failed ? { isError: true } : {}),
-            output: [{ type: "text" as const, text: failed ? "临时 Runtime 已启动，但部分 Job 或 Service 用例失败；请依据诊断修复。" : incomplete ? "临时 Runtime 已启动，但诊断包含跳过、拒绝、控制台错误或没有业务用例；请检查详情。" : "临时 Runtime 已启动并完成所提供的用例；仅诊断临时环境，不能代表完整业务或真实数据验证通过。" }],
-            details: { ok: !failed, diagnosticIncomplete: incomplete, stage: "runtime", packageId: result.packageId, startup: result.runtime.startup, consoleErrors: result.runtime.consoleErrors, consoleLocations: result.runtime.consoleLocations.map(item => ({ source: item.source, line: item.line })), deniedRequests: result.runtime.deniedRequests, storageMode: result.runtime.storageMode, temporaryStorageCapabilities: result.runtime.temporaryStorageCapabilities, networkMode: result.runtime.networkMode, ...(result.runtime.job === undefined ? {} : { job: result.runtime.job }), cases: result.runtime.cases.map(item => ({ method: item.method, status: item.status, ...(item.code === undefined ? {} : { code: item.code }) })), runtimeVerified: false, ...(failed ? { remainingAttempts: 3 - attempt } : {}) },
+            output: [{ type: "text" as const, text: failed ? "临时 Runtime 已启动，但页面、Job、事件断言或 Service 用例失败；请依据诊断修复。" : incomplete ? "临时 Runtime 已启动，但诊断包含跳过、拒绝、页面调用失败、控制台错误、未使用的模拟响应或没有预期断言；请检查详情。" : "临时 Runtime 已启动并完成所提供的用例；仅诊断临时环境，不能代表完整业务或真实数据验证通过。" }],
+            details: { ok: !failed, diagnosticIncomplete: incomplete, assertions, stage: "runtime", packageId: result.packageId, startup: result.runtime.startup, consoleErrors: result.runtime.consoleErrors, consoleLocations: result.runtime.consoleLocations.map(item => ({ source: item.source, line: item.line })), deniedRequests: result.runtime.deniedRequests, storageMode: result.runtime.storageMode, temporaryStorageCapabilities: result.runtime.temporaryStorageCapabilities, networkMode: result.runtime.networkMode, networkFixturesUsed: result.runtime.networkFixturesUsed, unusedNetworkFixtures, aiMode: result.runtime.aiMode, aiFixtureRequests: result.runtime.aiFixtureRequests, aiFixturesUsed: result.runtime.aiFixturesUsed, unusedAiFixtures, uiServiceCalls: result.runtime.uiServiceCalls, uiServiceErrors: result.runtime.uiServiceErrors, uiServiceSettled: result.runtime.uiServiceSettled, uiSteps: result.runtime.uiSteps, ...(result.runtime.job === undefined ? {} : { job: result.runtime.job }), ...(result.runtime.eventJobs === undefined ? {} : { eventJobs: result.runtime.eventJobs }), ...(args.expectedEventJobs === undefined ? {} : { eventJobAssertion: { expected: args.expectedEventJobs, actual: result.runtime.eventJobs?.count ?? null, matched: !eventCountMismatch } }), setupCases: result.runtime.setupCases, cases: result.runtime.cases, runtimeVerified: false, ...(failed ? { remainingAttempts: 3 - attempt } : {}) },
           }
         } catch (error) {
           const message = error instanceof SubappPackageError ? error.message : "无法完成运行诊断，请检查源码和本机构建环境。"

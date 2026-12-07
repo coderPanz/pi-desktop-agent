@@ -87,6 +87,12 @@ async function buildSubappWorker(): Promise<void> {
   const directory = path.join(outDir, "build")
   await mkdir(directory, { recursive: true })
   await copyFile(path.join(appRoot, "build/subapp-build-worker.mjs"), path.join(directory, "subapp-build-worker.mjs"))
+  // Ship the maintained example with the application; authoring never copies from the user's workspace.
+  const templateRoot = path.join(directory, "templates/task-board")
+  const exampleRoot = path.resolve(appRoot, "../../subapps/task-board")
+  await mkdir(path.join(templateRoot, "ui"), { recursive: true })
+  await mkdir(path.join(templateRoot, "service"), { recursive: true })
+  await Promise.all(["manifest.json", "ui/index.html", "service/index.ts"].map(file => copyFile(path.join(exampleRoot, file), path.join(templateRoot, file))))
   if (process.platform === "darwin") {
     // Ship a descriptor-relative snapshot helper; never compile native code at application runtime.
     const result = await new Promise<number | null>((resolve, reject) => {
@@ -101,6 +107,12 @@ async function buildSubappWorker(): Promise<void> {
       child.once("exit", resolve)
     })
     if (writer !== 0) throw new Error("无法编译 Subapp 文件创建程序，请安装 macOS 命令行开发工具。")
+    const replacer = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn("/usr/bin/clang", ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-arch", "arm64", "-arch", "x86_64", path.join(appRoot, "build/subapp-replace-file.c"), "-o", path.join(directory, "subapp-replace-file")], { stdio: "inherit" })
+      child.once("error", reject)
+      child.once("exit", resolve)
+    })
+    if (replacer !== 0) throw new Error("无法编译 Subapp 文件替换程序，请安装 macOS 命令行开发工具。")
   }
   // electron-builder 的 pnpm 依赖扫描可能遗漏 esbuild；worker 使用显式打包的固定版本。
   const require = createRequire(import.meta.url)

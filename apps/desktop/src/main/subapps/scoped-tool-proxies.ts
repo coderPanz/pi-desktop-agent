@@ -12,7 +12,9 @@ export type ScopedCodingToolProxies = {
 export type ScopedAiToolProxies = {
   readWorkspace?: (path: string, signal: AbortSignal) => Promise<string>
   writeWorkspace?: (path: string, content: string, signal: AbortSignal) => Promise<void>
+  replaceWorkspace?: (path: string, expected: string, content: string, signal: AbortSignal) => Promise<void>
   gitStatus?: (signal: AbortSignal) => Promise<string>
+  runReadOnlyCommand?: (program: string, args: readonly string[], signal: AbortSignal) => Promise<{ exitCode: number; stdout: string; stderr: string }>
   fetchNetwork?: (url: string, signal: AbortSignal) => Promise<{ status: number; body: string }>
 }
 
@@ -21,7 +23,9 @@ export const createScopedAiToolProxies = (allowedTools: readonly ScopedCodingToo
   return {
     ...(allowed.has("workspace.read") && available.readWorkspace !== undefined ? { readWorkspace: available.readWorkspace } : {}),
     ...(allowed.has("workspace.write") && available.writeWorkspace !== undefined ? { writeWorkspace: available.writeWorkspace } : {}),
+    ...(allowed.has("workspace.read") && allowed.has("workspace.write") && available.replaceWorkspace !== undefined ? { replaceWorkspace: available.replaceWorkspace } : {}),
     ...(allowed.has("command.run") && available.gitStatus !== undefined ? { gitStatus: available.gitStatus } : {}),
+    ...(allowed.has("command.run") && allowed.has("workspace.read") && available.runReadOnlyCommand !== undefined ? { runReadOnlyCommand: available.runReadOnlyCommand } : {}),
     ...(allowed.has("network.fetch") && available.fetchNetwork !== undefined ? { fetchNetwork: available.fetchNetwork } : {}),
   }
 }

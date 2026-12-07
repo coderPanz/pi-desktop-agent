@@ -23,6 +23,7 @@ asarUnpack:
   - "dist/build/vendor/frameworks/**/*"
   - "dist/build/subapp-snapshot"
   - "dist/build/subapp-create-file"
+  - "dist/build/subapp-replace-file"
 
 # 使用当前平台已安装的依赖，跳过重建以加快打包。
 npmRebuild: false

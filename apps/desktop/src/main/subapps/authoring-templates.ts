@@ -1,13 +1,17 @@
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import path from "node:path"
 
-import { SubappPackageError } from "./package-store.ts"
+import { SubappPackageError, validateSubappPackageManifest } from "./package-store.ts"
 
 export type SubappUiTemplate = "web" | "react" | "vue"
+export type SubappStarter = "basic" | "task-board"
 
 /** 创建新目录并使用排他写入，避免覆盖用户已有源码。 */
-export const createSubappTemplate = async (workspaceRoot: string, input: { packageId: string; name: string; framework: SubappUiTemplate }): Promise<string> => {
-  if (!/^[a-z][a-z0-9-]{0,63}$/.test(input.packageId) || input.name.trim().length === 0 || input.name.length > 80 || !["web", "react", "vue"].includes(input.framework)) throw new SubappPackageError("应用名称、packageId 或 UI 模板无效。")
+export const createSubappTemplate = async (workspaceRoot: string, input: { packageId: string; name: string; framework: SubappUiTemplate; starter?: SubappStarter }, taskBoardRoot?: string): Promise<string> => {
+  if (!/^[a-z][a-z0-9-]{0,63}$/.test(input.packageId) || input.name.trim().length === 0 || input.name.length > 80 || !["web", "react", "vue"].includes(input.framework) || (input.starter !== undefined && !["basic", "task-board"].includes(input.starter))) throw new SubappPackageError("应用名称、packageId 或 UI 模板无效。")
+  if (input.starter === "task-board" && input.framework !== "web") throw new SubappPackageError("任务清单起点当前只支持 web；React 或 Vue 请使用基础模板。")
+  // Load the bundled example before reserving the destination so a missing resource does not leave an empty project.
+  const taskBoard = input.starter === "task-board" ? await loadTaskBoard(taskBoardRoot, input) : undefined
   const workspace = await realpath(workspaceRoot)
   const root = path.join(workspace, "subapps")
   await mkdir(root, { recursive: true })
@@ -19,7 +23,7 @@ export const createSubappTemplate = async (workspaceRoot: string, input: { packa
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new SubappPackageError("Subapp 源码目录已存在，不能覆盖。")
     throw error
   }
-  const manifest = {
+  const manifest = taskBoard?.manifest ?? {
     formatVersion: 2, apiVersion: 1, packageId: input.packageId, packageVersion: "1.0.0", name: input.name.trim(), description: "使用 Subapp Service 的应用。",
     ui: { entry: "ui/index.html" },
     service: { entry: "service/index.js", methods: [{ name: "greet", allowedCallers: ["ui"], requiredCapabilities: [], inputSchema: { type: "object", properties: { name: { type: "string", maxLength: 80 } }, required: ["name"], additionalProperties: false }, outputSchema: { type: "object", properties: { message: { type: "string", maxLength: 100 } }, required: ["message"], additionalProperties: false } }] },
@@ -29,11 +33,30 @@ export const createSubappTemplate = async (workspaceRoot: string, input: { packa
   await mkdir(path.join(source, "service"))
   if (input.framework !== "web") await mkdir(path.join(source, "ui", "src"))
   await writeFile(path.join(source, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx" })
-  await writeFile(path.join(source, "service", "index.ts"), service, { flag: "wx" })
-  await writeFile(path.join(source, "ui", "style.css"), style, { flag: "wx" })
-  await writeFile(path.join(source, "ui", "index.html"), input.framework === "web" ? webHtml : frameworkHtml, { flag: "wx" })
+  await writeFile(path.join(source, "service", "index.ts"), taskBoard?.service ?? service, { flag: "wx" })
+  if (taskBoard === undefined) await writeFile(path.join(source, "ui", "style.css"), style, { flag: "wx" })
+  await writeFile(path.join(source, "ui", "index.html"), taskBoard?.html ?? (input.framework === "web" ? webHtml : frameworkHtml), { flag: "wx" })
   if (input.framework !== "web") await writeFile(path.join(source, "ui", "src", input.framework === "react" ? "main.tsx" : "main.ts"), input.framework === "react" ? reactSource : vueSource, { flag: "wx" })
   return path.join("subapps", input.packageId).split(path.sep).join("/")
+}
+
+const loadTaskBoard = async (root: string | undefined, input: { packageId: string; name: string }) => {
+  if (root === undefined) throw new SubappPackageError("缺少任务清单模板，请重新构建桌面应用。")
+  try {
+    const [manifestText, html, serviceSource] = await Promise.all([
+      readFile(path.join(root, "manifest.json"), "utf8"),
+      readFile(path.join(root, "ui/index.html"), "utf8"),
+      readFile(path.join(root, "service/index.ts"), "utf8"),
+    ])
+    const manifest = validateSubappPackageManifest(JSON.parse(manifestText) as unknown)
+    const generatedManifest = { ...manifest, packageId: input.packageId, packageVersion: "1.0.0", name: input.name.trim() }
+    validateSubappPackageManifest(generatedManifest)
+    if (!html.includes("<title>任务清单</title>") || !html.includes("<h1>任务清单</h1>")) throw new Error("任务清单模板缺少名称位置。")
+    const escapedName = input.name.trim().replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]!)
+    return { manifest: generatedManifest, html: html.replace("<title>任务清单</title>", () => `<title>${escapedName}</title>`).replace("<h1>任务清单</h1>", () => `<h1>${escapedName}</h1>`), service: serviceSource }
+  } catch {
+    throw new SubappPackageError("无法读取任务清单模板，请重新构建桌面应用。")
+  }
 }
 
 const service = `window.piSubapp.service.handle("greet", ({ name }: { name: string }) => ({ message: name.trim() ? "你好，" + name.trim() : "你好！" }))\n`
