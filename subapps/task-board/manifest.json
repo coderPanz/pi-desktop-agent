@@ -2,7 +2,7 @@
   "formatVersion": 3,
   "apiVersion": 1,
   "packageId": "task-board",
-  "packageVersion": "1.9.0",
+  "packageVersion": "1.10.0",
   "name": "任务清单",
   "description": "使用 Service 和托管数据管理任务、标签及后台统计。",
   "ui": {
@@ -50,6 +50,9 @@
               "type": "string"
             },
             "title": {
+              "type": "string"
+            },
+            "jobId": {
               "type": "string"
             }
           },
@@ -165,7 +168,8 @@
           "ui"
         ],
         "requiredCapabilities": [
-          "storage.records"
+          "storage.records",
+          "jobs.manage"
         ],
         "inputSchema": {
           "type": "object",
@@ -221,6 +225,9 @@
           "properties": {
             "ok": {
               "type": "boolean"
+            },
+            "jobId": {
+              "type": "string"
             }
           },
           "required": [
@@ -235,7 +242,8 @@
           "ui"
         ],
         "requiredCapabilities": [
-          "storage.records"
+          "storage.records",
+          "jobs.manage"
         ],
         "inputSchema": {
           "type": "object",
@@ -275,6 +283,9 @@
           "properties": {
             "ok": {
               "type": "boolean"
+            },
+            "jobId": {
+              "type": "string"
             }
           },
           "required": [

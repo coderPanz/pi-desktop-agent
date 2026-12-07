@@ -183,7 +183,7 @@ Service 获得 `ai.run` 授权后可以调用独立 AI 会话；非 `analysis` p
 
 隐藏子应用界面不会取消正在执行的调用；界面刷新或渲染进程崩溃会取消旧页面的调用。崩溃后重新打开时，宿主会尝试单独恢复界面，成功时不影响后台 Service 和任务；恢复失败可能重建 Runtime 并中断在途工作。停用、撤权和卸载会等待正在进行的界面恢复结束。取消不会撤回已经发生的副作用。
 
-任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 使用 records 事务同时保存任务与标签关系并读取刚写入的任务；支持事务事件的宿主还会在同一事务中登记统计任务，旧宿主仅保存数据。编辑和删除使用条件批量写入同步维护关系，并拒绝覆盖已改变的任务。筛选按标签精确匹配，结果按记录键分页。示例的 v3 模型还要求标签记录引用存在的任务键。
+任务清单示例支持为任务添加最多 5 个标签，并按标签筛选、每页显示 10 条。Service 原子维护任务与标签关系；支持事务事件的宿主在新增、编辑和删除时同时登记统计任务，条件冲突不会产生事件，旧宿主仅保存数据。编辑和删除需要 `storage.records` 和 `jobs.manage` 授权；事件队列满时变更也会失败。界面会跟踪最新统计任务，包括尚未投递的短暂等待，并可手动刷新状态；超过两分钟仍未找到任务时停止自动等待。筛选按标签精确匹配，结果按记录键分页。示例的 v3 模型还要求标签记录引用存在的任务键；本轮新增行为尚未验收。
 
 示例使用 `formatVersion: 3`：界面可以读取获授权的存储，但 KV、records 和 Blob 写入或删除只能由 Service 发起；后台任务和 Service 方法仍按各自授权执行。v3 在 v2 的写入边界上增加模型和事件声明；旧 Host 会拒绝不认识的格式。旧的 `formatVersion: 1` 保留界面写入行为，从 v2 或 v3 升级为 v1 必须重新确认。
 
@@ -211,7 +211,7 @@ v3 应用可在 `jobEvents` 中声明事件名和 `inputSchema`。获 `jobs.mana
 
 获授权的应用可通过 `supports("storage.kv.delete")` 检查并使用 `piSubapp.storage.delete(key)` 删除本安装实例的 KV 数据；删除已有键返回 `true`，键不存在返回 `false`，删除后释放相应的逻辑配额。v2 应用只有 Service 可删除，v1 应用的 UI 保留写入权限。删除不保证从数据库文件或备份中物理擦除。
 
-每个安装实例最多并发 64 个 SDK 请求，其中 Network Broker 最多并发 8 个；超限请求会立即失败。UI、Service 和后台任务共享持久化的 installation 账本，每个 UTC 日限制网络响应内容 20 MiB、Blob 写入 50 MiB、AI 报告用量 200,000 tokens；Job 另有单次任务或周期的持久用量限制，同一周期的重试和重启恢复累计用量。网络响应按接收块记账，超限会停止读取，但已经接收的数据和外部副作用无法撤回；Blob 写入前计入请求量，失败也不退款。AI 可能在运行结束后才得知实际用量，失败或取消的消耗可能无法统计。账本保存在 `subapps/resource-usage.sqlite`，卸载时删除该实例的记录；installation 配额跨 UTC 日重置，系统时钟回拨时沿用已记录日期。账本不是物理磁盘、带宽或 AI 费用硬配额，账本故障或突然断电时已发生的外部消耗可能未计入；工坊审计中可查看当日用量和部分配额拒绝原因。
+每个安装实例最多并发 64 个 SDK 请求，其中 Network Broker 最多并发 8 个；超限请求会立即失败。UI、Service 和后台任务共享持久化的 installation 账本，每个 UTC 日限制网络响应内容 20 MiB、Blob 写入 50 MiB、AI 报告用量 200,000 tokens；Job 另有单次任务或周期的持久用量限制，同一周期的重试和重启恢复累计用量。宿主启动时清理已结束任务及旧周期残留的任务用量，保留待执行任务当前周期的累计用量；此恢复清理尚未行为验证。网络响应按接收块记账，超限会停止读取，但已经接收的数据和外部副作用无法撤回；Blob 写入前计入请求量，失败也不退款。AI 可能在运行结束后才得知实际用量，失败或取消的消耗可能无法统计。账本保存在 `subapps/resource-usage.sqlite`，卸载时删除该实例的记录；installation 配额跨 UTC 日重置，系统时钟回拨时沿用已记录日期。账本不是物理磁盘、带宽或 AI 费用硬配额，账本故障或突然断电时已发生的外部消耗可能未计入；工坊审计中可查看当日用量和部分配额拒绝原因。
 
 托管 records 默认每个安装实例最多 1,000 条、JSON 值合计 10 MiB，超限写入会被拒绝；该限制不包括键名和数据库文件开销。已有数据超过新限制时仍可读取，仅允许逐步缩小记录的写入。
 
@@ -240,7 +240,36 @@ const result = await window.piSubapp.storage.transaction([
 if (!result.ok) throw new Error("任务编号已存在。")
 ```
 
-`supports("storage.transactionAndEmit")` 表示 Service 可使用 `piSubapp.storage.transactionAndEmit(actions, event, conditions)` 同时提交 KV、records 和一个声明式事件；除以上存储授权外，还需 `jobs.manage`。事件队列、去重和投递语义与 records 事务事件相同。混合事务不包含 Blob、应用回调或外部副作用；本轮新增能力尚未进行行为和恢复验证。
+`supports("storage.transactionAndEmit")` 表示 Service 可使用 `piSubapp.storage.transactionAndEmit(actions, event, conditions)` 同时提交 KV、records 和一个声明式事件；除以上存储授权外，还需 `jobs.manage`。事件队列、去重和投递语义与 records 事务事件相同。上述声明式事务不包含 Blob、应用回调或外部副作用；本轮新增能力尚未进行行为和恢复验证。
+
+`supports("storage.transaction.callback")` 表示 Service 可调用 `piSubapp.storage.runTransaction(async tx => ...)`，按业务读取结果决定写入。`tx.kv` 提供 `get`、`set`、`delete`，`tx.records` 提供 `get`、`put`、`delete`；读取须等待，写入先暂存，后续读取可看到已暂存的值。回调正常结束后，Host 检查 installation 的 KV 和 records 版本，并在同一 SQLite 事务中提交写入。期间其他写入即使恢复原值也会造成冲突，其他 scope 的写入也可能造成冲突。成功返回 `{ ok: true, value }`；冲突返回 `{ ok: false, reason: "conflict" }`，不自动重试。回调抛错或结束时还有未完成的读取，则不提交。
+
+```js
+const result = await window.piSubapp.storage.runTransaction(async tx => {
+  const record = await tx.records.get("tasks", taskId)
+  if (!record) throw new Error("任务不存在。")
+  tx.records.put("tasks", taskId, { ...record.value, done: true })
+  tx.kv.set("last_done", taskId)
+  return taskId
+})
+if (!result.ok) throw new Error("数据已变化，请重新操作。")
+```
+
+`supports("storage.transaction.callback.query")` 表示回调内还可调用 `await tx.records.query(collection, options)`，支持与普通 records 查询相同的过滤和分页，并能看到调用前暂存的写入。Host 在短事务内重放这些写入并查询，随后回滚预览；期间检测到版本冲突时事务返回 conflict。查询结果上限为 1 MiB，暂存写入和查询参数合计限 64 KiB；每次查询都会重放此前写入并检查配额，可能比按键读取更昂贵。
+
+`supports("storage.transaction.callback.emit")` 表示 Service 可调用 `runTransactionAndEmit`，从回调返回已声明的事件，将暂存的 KV、records 写入和事件原子提交。成功只返回 `{ ok: true, jobId }`，冲突返回 `{ ok: false, reason: "conflict" }`；回调须返回 `{ name, eventId, data }`。例如：
+
+```js
+const result = await window.piSubapp.storage.runTransactionAndEmit(async tx => {
+  const record = await tx.records.get("tasks", taskId)
+  if (!record) throw new Error("任务不存在。")
+  tx.records.put("tasks", taskId, { ...record.value, done: true })
+  return { name: "task_updated", eventId: requestId, data: { taskId } }
+})
+if (!result.ok) throw new Error("数据已变化，请重新操作。")
+```
+
+回调事务需要 `storage.kv` 和 `storage.records` 授权；登记事件还需 `jobs.manage` 和兼容的 `jobEvents` 声明，由 UI 调用的 Service 方法须声明这些权限。事件和暂存写入必须一起通过 64 KiB 请求限制，事件的队列、去重和投递语义与 `transactionAndEmit` 相同；相同事件 ID 只有在暂存写入及事件完全相同时才能返回原 `jobId`，已提交事件的重复请求先检查去重，再检查存储版本。业务应使用稳定的请求 ID，且不能假定重复运行的回调会生成相同写入。回调最多 100 次读取或写入；除短暂的查询预览外，回调执行期间不持有数据库锁，模型在提交时检查。事务不包含 Blob 或回调中的外部副作用；不要在回调内执行不可撤销的操作。冲突、权限、事件投递、恢复和 Electron 回调行为尚未在本轮验证。
 
 Service 方法目前支持有限的 JSON Schema 子集：对象、数组、字符串、数字、整数、布尔值、null、基础范围与标量枚举；引用、正则和组合 Schema 尚不支持。同一安装实例一次只执行一个 UI–Service 调用，单次输入和输出分别不超过 64 KiB。
 
