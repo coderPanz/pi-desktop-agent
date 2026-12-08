@@ -1,5 +1,5 @@
 {
-  "name": "pi-agent-desktop",
+  "name": "pi-work",
   "version": "0.1.0",
   "private": true,
   "description": "本机 Agent 工作台：对话、工具执行、知识沉淀、界面状态全部落在可恢复的本地存储里",
