@@ -28,17 +28,37 @@ const GATEWAY_HEADERS: Record<string, string> = {
   "x-app": "cli",
 }
 
+const TOKENPLAN_HEADERS = {
+  "user-agent": "claude-cli/2.1.75",
+  "x-app": "cli",
+  "anthropic-beta": "claude-code-20250219",
+}
+
 /** 网关配置 */
 export type GatewayConfig = {
   readonly modelId: string
   readonly baseUrl: string
+  readonly catalog?: "tokenplan"
 }
 
 export type GatewayModel = Model<"anthropic-messages">
 
-const MODEL_NAMES: Record<string, string> = { // Record ts 内置用于分别定义对象键与值的类型
-  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
-}
+// 与用户的 TokenPlan 扩展保持一致；仅在显式启用该目录时应用于网关。
+const TOKENPLAN_MODELS: ReadonlyArray<{
+  readonly id: string
+  readonly name: string
+  readonly maxTokens: number
+  readonly adaptive?: boolean
+}> = [
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", maxTokens: 128_000 },
+  { id: "MiniMax-M4", name: "MiniMax-M4", maxTokens: 262_000 },
+  { id: "gpt-5.6-luna", name: "Haiku", maxTokens: 128_000, adaptive: true },
+  { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", maxTokens: 128_000, adaptive: true },
+  { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", maxTokens: 128_000, adaptive: true },
+  { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", maxTokens: 128_000, adaptive: true },
+  { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", maxTokens: 128_000, adaptive: true },
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", maxTokens: 943_000 },
+]
 
 /** 从环境变量读网关配置 */
 export function gatewayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -48,14 +68,16 @@ export function gatewayConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Gate
   return {
     modelId,
     baseUrl: env.ANTHROPIC_BASE_URL?.trim() || DEFAULT_BASE_URL,
+    ...(env.PI_MODEL_CATALOG?.trim() === "tokenplan" ? { catalog: "tokenplan" as const } : {}),
   }
 }
 
 /** 建一个网关模型描述。改字段等于改成本/上限，谨慎。 */
 export function createGatewayModel(config: GatewayConfig): GatewayModel {
+  const entry = config.catalog === "tokenplan" ? TOKENPLAN_MODELS.find(model => model.id === config.modelId) : undefined
   return {
     id: config.modelId,
-    name: MODEL_NAMES[config.modelId] ?? config.modelId,
+    name: entry?.name ?? (config.modelId === "deepseek-v4.1-flash" ? "DeepSeek V4.1 Flash" : config.modelId),
     api: "anthropic-messages",
     provider: PROVIDER_ID,
     baseUrl: config.baseUrl,
@@ -63,10 +85,21 @@ export function createGatewayModel(config: GatewayConfig): GatewayModel {
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: true,
-    contextWindow: 128_000,
-    maxTokens: 32_000,
-    headers: GATEWAY_HEADERS,
+    contextWindow: entry === undefined ? 128_000 : 1_000_000,
+    maxTokens: entry?.maxTokens ?? 32_000,
+    headers: config.catalog === "tokenplan" ? TOKENPLAN_HEADERS : GATEWAY_HEADERS,
+    ...(entry?.adaptive === true ? { compat: { forceAdaptiveThinking: true } } : {}),
+    ...(entry?.id === "deepseek-v4.1-flash" ? {
+      thinkingLevelMap: { minimal: null, low: null, medium: "medium", high: null, xhigh: null, max: null },
+    } : {}),
   }
+}
+
+export function createGatewayModels(config: GatewayConfig): GatewayModel[] {
+  const ids = config.catalog === "tokenplan"
+    ? [config.modelId, ...TOKENPLAN_MODELS.map(model => model.id)]
+    : [config.modelId]
+  return [...new Set(ids)].map(modelId => createGatewayModel({ ...config, modelId }))
 }
 
 /**
@@ -82,7 +115,7 @@ export function createModelRegistry(config: GatewayConfig = gatewayConfigFromEnv
       name: "Coding Gateway",
       baseUrl: config.baseUrl,
       auth: { apiKey: envApiKeyAuth("Gateway API key", ["ANTHROPIC_API_KEY"]) },
-      models: [createGatewayModel(config)],
+      models: createGatewayModels(config),
       api: anthropicMessagesApi(),
     }),
   )

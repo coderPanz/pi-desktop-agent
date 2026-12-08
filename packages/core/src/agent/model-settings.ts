@@ -18,7 +18,7 @@ import {
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy"
 
 import { ConfigError } from "../errors.ts"
-import { createGatewayModel, DEFAULT_BASE_URL, PROVIDER_ID } from "./models.ts"
+import { createGatewayModels, DEFAULT_BASE_URL, PROVIDER_ID } from "./models.ts"
 
 /** 配置来源：env 用于开发与 CI，settings 是用户在应用内保存的。 */
 export type ModelConfigSource = "env" | "settings"
@@ -75,7 +75,7 @@ function gatewayAuth(secret: SecretStore, env: NodeJS.ProcessEnv): ApiKeyAuth {
   }
 }
 
-function buildRegistry(snapshot: ModelSettingsSnapshot | undefined, auth: ApiKeyAuth): MutableModels {
+function buildRegistry(snapshot: ModelSettingsSnapshot | undefined, auth: ApiKeyAuth, env: NodeJS.ProcessEnv): MutableModels {
   const models = createModels()
   if (snapshot === undefined) return models
   models.setProvider(
@@ -84,7 +84,7 @@ function buildRegistry(snapshot: ModelSettingsSnapshot | undefined, auth: ApiKey
       name: "Coding Gateway",
       baseUrl: snapshot.baseUrl,
       auth: { apiKey: auth },
-      models: [createGatewayModel({ modelId: snapshot.modelId, baseUrl: snapshot.baseUrl })],
+      models: createGatewayModels({ modelId: snapshot.modelId, baseUrl: snapshot.baseUrl, ...(env["PI_MODEL_CATALOG"]?.trim() === "tokenplan" ? { catalog: "tokenplan" } : {}) }),
       api: anthropicMessagesApi(),
     }),
   )
@@ -119,7 +119,7 @@ export class ModelSettings {
   async warm(context: Context): Promise<ModelSettingsSnapshot | undefined> {
     this.#warming ??= (async () => {
       this.#snapshot = await this.#resolve(context)
-      this.#models = buildRegistry(this.#snapshot, gatewayAuth(this.#secret, this.#env))
+      this.#models = buildRegistry(this.#snapshot, gatewayAuth(this.#secret, this.#env), this.#env)
     })()
     try {
       await this.#warming
@@ -155,7 +155,7 @@ export class ModelSettings {
   async clearKey(context: Context): Promise<void> {
     await this.#secret.clear()
     this.#snapshot = await this.#resolve(context)
-    this.#models = buildRegistry(this.#snapshot, gatewayAuth(this.#secret, this.#env))
+    this.#models = buildRegistry(this.#snapshot, gatewayAuth(this.#secret, this.#env), this.#env)
     this.#warming = Promise.resolve()
   }
 
