@@ -70,7 +70,7 @@ export const createInstalledSubappExtensionProxy = (input: {
   rpc: SubappToolRpc
 }): Extension<ToolRegistration> | undefined => {
   const granted = new Set(input.grant.capabilities)
-  const tools = input.extension.tools.filter(tool => tool.requiredCapabilities.every(capability => granted.has(capability)))
+  const tools = input.extension.tools.filter(tool => tool.requiredCapabilities.every(capability => capability === "network.fetch" || capability === "network.directFetch" || granted.has(capability)))
   if (tools.length === 0) return undefined
   return createSubappExtensionProxy({
     packageId: input.packageId,

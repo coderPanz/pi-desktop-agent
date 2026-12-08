@@ -108,7 +108,7 @@ Service 的模块和依赖必须包含在源码目录内；构建时只加载源
 
 ## 独立 AI 会话
 
-Service 可在获得 `ai.run` 授权后调用 `piSubapp.ai.run`。非 `analysis` profile 在 `workspace.read` 授权范围内可使用 `read_workspace`；`coding-networked` 和 `automation` 在 `network.fetch` 的 host 和 GET 授权范围内可使用 `fetch_network`。UI–Service 调用的方法还须在 `requiredCapabilities` 声明相关能力。工具响应最多 64 KiB，读取的文件及网络内容是不可信数据且会进入独立会话和模型上下文；历史不会随撤权自动删除。网络代理不跟随重定向。
+Service 可在获得 `ai.run` 授权后调用 `piSubapp.ai.run`。非 `analysis` profile 在 `workspace.read` 授权范围内可使用 `read_workspace`；`coding-networked` 和 `automation` 默认可使用 GET `fetch_network`，不需要网络授权。UI–Service 调用的方法仍须声明其他受控能力。工具响应最多 64 KiB，读取的文件及网络内容是不可信数据且会进入独立会话和模型上下文；历史不会随撤权自动删除。网络代理会跟随重定向。
 
 仅在 macOS，`coding-workspace`、`coding-git`、`coding-networked` 和 `automation` 在获得 `workspace.write` 后可请求 `create_workspace_file`：scope 须包含当前 `workspace:<id>`，可另列工作区相对目录收窄范围；目标父目录须已存在，每次须用户确认，只能创建最多 4 KiB 的新文本文件。中断或失败可能留下空文件或不完整文件。
 
@@ -118,7 +118,7 @@ Service 可在获得 `ai.run` 授权后调用 `piSubapp.ai.run`。非 `analysis`
 
 上述 profile 同时获得 `command.run` 和 `workspace.read` 时，可请求 `run_readonly_command`，只允许 `cat`、`grep`、`head`、`tail`、`wc`、`cut`、`sort`、`uniq`、`diff`。`command.run` scope 须包含当前 `workspace:<id>` 和对应的 `command:<程序名>`；工作区可读取范围由 `workspace.read` scope 决定。参数直接传递，不经过 shell；最多 32 项、每项 1024 字节、合计 8192 字节，不接受控制字符。退出码及标准输出、标准错误会返回，合计输出最多 64 KiB。沙箱允许读取运行所需系统目录，禁止网络、文件写入及创建子进程；不承诺 CPU 或内存硬限制。每次均需确认，确认框能否完整展示长参数尚未验证；确认及执行受总时限约束，授权或 scope 变化、取消、程序或沙箱不可用时拒绝或终止。读取范围的路径状态在校验后仍可能被同一系统用户并发改变。上述新增代理、沙箱及确认行为尚未验证。
 
-SDK 的 `network.fetch` 除 GET、HEAD 外的请求需在已有 host/method 授权基础上由用户逐次确认，后台任务同样需要确认；窗口展示请求方法和地址（可能含敏感参数），确认审计不记录地址。确认限时 20 秒，取消、超时、宿主停止、撤权、审计写入失败或无法显示确认框都会拒绝请求。GET 不一定没有副作用，业务仍须自行限制。该机制不覆盖所有外部副作用，尚未行为验证。
+运行时默认可联网，无需声明或授权网络域名、方法，也无需逐次确认。UI 和 Service 可使用浏览器 `fetch`、WebSocket，受目标服务器 CORS 与应用自身 CSP 约束。SDK 的 `network.fetch(url, method)` 支持重定向，仅接受地址和方法，不支持请求体或自定义请求头，并保留并发、超时和响应大小限制。外部 iframe 和顶层外部 UI 仍需 `external.embed` 授权。
 
 需要结构化结果时，先检查 `piSubapp.supports("ai.run.outputSchema")`，然后在第四个参数提供 `{ outputSchema }`，并在 prompt 中要求模型只输出符合 Schema 的 JSON。Host 验证 Schema、JSON 大小和内容，成功后 `output` 为 JSON 字符串；不带此选项的旧调用保持原有返回格式。Schema 支持与 Service 方法相同的有限 JSON Schema 子集。无论校验是否成功，已产生的模型用量仍会计入；业务规则和外部副作用仍由 Service 负责。新 AI 代理和输出校验尚未进行行为验证。
 
@@ -152,7 +152,7 @@ diagnose_subapp({
 })
 ```
 
-可提供 `jobInput`，由独立临时的 `SubappJobScheduler` 排队并执行一次应用的 `jobs.handle`；后续 Service 用例可以读取它在临时存储中的结果。启用临时存储且 manifest 声明 `jobs.manage` 时，Service 可在诊断中登记声明式事务事件；每个用例后等待临时事件投递和 Job 执行，结果中的 `eventJobs` 报告状态及数量。临时调度器合计最多保留四个应用任务，等待限时三秒，超时后还需等待任务终止和清理。结果中的 `mode: "temporary-scheduler"` 表示使用临时调度器，而不是生产任务队列；不覆盖重试、周期和重启恢复。可选 `networkFixtures` 提供最多四个精确匹配 URL 和方法的模拟响应；地址和方法须在 manifest 的 `network.fetch` scope 声明，模拟请求最多 32 次，其他网络请求均被拒绝。响应必须由调用者提供，诊断不会发送真实网络请求。
+可提供 `jobInput`，由独立临时的 `SubappJobScheduler` 排队并执行一次应用的 `jobs.handle`；后续 Service 用例可以读取它在临时存储中的结果。启用临时存储且 manifest 声明 `jobs.manage` 时，Service 可在诊断中登记声明式事务事件；每个用例后等待临时事件投递和 Job 执行，结果中的 `eventJobs` 报告状态及数量。临时调度器合计最多保留四个应用任务，等待限时三秒，超时后还需等待任务终止和清理。结果中的 `mode: "temporary-scheduler"` 表示使用临时调度器，而不是生产任务队列；不覆盖重试、周期和重启恢复。可选 `networkFixtures` 提供最多四个精确匹配 URL 和方法的模拟响应；无需声明网络 scope，模拟请求最多 32 次，其他网络请求均被拒绝。响应必须由调用者提供，诊断不会发送真实网络请求。
 
 可选 `aiFixtures` 为最多四个 AI 请求提供模拟输出，每项包含 `sessionName`、`profile`、`prompt` 和 `output`，前面三项须与 Service 调用精确匹配，manifest 和调用方法都须声明 `ai.run`。模拟请求最多 32 次，未匹配的请求被拒绝；若调用提供 `outputSchema`，仍使用 SDK 的 JSON 和 Schema 校验。`aiMode` 和 `aiFixtureRequests` 报告模式及成功匹配次数；`aiFixturesUsed` 和 `networkFixturesUsed` 分别统计使用过的不同模拟响应，任一提供的响应未被使用时标记诊断不完整。这里不会调用模型、创建真实 AI 会话或执行 AI 工具，因此不能验证模型、工具、配额和真实授权行为；模拟内容由调用者提供，尚未行为验证。其他平台能力仍被拒绝。
 
@@ -167,6 +167,10 @@ diagnose_subapp({
 ```
 
 需要先准备临时数据时，可用 `setupCases` 指定 Job 前执行的 Service 方法，再由 `cases` 检查 Job 后的结果；两组与 Job 按顺序共享同一次诊断的临时存储。任一准备用例失败或跳过时，剩余准备、Job 和后续用例会跳过；指定的 Job 未完成时也会跳过后续用例，避免把不完整准备当作成功。两组 Service 用例合计最多四个，每次调用限时三秒。可用 `expected` 精确比较 JSON 输出，或使用 `expectedSubset` 只比较对象中指定的字段；数组仍须长度与顺序完全一致，原始值须相等，两种预期不能同时使用。这可检查包含随机 ID 的结果；部分匹配并不验证被省略的字段。需要当前模式未提供的 capability 的方法标记为跳过并列出缺少的能力，常见失败码附带修复提示。
+
+编写断言前应先核对方法的实际返回结构。返回值包含当前时间或随机 ID 等动态字段时，使用 `expectedSubset` 检查稳定字段，不要将动态字段设为空字符串或其他占位值。例如，`{ projects: [], generatedAt: 当前时间 }` 可用 `expectedSubset: { projects: [] }` 检查。失败时诊断文本会列出用例、错误码和首个不一致字段的位置，不展示 Service 返回值；下游被跳过的步骤不代表它们已经通过。根据具体原因修改断言或实现后再重试，避免重复消耗失败次数。
+
+同一个 SubApp 同时只能执行一个 UI Service 调用；并发请求会得到 `busy`。页面应按顺序等待调用完成，避免同一次交互同时触发点击回调和副作用重复刷新。页面诊断会给出失败方法及错误码，不包含调用参数或返回数据。
 
 用例可用 `saveAs` 命名成功结果，再用后续用例的 `bindings` 引用它：每项包含 `from`、`sourcePath` 和 `targetPath`，路径是字符串键和数字下标数组，空数组表示整个值。目标路径必须已存在；最多八项绑定、每条路径最多 16 段，禁止 `__proto__`、`prototype` 和 `constructor`。结果仅在临时内存中保存，不返回内容；失败或跳过的结果不可引用，绑定后的输入仍须符合 JSON 大小限制和方法 Schema。`jobBindings` 使用相同格式，但只能引用 `setupCases` 的结果；绑定失败会报告 `invalid_binding` 并跳过依赖 Job 的后续用例。
 

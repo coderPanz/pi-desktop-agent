@@ -105,9 +105,9 @@ export function SubappWorkshop(props: {
                     </div>
                     <button className="mt-2 text-[11px] text-secondary hover:text-danger disabled:opacity-50" disabled={props.clearingJobsId !== undefined} onClick={() => props.onClearCompletedJobs(installation.installationId)}>{props.clearingJobsId === installation.installationId ? "正在清理…" : "清理已结束的应用任务"}</button>
                     {installation.recovery === undefined ? null : <p className="mt-2 text-[11px] leading-5 text-danger">{installation.recovery.message}</p>}
-                    {installation.grant.capabilities.length === 0 ? null : (
+                    {installation.grant.capabilities.every(capability => capability === "network.fetch" || capability === "network.directFetch") ? null : (
                       <div className="mt-2 flex flex-wrap gap-1">
-                        {installation.grant.capabilities.map((capability) => (
+                        {installation.grant.capabilities.filter(capability => capability !== "network.fetch" && capability !== "network.directFetch").map((capability) => (
                           <button
                             key={capability}
                             className="rounded bg-toolbar px-1.5 py-0.5 text-[10px] text-secondary hover:text-primary"

@@ -63,6 +63,20 @@ const run = async (): Promise<void> => {
       workspaceRoot: workspace,
       registry,
     })
+    const diagnosticSource = path.join(workspace, "subapps", "diagnostic-busy")
+    await mkdir(path.join(diagnosticSource, "ui"), { recursive: true })
+    await mkdir(path.join(diagnosticSource, "service"), { recursive: true })
+    await writeFile(path.join(diagnosticSource, "manifest.json"), JSON.stringify({
+      formatVersion: 2, apiVersion: 1, packageId: "diagnostic-busy", packageVersion: "1.0.0", name: "Diagnostic busy", description: "诊断并发调用。",
+      ui: { entry: "ui/index.html" }, service: { entry: "service/index.js", methods: [{ name: "get_dashboard", allowedCallers: ["ui"], requiredCapabilities: [], inputSchema: { type: "object", properties: {}, additionalProperties: false }, outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false } }] }, capabilities: [],
+    }))
+    await writeFile(path.join(diagnosticSource, "ui/index.html"), `<!doctype html><button id="run">开始</button><p id="status"></p><script>document.querySelector('#run').onclick = async () => { await Promise.allSettled([window.piSubapp.service.call('get_dashboard', {}), window.piSubapp.service.call('get_dashboard', {})]); document.querySelector('#status').textContent = '完成' }</script>`)
+    await writeFile(path.join(diagnosticSource, "service/index.ts"), `window.piSubapp.service.handle('get_dashboard', async () => { await new Promise(resolve => setTimeout(resolve, 200)); return { ok: true } })`)
+    const diagnostic = await platform.diagnoseSubapp({ source: diagnosticSource, cases: [], uiSteps: [{ action: "click", selector: "#run" }, { action: "textIncludes", selector: "#status", value: "完成" }] })
+    assert.equal(diagnostic.runtime.uiServiceCalls, 2)
+    assert.equal(diagnostic.runtime.uiServiceErrors, 1)
+    assert.deepEqual(diagnostic.runtime.uiServiceFailures, [{ method: "get_dashboard", code: "busy" }])
+    assert.deepEqual(diagnostic.runtime.uiSteps.map(step => step.status), ["passed", "passed"])
     const candidate = await platform.buildInstallCandidate({ manifest: manifest(workspaceId), source, trustedSenderId: host.webContents.id })
     const installation = await platform.confirmInstall({ candidateId: candidate.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
     assert.equal(installation.state, "ready")
@@ -119,7 +133,7 @@ const run = async (): Promise<void> => {
     const second = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.1" }, source, trustedSenderId: host.webContents.id })
     const secondInstallation = await platform.confirmInstall({ candidateId: second.candidateId, trustedSenderId: host.webContents.id, grantedCapabilities: ["storage.kv", "storage.records", "storage.blobs", "workspace.read", "network.fetch"] })
     const migration = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.2", storageSchemaVersion: 1 }, source, trustedSenderId: host.webContents.id })
-    await assert.rejects(async () => await platform!.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: migration.candidateId, trustedSenderId: host!.webContents.id }), /数据迁移/)
+    await assert.rejects(async () => await platform!.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: migration.candidateId, trustedSenderId: host!.webContents.id }), /缺少从 schema 0 到 1 的迁移/)
     const upgrade = await platform.buildInstallCandidate({ manifest: { ...manifest(workspaceId), packageVersion: "1.0.3" }, source, trustedSenderId: host.webContents.id })
     const upgraded = await platform.upgradeFromCandidate({ installationId: secondInstallation.installationId, candidateId: upgrade.candidateId, trustedSenderId: host.webContents.id })
     assert.equal(upgraded.packageVersion, "1.0.3")

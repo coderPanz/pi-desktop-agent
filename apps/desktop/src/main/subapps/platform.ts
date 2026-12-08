@@ -205,27 +205,7 @@ export class SubappPlatform {
         const installation = await installations.get(installationId)
         return !self.#restoring && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && runtimes.status(installationId)?.service === "ready" && installation.grant.capabilities.includes("jobs.manage") && installation.grant.capabilities.includes("storage.records")
       },
-    }, (jobId, occurrenceId) => jobResources.beginJobRequest(jobId, occurrenceId), async request => {
-      const stillValid = (): boolean => !request.signal.aborted && !input.host.isDestroyed() && !self.#closing && !self.#installationOperations.has(request.installation.installationId)
-      const authorized = async (): Promise<boolean> => {
-        if (!stillValid()) return false
-        const current = await installations.get(request.installation.installationId)
-        const scope = current?.grant.scopedCapabilities.find(capability => capability.name === "network.fetch")
-        return stillValid() && current?.state === "ready" && current.packageHash === request.installation.packageHash
-          && current.grant.capabilities.includes("network.fetch") && scope !== undefined
-          && scope.scopes.includes(`host:${request.url.hostname.toLowerCase()}`) && scope.scopes.includes(`method:${request.method}`)
-      }
-      if (!await authorized()) return undefined
-      const displayUrl = new URL(request.url.href)
-      displayUrl.hash = ""
-      const result = await dialog.showMessageBox(input.host, {
-        type: "warning", title: "确认应用网络操作",
-        message: `${request.installation.packageId} 请求执行 ${request.method} 操作`,
-        detail: `来源：${request.jobId === undefined ? request.source === "ui" ? "应用界面" : "应用服务" : "后台任务"}\n地址：${displayUrl.href}\n地址可能包含敏感参数。此确认仅允许本次请求。`,
-        buttons: ["取消", "允许本次操作"], defaultId: 0, cancelId: 0, noLink: true, signal: request.signal,
-      })
-      return result.response === 1 && await authorized() ? { revalidate: authorized, stillValid } : undefined
-    })
+    }, (jobId, occurrenceId) => jobResources.beginJobRequest(jobId, occurrenceId))
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
     const runtimes: SubappRuntimeManager = new SubappRuntimeManager({
       installations,
@@ -322,6 +302,7 @@ export class SubappPlatform {
         throw new SubappPackageError("升级会允许 UI 直接写入存储，需要用户重新确认。")
       const previousRequests = new Map(currentManifest.capabilities.map(capability => [capability.name, capability]))
       for (const requested of candidate.manifest.capabilities) {
+        if (requested.name === "network.fetch" || requested.name === "network.directFetch") continue
         const previous = previousRequests.get(requested.name)
         if (previous === undefined || (requested.scopes ?? []).some(scope => !(previous.scopes ?? []).includes(scope)))
           throw new SubappPackageError("升级新增或扩大了权限，需要用户重新确认。")
@@ -651,6 +632,7 @@ export class SubappPlatform {
   async #revokeCapabilities(installationId: string, capabilities: readonly SubappCapabilityName[]): Promise<SubappInstallation> {
     const installation = await this.installations.get(installationId)
     if (installation === undefined) throw new SubappPackageError("installation 不存在。")
+    if (capabilities.some(capability => capability === "network.fetch" || capability === "network.directFetch")) throw new SubappPackageError("网络访问默认启用，无法通过撤销旧网络授权关闭。")
     const revoked = new Set(capabilities)
     const grant = {
       ...installation.grant,

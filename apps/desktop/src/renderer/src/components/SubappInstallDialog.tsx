@@ -87,6 +87,8 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 <dd className="m-0 text-primary">{expires}</dd>
                 <dt className="text-tertiary">存储写入</dt>
                 <dd className="m-0 text-primary">{review.manifest.formatVersion !== 1 ? "仅 Service" : "界面和 Service"}</dd>
+                <dt className="text-tertiary">网络访问</dt>
+                <dd className="m-0 text-primary">默认可联网</dd>
                 {review.manifest.externalUi === undefined ? null : (
                   <>
                     <dt className="text-tertiary">打开页面</dt>
@@ -138,7 +140,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                       ))}
                     </div>
                   )}
-                  {target.installation.grant.capabilities.length === 0 ? <p>无</p> : target.installation.grant.capabilities.map(name => (
+                  {target.installation.grant.capabilities.filter(name => name !== "network.fetch" && name !== "network.directFetch").length === 0 ? <p>无</p> : target.installation.grant.capabilities.filter(name => name !== "network.fetch" && name !== "network.directFetch").map(name => (
                     <p key={name} className="break-all font-mono">{name}{(() => {
                       const scopes = target.installation.grant.scopedCapabilities.find(item => item.name === name)?.scopes ?? []
                       return scopes.length === 0 ? "" : `：${scopes.join("、")}`
@@ -152,11 +154,11 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                   <h3 className="text-[13px] font-semibold">请求的能力</h3>
                   <p className="mt-1 text-[11px] leading-5 text-tertiary">只授予应用实际需要的能力；取消勾选会拒绝可选权限。</p>
                 </div>
-                <span className="shrink-0 text-[11px] text-tertiary">{review.manifest.capabilities.length} 项</span>
+                <span className="shrink-0 text-[11px] text-tertiary">{review.manifest.capabilities.filter(capability => capability.name !== "network.fetch" && capability.name !== "network.directFetch").length} 项</span>
               </div>
 
               <div className="mt-3 space-y-2">
-                {review.manifest.capabilities.map(capability => {
+                {review.manifest.capabilities.filter(capability => capability.name !== "network.fetch" && capability.name !== "network.directFetch").map(capability => {
                   const previous = target?.installation.grant.scopedCapabilities.find(item => item.name === capability.name)?.scopes ?? []
                   const added = target !== undefined && (!target.installation.grant.capabilities.includes(capability.name) || (capability.scopes ?? []).some(scope => !previous.includes(scope)))
                   return (

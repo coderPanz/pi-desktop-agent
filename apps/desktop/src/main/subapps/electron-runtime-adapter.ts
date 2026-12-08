@@ -15,12 +15,14 @@ import { isServiceJson, matchesServiceSchema } from "./service-schema.ts"
 import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
 import { StorageDeniedError, StorageQuotaError } from "./storage-broker.ts"
 import { SubappResourceQuotaError } from "./job-resource-governor.ts"
+import { diagnosticMismatch } from "./diagnostic-assertions.ts"
 
 const scheme = "pi-subapp"
 const packageRoots = new Map<string, { directory: string; policy: string }>()
 let protocolInstalled = false
 let schemeRegistered = false
 const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
+const isClipboardPermission = (permission: string): boolean => ["clipboard-read", "clipboard-sanitized-write", "deprecated-sync-clipboard-read"].includes(permission)
 const serviceSenders = new Map<string, WebContents>()
 const serviceRestarters = new Map<number, () => Promise<void>>()
 const uiServiceCancellers = new Map<number, (callId: string) => void>()
@@ -41,6 +43,7 @@ export type SubappRuntimeDiagnosticNetworkFixture = { url: string; method: strin
 export type SubappRuntimeDiagnosticAiFixture = { sessionName: string; profile: string; prompt: string; output: string }
 export type SubappRuntimeDiagnosticUiStep = { action: "fill" | "click" | "exists" | "textIncludes"; selector: string; value?: string }
 export type SubappRuntimeDiagnosticUiResult = { action: SubappRuntimeDiagnosticUiStep["action"]; status: "passed" | "failed" | "skipped"; code?: string }
+export type SubappRuntimeDiagnosticUiServiceFailure = { method?: string; code: string }
 export type SubappRuntimeDiagnosticCaseResult = { method: string; status: "passed" | "failed" | "skipped"; code?: string; hint?: string; missingCapabilities?: SubappCapabilityName[] }
 export type SubappRuntimeDiagnosticResult = {
   startup: "loaded"
@@ -56,6 +59,7 @@ export type SubappRuntimeDiagnosticResult = {
   aiFixturesUsed: number
   uiServiceCalls: number
   uiServiceErrors: number
+  uiServiceFailures: SubappRuntimeDiagnosticUiServiceFailure[]
   uiServiceSettled: boolean
   uiSteps: SubappRuntimeDiagnosticUiResult[]
   job?: { status: "passed" | "failed" | "skipped"; code?: string; progressCount?: number; mode?: "temporary-scheduler" }
@@ -70,15 +74,6 @@ const diagnosticStorageOperations = new Set([
   "storage.records.get", "storage.records.put", "storage.records.list", "storage.records.query", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit",
   "storage.transaction", "storage.transactionAndEmit", "storage.transaction.callback.version", "storage.transaction.callback.commit", "storage.transaction.callback.commitAndEmit", "storage.transaction.callback.query",
 ])
-
-const matchesDiagnosticSubset = (actual: unknown, expected: unknown): boolean => {
-  if (Array.isArray(expected)) return Array.isArray(actual) && actual.length === expected.length && expected.every((item, index) => matchesDiagnosticSubset(actual[index], item))
-  if (typeof expected === "object" && expected !== null) {
-    if (typeof actual !== "object" || actual === null || Array.isArray(actual)) return false
-    return Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && matchesDiagnosticSubset((actual as Record<string, unknown>)[key], value))
-  }
-  return isDeepStrictEqual(actual, expected)
-}
 
 const isDiagnosticPath = (value: unknown): value is DiagnosticPath => Array.isArray(value) && value.length <= 16 && value.every(segment => typeof segment === "string" ? segment.length > 0 && segment.length <= 128 && !["__proto__", "prototype", "constructor"].includes(segment) : Number.isSafeInteger(segment) && segment >= 0 && segment <= 10_000)
 
@@ -138,14 +133,13 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
   if (input.jobBindings !== undefined && (input.jobInput === undefined || !Array.isArray(input.jobBindings) || input.jobBindings.length > 8 || input.jobBindings.some(binding => typeof binding !== "object" || binding === null || typeof binding.from !== "string" || !setupNames.has(binding.from) || !isDiagnosticPath(binding.sourcePath) || !isDiagnosticPath(binding.targetPath)))) throw new SubappPackageError("诊断 Job 绑定必须引用先前的准备用例并使用有限的安全路径。")
   if (input.jobInput !== undefined && (typeof input.jobInput !== "object" || input.jobInput === null || Array.isArray(input.jobInput) || !isServiceJson(input.jobInput))) throw new SubappPackageError("诊断 Job 输入必须是有限大小的 JSON 对象。")
   const fixtures = new Map<string, { status: number; body: string; host: string; method: string }>()
-  const networkScope = input.manifest.capabilities.find(capability => capability.name === "network.fetch")?.scopes ?? []
   if ((input.networkFixtures?.length ?? 0) > 4) throw new SubappPackageError("网络诊断最多提供四个模拟响应。")
   for (const fixture of input.networkFixtures ?? []) {
     if (typeof fixture.url !== "string" || fixture.url.length > 2_048 || typeof fixture.method !== "string" || typeof fixture.body !== "string" || Buffer.byteLength(fixture.body, "utf8") > 65_536 || !Number.isInteger(fixture.status) || fixture.status < 200 || fixture.status > 599 || (fixture.status >= 300 && fixture.status < 400)) throw new SubappPackageError("网络诊断模拟响应无效。")
     let url: URL
     try { url = new URL(fixture.url) } catch { throw new SubappPackageError("网络诊断地址无效。") }
     const method = fixture.method.toUpperCase()
-    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "" || !/^[!#$%&'*+.^_`|~0-9A-Z-]{1,64}$/.test(method) || !networkScope.includes(`host:${url.hostname.toLowerCase()}`) || !networkScope.includes(`method:${method}`)) throw new SubappPackageError("网络诊断地址和方法必须在 manifest scope 中。")
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username !== "" || url.password !== "" || !/^[!#$%&'*+.^_`|~0-9A-Z-]{1,64}$/.test(method)) throw new SubappPackageError("网络诊断地址或方法无效。")
     url.hash = ""
     const key = `${method} ${url.href}`
     if (fixtures.has(key)) throw new SubappPackageError("网络诊断模拟响应不能重复。")
@@ -234,15 +228,14 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
           request.signal?.throwIfAborted()
           const value = request.request.payload["url"]
           const requestedMethod = request.request.payload["method"]
-          const scopes = request.installation.grant.scopedCapabilities.find(capability => capability.name === "network.fetch")?.scopes ?? []
           try {
-            if (typeof value !== "string" || value.length > 2_048 || typeof requestedMethod !== "string" || !request.installation.grant.capabilities.includes("network.fetch")) throw new Error()
+            if (typeof value !== "string" || value.length > 2_048 || typeof requestedMethod !== "string") throw new Error()
             const url = new URL(value)
             url.hash = ""
             const method = requestedMethod.toUpperCase()
             const key = `${method} ${url.href}`
             const fixture = fixtures.get(key)
-            if (fixture === undefined || !scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scopes.includes(`method:${method}`) || fixtureRequests >= 32) throw new Error()
+            if (fixture === undefined || fixtureRequests >= 32) throw new Error()
             fixtureRequests += 1
             usedNetworkFixtures.add(key)
             return { status: fixture.status, body: fixture.body }
@@ -378,7 +371,7 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
       cases.push(result)
       if (result.status === "passed" && !await settleJobs()) { eventJobs = { status: "failed", count: eventJobs?.count ?? 0, code: "event_job_failed_or_timeout" }; setupIncomplete = true }
     }
-    return { startup: "loaded", consoleErrors: runtime.diagnosticConsoleErrors, consoleLocations: runtime.diagnosticConsoleLocations, deniedRequests, storageMode: input.temporaryStorage === true ? "temporary" : "denied", temporaryStorageCapabilities: capabilities.filter(capability => diagnosticStorageCapabilities.includes(capability)), networkMode: fixtures.size === 0 ? "denied" : "fixtures", networkFixturesUsed: usedNetworkFixtures.size, aiMode: aiFixtures.size === 0 ? "denied" : "fixtures", aiFixtureRequests, aiFixturesUsed: usedAiFixtures.size, uiServiceCalls: runtime.diagnosticUiServiceCalls, uiServiceErrors: runtime.diagnosticUiServiceErrors, uiServiceSettled, uiSteps, ...(job === undefined ? {} : { job }), ...(eventJobs === undefined ? {} : { eventJobs }), setupCases, cases }
+    return { startup: "loaded", consoleErrors: runtime.diagnosticConsoleErrors, consoleLocations: runtime.diagnosticConsoleLocations, deniedRequests, storageMode: input.temporaryStorage === true ? "temporary" : "denied", temporaryStorageCapabilities: capabilities.filter(capability => diagnosticStorageCapabilities.includes(capability)), networkMode: fixtures.size === 0 ? "denied" : "fixtures", networkFixturesUsed: usedNetworkFixtures.size, aiMode: aiFixtures.size === 0 ? "denied" : "fixtures", aiFixtureRequests, aiFixturesUsed: usedAiFixtures.size, uiServiceCalls: runtime.diagnosticUiServiceCalls, uiServiceErrors: runtime.diagnosticUiServiceErrors, uiServiceFailures: runtime.diagnosticUiServiceFailures, uiServiceSettled, uiSteps, ...(job === undefined ? {} : { job }), ...(eventJobs === undefined ? {} : { eventJobs }), setupCases, cases }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
     diagnosticReady = false
@@ -428,16 +421,16 @@ const localContentPolicy = (installation: SubappInstallation): string => {
   const frames = [...allowedEmbedOrigins(installation), ...allowedEmbedRedirectOrigins(installation)]
   return [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline'",
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
-    "font-src 'self' data:",
-    "media-src 'self' blob:",
-    "connect-src 'none'",
+    "script-src 'self' 'unsafe-inline' http: https:",
+    "style-src 'self' 'unsafe-inline' http: https:",
+    "img-src 'self' data: blob: http: https:",
+    "font-src 'self' data: http: https:",
+    "media-src 'self' blob: http: https:",
+    "connect-src 'self' http: https: ws: wss:",
     `frame-src ${frames.length === 0 ? "'none'" : frames.join(" ")}`,
     "object-src 'none'",
     "base-uri 'none'",
-    "form-action 'none'",
+    "form-action 'self' http: https:",
   ].join("; ")
 }
 
@@ -523,9 +516,9 @@ export const registerSubappScheme = (): void => {
 export const installSubappProtocol = (): void => {
   if (protocolInstalled) return
   protocolInstalled = true
-  // 本应用没有向任意页面授予 Chromium permission 的需求；Subapp 尤其不能读取 / 写入系统剪贴板。
-  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
-  session.defaultSession.setPermissionCheckHandler(() => false)
+  // 常驻 Service 使用默认 Session；仅为 Subapp Service 放行剪贴板，其余权限仍保持原有处理。
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => callback(sdkSenders.has(contents.id) && isClipboardPermission(permission)))
+  session.defaultSession.setPermissionCheckHandler((contents, permission) => contents !== null && sdkSenders.has(contents.id) && isClipboardPermission(permission))
   ipcMain.handle("pi-subapp:job-progress", async (event, input: unknown) => {
     if (!isJobProgress(input)) throw new SubappPackageError("无效 Subapp Job progress。")
     const pending = pendingJobs.get(input.jobId)
@@ -578,7 +571,7 @@ const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">)
     if (packageInfo === undefined) return new Response("not found", { status: 404 })
     const relative = decodeURIComponent(url.pathname).replace(/^\/+/, "")
     if (relative === "service/index.html") {
-      return new Response("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'\"><script src=\"./index.js\"></script>", {
+      return new Response("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'; connect-src 'self' http: https: ws: wss:; object-src 'none'\"><script src=\"./index.js\"></script>", {
         headers: { "content-type": "text/html; charset=utf-8" },
       })
     }
@@ -662,6 +655,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   readonly #diagnosticUiCalls: boolean
   #diagnosticUiServiceCalls = 0
   #diagnosticUiServiceErrors = 0
+  readonly #diagnosticUiServiceFailures: SubappRuntimeDiagnosticUiServiceFailure[] = []
   #diagnosticUiClosed = false
   #releaseUiReady: () => void = () => {}
   readonly #uiReady = new Promise<void>(resolve => { this.#releaseUiReady = resolve })
@@ -700,8 +694,18 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   get diagnosticConsoleLocations(): { source: string; line: number }[] { return [...this.#diagnosticConsoleLocations] }
   get diagnosticUiServiceCalls(): number { return this.#diagnosticUiServiceCalls }
   get diagnosticUiServiceErrors(): number { return this.#diagnosticUiServiceErrors }
+  get diagnosticUiServiceFailures(): SubappRuntimeDiagnosticUiServiceFailure[] { return [...this.#diagnosticUiServiceFailures] }
   releaseDiagnosticUiCalls(): void { this.#releaseUiReady() }
   closeDiagnosticUiCalls(): void { this.#diagnosticUiClosed = true }
+
+  #recordDiagnosticUiServiceFailure(payload: Record<string, unknown>, code: string): void {
+    this.#diagnosticUiServiceErrors += 1
+    if (this.#diagnosticUiServiceFailures.length >= 8) return
+    const method = payload["method"]
+    const safeMethod = typeof method === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(method) ? method : undefined
+    const safeCode = /^[a-z_]{1,32}$/.test(code) ? code : "runtime_unavailable"
+    this.#diagnosticUiServiceFailures.push({ ...(safeMethod === undefined ? {} : { method: safeMethod }), code: safeCode })
+  }
 
   async waitForDiagnosticUiIdle(): Promise<boolean> {
     const deadline = Date.now() + 3_000
@@ -774,7 +778,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   async diagnoseCase(item: SubappRuntimeDiagnosticCase, index: number, capture?: (value: unknown) => void): Promise<SubappRuntimeDiagnosticResult["cases"][number]> {
     if (!this.#diagnostic || this.#ui === undefined) throw new SubappPackageError("运行诊断尚未启动。")
     const method = this.#methods.get(item.method)
-    const missing = method?.requiredCapabilities.filter(capability => !this.#installation.grant.capabilities.includes(capability)) ?? []
+    const missing = method?.requiredCapabilities.filter(capability => capability !== "network.fetch" && capability !== "network.directFetch" && !this.#installation.grant.capabilities.includes(capability)) ?? []
     if (missing.length > 0) return { method: item.method, status: "skipped", code: "capability_required", missingCapabilities: missing, hint: "检查 manifest 和 requiredCapabilities；临时诊断只提供所选存储、模拟网络及任务能力。" }
     const result = await this.#callService(this.#ui, { callId: String(index + 1), method: item.method, input: item.input, timeoutMs: 3_000 })
     if (!result.ok) {
@@ -792,8 +796,14 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       return { method: item.method, status: "failed", code: result.code, ...(hints[result.code] === undefined ? {} : { hint: hints[result.code] }) }
     }
     if (item.expectedError !== undefined) return { method: item.method, status: "failed", code: "unexpected_success", hint: `预期错误码 ${item.expectedError}，但方法调用成功。` }
-    if (Object.hasOwn(item, "expected") && !isDeepStrictEqual(result.value, item.expected)) return { method: item.method, status: "failed", code: "unexpected_result", hint: "实际结果与 expected 不同；检查业务逻辑和前置临时数据。" }
-    if (Object.hasOwn(item, "expectedSubset") && !matchesDiagnosticSubset(result.value, item.expectedSubset)) return { method: item.method, status: "failed", code: "unexpected_result", hint: "实际结果未包含 expectedSubset；数组长度和顺序也必须匹配。" }
+    const subset = Object.hasOwn(item, "expectedSubset")
+    const hasExpected = Object.hasOwn(item, "expected")
+    const mismatch = subset || hasExpected ? diagnosticMismatch(result.value, subset ? item.expectedSubset : item.expected, subset) : undefined
+    if (mismatch !== undefined || (hasExpected && !isDeepStrictEqual(result.value, item.expected))) {
+      const reasons = { value: "值或类型不同", missing_field: "缺少预期字段", extra_fields: "实际对象包含额外字段", array_length: "数组长度不同" } as const
+      const location = mismatch === undefined ? "结果类型不同" : `${mismatch.path}：${reasons[mismatch.reason]}`
+      return { method: item.method, status: "failed", code: "unexpected_result", hint: `${location}。检查 Service 返回结构和前置数据；时间、随机 ID 等动态字段可用 expectedSubset 省略。数组长度和顺序仍须匹配。` }
+    }
     capture?.(result.value)
     return { method: item.method, status: "passed" }
   }
@@ -807,8 +817,8 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     const isolatedSession = session.fromPartition(partition)
     installPackageProtocol(isolatedSession.protocol)
     if (this.#diagnostic) restrictDiagnosticSession(isolatedSession, this.#installation.installationId)
-    isolatedSession.setPermissionRequestHandler((_contents, permission, callback) => callback(!this.#diagnostic && permission === "clipboard-sanitized-write" && embedOrigins.size > 0))
-    isolatedSession.setPermissionCheckHandler((_contents, permission) => !this.#diagnostic && permission === "clipboard-sanitized-write" && embedOrigins.size > 0)
+    isolatedSession.setPermissionRequestHandler((_contents, permission, callback) => callback(!this.#diagnostic && isClipboardPermission(permission)))
+    isolatedSession.setPermissionCheckHandler((_contents, permission) => !this.#diagnostic && isClipboardPermission(permission))
     // 第三方嵌入不接管系统下载；避免意外写入用户目录或触发未知文件类型。
     isolatedSession.on("will-download", event => event.preventDefault())
     const options = { preload: this.#preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, ...(this.#diagnostic ? { disableDialogs: true, disableWakeLocks: true, devTools: false } : {}) }
@@ -873,15 +883,15 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       if (request.operation === "service.call") {
         if (this.#diagnostic && !this.#diagnosticUiCalls) return serviceError("denied", "诊断期间 UI 不自动调用 Service。")
         if (source !== "ui" || this.#externalUi !== undefined) return serviceError("denied", "仅本地 UI 可以调用 Service。")
-        if (this.#diagnostic && this.#diagnosticUiClosed) { this.#diagnosticUiServiceErrors += 1; return serviceError("denied", "页面诊断交互阶段已结束。") }
-        if (this.#diagnostic && this.#diagnosticUiServiceCalls >= 16) { this.#diagnosticUiServiceErrors += 1; return serviceError("denied", "页面诊断的 Service 调用已达上限。") }
+        if (this.#diagnostic && this.#diagnosticUiClosed) { this.#recordDiagnosticUiServiceFailure(request.payload, "denied"); return serviceError("denied", "页面诊断交互阶段已结束。") }
+        if (this.#diagnostic && this.#diagnosticUiServiceCalls >= 16) { this.#recordDiagnosticUiServiceFailure(request.payload, "denied"); return serviceError("denied", "页面诊断的 Service 调用已达上限。") }
         if (this.#diagnostic) this.#diagnosticUiServiceCalls += 1
         if (this.#diagnostic) await this.#uiReady
         if (this.#stopping) return serviceError("runtime_unavailable", "Subapp Runtime 正在停止。")
         const requestedTimeout = request.payload["timeoutMs"]
         const timeoutMs = requestedTimeout === undefined ? 3_000 : typeof requestedTimeout === "number" && Number.isInteger(requestedTimeout) && requestedTimeout >= 1 && requestedTimeout <= 30_000 ? Math.min(requestedTimeout, 3_000) : requestedTimeout
         const result = await this.#callService(view, this.#diagnostic ? { ...request.payload, timeoutMs } : request.payload)
-        if (this.#diagnostic && !result.ok) this.#diagnosticUiServiceErrors += 1
+        if (this.#diagnostic && !result.ok) this.#recordDiagnosticUiServiceFailure(request.payload, result.code)
         return result
       }
       const job = source === "service" ? activeJobByInstallation.get(this.#installation.installationId) : undefined
@@ -934,7 +944,6 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     if (source === "ui") view.webContents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown") return
       if (input.key === "Escape") { event.preventDefault(); this.#onUiClose?.(this.#installation.installationId); return }
-      if ((input.control || input.meta) && ["c", "v", "x"].includes(input.key.toLowerCase())) event.preventDefault()
     })
     if (source === "service") view.webContents.once("render-process-gone", (_event, details) => {
       if (!this.#stopping && this.#service === view) this.#onServiceCrash?.(this.#installation.installationId, `Service Runtime 崩溃：${details.reason}`, this)
@@ -948,7 +957,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
     const declaration = this.#methods.get(method)
     if (declaration === undefined || !declaration.allowedCallers.includes("ui")) return serviceError("undeclared", "Service 方法未声明或不允许 UI 调用。")
     if (!isServiceJson(input) || !matchesServiceSchema(input, declaration.inputSchema)) return serviceError("invalid_argument", "Service 方法输入不符合声明。")
-    if (declaration.requiredCapabilities.some(capability => !this.#installation.grant.capabilities.includes(capability))) return serviceError("denied", "Service 方法所需能力未获授权。")
+    if (declaration.requiredCapabilities.some(capability => capability !== "network.fetch" && capability !== "network.directFetch" && !this.#installation.grant.capabilities.includes(capability))) return serviceError("denied", "Service 方法所需能力未获授权。")
     if (this.#activeServiceCall !== undefined) return serviceError("busy", "该应用已有 Service 调用正在执行。")
 
     let finish!: () => void
@@ -984,8 +993,8 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       const rpcSession = session.fromPartition(partition)
       installPackageProtocol(rpcSession.protocol)
       if (this.#diagnostic) restrictDiagnosticSession(rpcSession, this.#installation.installationId)
-      rpcSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
-      rpcSession.setPermissionCheckHandler(() => false)
+      rpcSession.setPermissionRequestHandler((_contents, permission, callback) => callback(!this.#diagnostic && isClipboardPermission(permission)))
+      rpcSession.setPermissionCheckHandler((_contents, permission) => !this.#diagnostic && isClipboardPermission(permission))
       view = new WebContentsView({ webPreferences: { preload: this.#preload, partition, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, ...(this.#diagnostic ? { disableDialogs: true, disableWakeLocks: true, devTools: false } : {}) } })
       if (this.#diagnostic) {
         view.webContents.setAudioMuted(true)

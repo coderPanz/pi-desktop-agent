@@ -20,7 +20,7 @@ export interface SubappCapabilityRequest {
   name: SubappCapabilityName
   required: boolean
   reason: string
-  /** 例如 workspace root、network host、command ID；由 Host 而非 renderer 解释。 */
+  /** 例如 workspace root、command ID；旧网络 scope 保留用于兼容。 */
   scopes?: readonly string[]
 }
 
@@ -119,7 +119,7 @@ export interface SubappPackageManifest {
   extension?: SubappExtensionManifest
 }
 
-/** 最终 grant 必须保存 scope；能力名称本身不足以表达 workspace root 或 network host 边界。 */
+/** 最终 grant 保存 scope；能力名称本身不足以表达 workspace root 等边界。 */
 export interface SubappCapabilityGrant {
   name: SubappCapabilityName
   scopes: readonly string[]

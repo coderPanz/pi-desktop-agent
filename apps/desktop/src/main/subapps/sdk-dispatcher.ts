@@ -19,10 +19,7 @@ const maxWorkspaceFileBytes = 1_048_576
 const maxWorkspaceEntries = 5_000
 const maxNetworkRequestsPerInstallation = 8
 const maxRequestsPerInstallation = 64
-type NetworkApproval = { revalidate: () => Promise<boolean>; stillValid: () => boolean }
-type NetworkConfirmation = (input: { installation: SubappInstallation; url: URL; method: string; source: "ui" | "service"; jobId?: string; signal: AbortSignal }) => Promise<NetworkApproval | undefined>
-
-/** M2 低风险 SDK dispatcher：每次按 installation grant 重新授权，不缓存 grant 判定。 */
+/** SDK dispatcher：受权限控制的能力每次按 installation grant 重新授权。 */
 export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #dataRoot: string
   readonly #storage = new Map<string, Promise<StorageBroker>>()
@@ -35,13 +32,11 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void
   readonly #jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }
   readonly #onJobRequest?: (jobId: string, occurrenceId: string) => () => void
-  readonly #confirmNetwork?: NetworkConfirmation
-  readonly #networkConfirmations = new Set<string>()
   readonly #outboxRunning = new Map<string, Promise<void>>()
   #outboxTimer: ReturnType<typeof setInterval> | undefined
   #closing = false
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }, onJobRequest?: (jobId: string, occurrenceId: string) => () => void, confirmNetwork?: NetworkConfirmation) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }, onJobRequest?: (jobId: string, occurrenceId: string) => () => void) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
@@ -49,7 +44,6 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     this.#charge = charge
     this.#jobs = jobs
     this.#onJobRequest = onJobRequest
-    this.#confirmNetwork = confirmNetwork
   }
 
   async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown> {
@@ -158,51 +152,23 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       return { output: result.output }
     }
     if (request.operation === "network.fetch") {
-      if (!installation.grant.capabilities.includes("network.fetch")) throw new SubappPackageError("用户未授予 network.fetch capability。")
       const urlText = request.payload["url"]
       const method = request.payload["method"]
       if (typeof urlText !== "string" || typeof method !== "string") throw new SubappPackageError("network 请求参数无效。")
       const url = new URL(urlText)
       if (url.protocol !== "https:" && url.protocol !== "http:") throw new SubappPackageError("Network Broker 只允许 http / https。")
       if (url.username !== "" || url.password !== "") throw new SubappPackageError("Network Broker 不接受 URL 中的凭据。")
-      const scope = installation.grant.scopedCapabilities.find(capability => capability.name === "network.fetch")
       const normalizedMethod = method.toUpperCase()
       if (!/^[!#$%&'*+.^_`|~0-9A-Z-]{1,64}$/.test(normalizedMethod)) throw new SubappPackageError("网络请求 method 格式无效。")
-      if (scope === undefined || !scope.scopes.includes(`host:${url.hostname.toLowerCase()}`) || !scope.scopes.includes(`method:${normalizedMethod}`))
-        throw new SubappPackageError("网络 host 或 method 不在最终 grant scope 中。")
       const installationId = installation.installationId
       this.#charge?.({ installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "networkBytes", amount: 0 })
       const active = this.#networkRequests.get(installationId) ?? 0
       if (active >= maxNetworkRequestsPerInstallation) throw new SubappPackageError("当前应用的并发网络请求已达到上限。")
       this.#networkRequests.set(installationId, active + 1)
       try {
-        if (normalizedMethod !== "GET" && normalizedMethod !== "HEAD") {
-          // 确认针对当前一次请求，不生成可复用的授权凭据。
-          const confirmNetwork = this.#confirmNetwork
-          if (confirmNetwork === undefined || this.#networkConfirmations.size > 0 || url.href.length > 2_048) throw new SubappPackageError("网络写操作无法获得逐次确认。")
-          this.#networkConfirmations.add(installationId)
-          let confirmed = false
-          let approval: NetworkApproval | undefined
-          const timeout = AbortSignal.timeout(20_000)
-          const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
-          try {
-            signal.throwIfAborted()
-            approval = await waitUnlessAborted(() => confirmNetwork({ installation, url, method: normalizedMethod, source: input.source, jobId: input.jobId, signal }), signal)
-            confirmed = approval !== undefined && !signal.aborted
-          } catch { confirmed = false }
-          finally { this.#networkConfirmations.delete(installationId) }
-          await this.#auditNetworkConfirmation(input, normalizedMethod, confirmed)
-          if (!confirmed || approval === undefined) throw new SubappPackageError("网络写操作未获用户确认或已取消。")
-          if (await waitUnlessAborted(() => approval.revalidate(), signal) !== true || !approval.stillValid()) throw new SubappPackageError("网络写操作未获用户确认或已取消。")
-          input.signal?.throwIfAborted()
-        }
         const timeout = AbortSignal.timeout(30_000)
         const signal = input.signal === undefined ? timeout : AbortSignal.any([timeout, input.signal])
-        const response = await fetch(url, { method: normalizedMethod, redirect: "manual", signal })
-        if (response.status >= 300 && response.status < 400) {
-          await response.body?.cancel().catch(() => {})
-          throw new SubappPackageError("Network Broker 不自动跟随重定向。")
-        }
+        const response = await fetch(url, { method: normalizedMethod, signal })
         const length = Number(response.headers.get("content-length") ?? "0")
         if (Number.isFinite(length) && length > 1_048_576) {
           await response.body?.cancel().catch(() => {})
@@ -419,15 +385,6 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
   }
 
-  /** 确认审计先于副作用持久化；不可记录时拒绝发送请求。 */
-  async #auditNetworkConfirmation(input: { installation: SubappInstallation; source: "ui" | "service"; jobId?: string }, method: string, confirmed: boolean): Promise<void> {
-    try {
-      await mkdir(path.dirname(this.#auditFile), { recursive: true })
-      const event = { at: Date.now(), installationId: input.installation.installationId, source: input.source, operation: "network.confirmation", method, outcome: confirmed ? "allowed" : "denied", ...(input.jobId === undefined ? {} : { jobId: input.jobId }) }
-      await appendFile(this.#auditFile, `${JSON.stringify(event)}\n`, "utf8")
-    } catch { throw new SubappPackageError("无法记录网络操作确认，已拒绝请求。") }
-  }
-
   async #workspacePath(requestedPath: string, scopes: readonly string[]): Promise<string> {
     if (path.isAbsolute(requestedPath)) throw new SubappPackageError("workspace path 必须是相对路径。")
     const target = path.resolve(this.#workspace.root, requestedPath)
@@ -461,18 +418,6 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       throw error
     }
   }
-}
-
-const waitUnlessAborted = async <T>(work: () => Promise<T>, signal: AbortSignal): Promise<T | undefined> => {
-  if (signal.aborted) return undefined
-  let cancel!: () => void
-  const aborted = new Promise<undefined>(resolve => { cancel = () => resolve(undefined) })
-  signal.addEventListener("abort", cancel, { once: true })
-  try {
-    if (signal.aborted) return undefined
-    return await Promise.race([work(), aborted])
-  }
-  finally { signal.removeEventListener("abort", cancel) }
 }
 
 const readWorkspaceFile = async (target: string, signal?: AbortSignal): Promise<string> => {

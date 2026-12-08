@@ -194,7 +194,7 @@ const validateManifest = (manifest: SubappPackageManifest): void => {
     const requested = new Set(manifest.capabilities.map(capability => capability.name))
     for (const tool of manifest.extension.tools)
       for (const capability of tool.requiredCapabilities)
-        if (!requested.has(capability)) throw new SubappPackageError(`Extension Tool 请求了未在 package manifest 声明的 capability：${capability}。`)
+        if (capability !== "network.fetch" && capability !== "network.directFetch" && !requested.has(capability)) throw new SubappPackageError(`Extension Tool 请求了未在 package manifest 声明的 capability：${capability}。`)
   }
   const names = new Set<string>()
   for (const capability of manifest.capabilities) {

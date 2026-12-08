@@ -38,7 +38,7 @@ export const createReviewedGrant = (manifest: SubappPackageManifest, installatio
   const requested = new Map(manifest.capabilities.map(capability => [capability.name, capability]))
   const granted = [...new Set(capabilities)]
   if (granted.some(capability => !requested.has(capability))) throw new SubappPackageError("不能授予 package 未声明的 capability。")
-  if ([...requested.values()].some(capability => capability.required && !granted.includes(capability.name))) throw new SubappPackageError("必须授予 package 声明为必需的 capability。")
+  if ([...requested.values()].some(capability => capability.required && capability.name !== "network.fetch" && capability.name !== "network.directFetch" && !granted.includes(capability.name))) throw new SubappPackageError("必须授予 package 声明为必需的 capability。")
   if (manifest.externalUi !== undefined && !granted.includes("external.embed"))
     throw new SubappPackageError("外部页面需要 external.embed 授权，无法在未授权时安装或升级。")
   return {

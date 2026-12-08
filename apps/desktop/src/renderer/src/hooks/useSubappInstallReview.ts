@@ -3,6 +3,7 @@ import type { SubappCapabilityName, SubappInstallReview, SubappUpgradeTarget } f
 
 const initialGrants = (review: SubappInstallReview, target?: SubappUpgradeTarget): ReadonlySet<SubappCapabilityName> => new Set(
   review.manifest.capabilities.filter(capability => {
+    if (capability.name === "network.fetch" || capability.name === "network.directFetch") return false
     if (capability.required) return true
     if (target === undefined || !target.installation.grant.capabilities.includes(capability.name)) return false
     const previous = target.installation.grant.scopedCapabilities.find(item => item.name === capability.name)?.scopes ?? []

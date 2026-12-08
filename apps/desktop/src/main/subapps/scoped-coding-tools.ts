@@ -5,7 +5,7 @@ import type { SubappAiProfile } from "./ai-session-manager.ts"
 export type ScopedCodingTool = "workspace.read" | "workspace.write" | "command.run" | "network.fetch"
 
 /**
- * Harness tool snapshot 只由 profile ∩ 最终 grant 计算；不导入宿主默认 coding registry。
+ * Harness tool snapshot 按 profile 和非网络能力的最终 grant 计算，不导入宿主默认 coding registry。
  * 返回可注册 Host proxy 的权限上限；实际接入的工具还取决于生产 Broker 的可用能力。
  */
 export const scopedCodingTools = (profile: SubappAiProfile, grant: readonly SubappCapabilityName[]): readonly ScopedCodingTool[] => {
@@ -14,6 +14,6 @@ export const scopedCodingTools = (profile: SubappAiProfile, grant: readonly Suba
   if (profile !== "analysis" && allowed.has("workspace.read")) tools.push("workspace.read")
   if ((profile === "coding-workspace" || profile === "coding-git" || profile === "coding-networked" || profile === "automation") && allowed.has("workspace.write")) tools.push("workspace.write")
   if ((profile === "coding-git" || profile === "coding-networked" || profile === "automation") && allowed.has("command.run")) tools.push("command.run")
-  if ((profile === "coding-networked" || profile === "automation") && allowed.has("network.fetch")) tools.push("network.fetch")
+  if (profile === "coding-networked" || profile === "automation") tools.push("network.fetch")
   return tools
 }

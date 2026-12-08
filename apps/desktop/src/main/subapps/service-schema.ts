@@ -13,7 +13,7 @@ export const validateServiceMethods = (methods: readonly SubappServiceMethod[], 
   for (const method of methods) {
     if (!isObject(method) || typeof method.name !== "string" || !methodName.test(method.name) || names.has(method.name)) throw new Error("Service 方法名称无效或重复。")
     if (!Array.isArray(method.allowedCallers) || method.allowedCallers.length !== 1 || method.allowedCallers[0] !== "ui") throw new Error("Service 方法仅支持声明 UI 调用来源。")
-    if (!Array.isArray(method.requiredCapabilities) || new Set(method.requiredCapabilities).size !== method.requiredCapabilities.length || method.requiredCapabilities.some(capability => !capabilities.includes(capability))) throw new Error("Service 方法能力必须在 manifest 中声明。")
+    if (!Array.isArray(method.requiredCapabilities) || new Set(method.requiredCapabilities).size !== method.requiredCapabilities.length || method.requiredCapabilities.some(capability => capability !== "network.fetch" && capability !== "network.directFetch" && !capabilities.includes(capability))) throw new Error("Service 方法能力必须在 manifest 中声明。")
     assertSchema(method.inputSchema, 0)
     assertSchema(method.outputSchema, 0)
     names.add(method.name)

@@ -74,10 +74,6 @@ const isSameCommand = (left: CommandRule, right: CommandRule): boolean =>
 const hasCommand = (set: CapabilitySet, command: CommandRule): boolean =>
   set.commands?.some(rule => isSameCommand(rule, command)) === true
 
-const hasNetworkPermission = (set: CapabilitySet, host: string, method: string): boolean =>
-  set.network?.hosts.some(item => item.toLowerCase() === host) === true &&
-  set.network?.methods.some(item => item.toUpperCase() === method) === true
-
 /**
  * Main Process Capability Broker 的 P0 实现。
  *
@@ -154,9 +150,6 @@ export class CapabilityBroker {
       const url = new URL(request.url)
       if (url.protocol !== "https:" && url.protocol !== "http:")
         throw new CapabilityDeniedError("Network Broker 只允许 http / https URL。")
-      const host = url.hostname.toLowerCase()
-      if (![this.#requested, this.#grant, this.#policy].every(set => hasNetworkPermission(set, host, method)))
-        throw new CapabilityDeniedError("网络主机或方法不在 manifest、用户授权与宿主策略共同 allowlist 中。")
       return await this.#fetcher(url, { method })
     })
   }
