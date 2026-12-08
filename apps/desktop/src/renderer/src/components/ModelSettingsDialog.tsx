@@ -74,7 +74,7 @@ export function ModelSettingsDialog({ view, disabled, onClose, onSave, onClearKe
 
         {locked ? (
           <p className="mt-3 rounded-lg border border-warning/15 bg-warning-soft px-3 py-2 text-[12px] leading-5 text-warning">
-            当前由环境变量 ANTHROPIC_* 提供配置，优先级高于应用内设置；要在这里改，请先移除环境变量。
+            当前由环境变量 ANTHROPIC_* 提供默认配置；可在输入框右下角切换当前会话的模型。要修改默认配置，请先移除环境变量。
           </p>
         ) : null}
 

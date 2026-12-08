@@ -2,13 +2,20 @@
 import { useRef, useState } from "react"
 import type { ClipboardEvent } from "react"
 import { imageDataUrl, isImageMimeType, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, MAX_CHAT_IMAGES_BYTES } from "@pi/shared-types"
-import type { ChatImage, ImageMimeType } from "@pi/shared-types"
+import type { ChatImage, ImageMimeType, ModelSettingsView, ModelThinkingLevel } from "@pi/shared-types"
 
 import { Icon } from "./Icon.tsx"
+import { ModelPicker } from "./ModelPicker.tsx"
 
 export type ComposerProps = {
   readonly disabled: boolean
   readonly running: boolean
+  readonly modelOptions: ModelSettingsView["models"]
+  readonly modelId: string | undefined
+  readonly thinkingLevel: ModelThinkingLevel
+  readonly modelDisabled: boolean
+  readonly onModelChange: (modelId: string) => Promise<boolean>
+  readonly onThinkingChange: (level: ModelThinkingLevel) => Promise<boolean>
   readonly onSend: (text: string, images: readonly ChatImage[]) => Promise<boolean>
   readonly onAbort: () => void
 }
@@ -16,7 +23,7 @@ export type ComposerProps = {
 type ImageRead = { readonly image: ChatImage } | { readonly error: string }
 type DraftImage = { readonly id: string; readonly size: number; readonly result: Promise<ImageRead>; readonly preview?: ChatImage; readonly error?: string }
 
-export function Composer({ disabled, running, onSend, onAbort }: ComposerProps) {
+export function Composer({ disabled, running, modelOptions, modelId, thinkingLevel, modelDisabled, onModelChange, onThinkingChange, onSend, onAbort }: ComposerProps) {
   const [draft, setDraft] = useState("")
   const [images, setImages] = useState<readonly DraftImage[]>([])
   const imageRef = useRef<readonly DraftImage[]>([])
@@ -120,6 +127,7 @@ export function Composer({ disabled, running, onSend, onAbort }: ComposerProps) 
           {imageError === undefined ? null : <p role="alert" className="pb-1 text-[11px] text-danger">{imageError}</p>}
           <div className="flex items-center gap-2 pt-1">
             <span className="min-w-0 flex-1 text-[11px] text-tertiary">粘贴图片 <span className="mx-1 text-control-border">·</span> Enter 发送 <span className="mx-1 text-control-border">·</span> Shift + Enter 换行</span>
+            <ModelPicker models={modelOptions} modelId={modelId} thinkingLevel={thinkingLevel} disabled={modelDisabled || sending} onModelChange={onModelChange} onThinkingChange={onThinkingChange} />
             {running ? <button className="flex h-8 items-center gap-1.5 rounded-lg border border-control-border bg-subtle/60 px-2.5 text-[12px] font-medium text-secondary hover:bg-subtle active:bg-hover" onClick={onAbort} title="中断当前回答">
               <Icon name="stop" className="size-3" />停止
             </button> : null}

@@ -52,6 +52,7 @@ export type {
   ChangeSummaryView,
   ChangedFileView,
   ModelSettingsView,
+  ModelThinkingLevel,
   ToolInfo,
   ToolStatus,
 } from "./domain.ts"

@@ -17,6 +17,8 @@ import { SubappSidebarMenu } from "./components/SubappSidebarMenu.tsx"
 import { SubappWorkshop } from "./components/SubappWorkshop.tsx"
 import {
   compactionFailure,
+  conversationModel,
+  conversationThinking,
   generationFailure,
   isRunning,
   queuedItems,
@@ -99,6 +101,8 @@ export function App() {
 
   // 会话只读副本
   const snapshot = conversation.snapshot
+  const currentModel = snapshot === undefined ? undefined : conversationModel(snapshot)
+  const thinkingLevel = snapshot === undefined ? "off" : conversationThinking(snapshot)
   // 会话是否正忙
   const running = !unavailable && snapshot !== undefined && isRunning(snapshot)
   // 正在自动重试的生成失败（来自快照的 pi.live.generation.retry）
@@ -433,6 +437,12 @@ export function App() {
             key={selected}
             disabled={unavailable || selected === undefined}
             running={running}
+            modelOptions={modelSettings.view?.models ?? []}
+            modelId={currentModel}
+            thinkingLevel={thinkingLevel}
+            modelDisabled={unavailable || selected === undefined || snapshot?.conversation.id !== selected || running || queued.length > 0 || busyAction !== undefined}
+            onModelChange={async modelId => selected === undefined ? false : await run("切换模型", async () => { await invoke("conv.setModel", { conversationId: selected, modelId }) })}
+            onThinkingChange={async level => selected === undefined ? false : await run("切换思考强度", async () => { await invoke("conv.setThinking", { conversationId: selected, thinkingLevel: level }) })}
             onSend={send}
             onAbort={abort}
           />

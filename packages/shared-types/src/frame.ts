@@ -32,6 +32,8 @@ export const EntryKind = {
  * 内置文档 kind。同上：写入库即契约。
  */
 export const DocKind = {
+  /** 会话当前选择的模型与其他 Agent 设置。 */
+  agent: "pi.agent",
   /** 运行控制与当前生成/工具轮的展示状态。 */
   live: "pi.live",
   /** 等待边界处理的提交队列。 */

@@ -98,10 +98,13 @@ export type HostInfo = {
   readonly model: { readonly provider: string; readonly modelId: string } | undefined
 }
 
+export type ModelThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+
 /** 模型配置在界面上的形状；密钥永远不回传，只说有没有。 */
 export type ModelSettingsView = {
   readonly modelId: string | undefined
   readonly baseUrl: string | undefined
+  readonly models: readonly { readonly id: string; readonly name: string; readonly thinkingLevels: readonly ModelThinkingLevel[] }[]
   /** env = 环境变量固定生效；settings = 应用内配置；none = 尚未配置。 */
   readonly source: "env" | "settings" | "none"
   readonly key: { readonly stored: boolean; readonly env: boolean }

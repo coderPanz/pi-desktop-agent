@@ -11,6 +11,8 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
 import type { Context } from "@earendil-works/chord"
 import type { Conversation, ConversationId, EntryId, Harness } from "@earendil-works/pi-durable"
+import { AgentDoc, InboxDoc, LiveDoc } from "@earendil-works/pi-durable"
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai"
 import { AppApprovalsDoc, AppSettingsDoc, AppWorkspaceDoc } from "@pi/shared-docs"
 import type {
   ConversationSummary,
@@ -33,6 +35,7 @@ import type { FrameHub } from "../frames/frame-hub.ts"
 import type { SessionManager } from "../session/manager.ts"
 import type { HarnessHost } from "../harness/host.ts"
 import type { ModelSettings } from "../agent/model-settings.ts"
+import { PROVIDER_ID } from "../agent/models.ts"
 import { parseChatInput } from "./chat-input.ts"
 
 // 路由配置选项
@@ -281,6 +284,47 @@ export class IpcRouter {
         return opened as IpcResponse<K>
       }
 
+      case "conv.setModel": {
+        const id = conversationIdOf(input)
+        const modelId = requiredText(input, "modelId")
+        await this.#conversation(id, context)
+        const model = this.#requireModels().current().getModel(PROVIDER_ID, modelId)
+        if (model === undefined) {
+          throw new IpcError("INVALID_ARGUMENT", "模型不在当前网关配置中。")
+        }
+        await this.#harness.commit(async tx => {
+          const live = await tx.doc(LiveDoc, id)
+          const inbox = await tx.doc(InboxDoc, id)
+          if (live.run !== undefined || inbox.items.length > 0) {
+            throw new IpcError("BUSY", "请等待当前回答和排队消息完成后再切换模型。")
+          }
+          const agent = await tx.doc(AgentDoc, id)
+          agent.model = { provider: PROVIDER_ID, modelId }
+          if (agent.thinkingLevel !== undefined) agent.thinkingLevel = clampThinkingLevel(model, agent.thinkingLevel)
+        }, context)
+        return {} as IpcResponse<K>
+      }
+
+      case "conv.setThinking": {
+        const id = conversationIdOf(input)
+        const requested = requiredText(input, "thinkingLevel")
+        await this.#conversation(id, context)
+        const models = this.#requireModels().current()
+        await this.#harness.commit(async tx => {
+          const live = await tx.doc(LiveDoc, id)
+          const inbox = await tx.doc(InboxDoc, id)
+          if (live.run !== undefined || inbox.items.length > 0) {
+            throw new IpcError("BUSY", "请等待当前回答和排队消息完成后再切换思考强度。")
+          }
+          const agent = await tx.doc(AgentDoc, id)
+          const model = agent.model === undefined ? undefined : models.getModel(agent.model.provider, agent.model.modelId)
+          const level = model === undefined ? undefined : getSupportedThinkingLevels(model).find(item => item === requested)
+          if (level === undefined) throw new IpcError("INVALID_ARGUMENT", "当前模型不支持这个思考强度。")
+          agent.thinkingLevel = level
+        }, context)
+        return {} as IpcResponse<K>
+      }
+
       // 获取最新提交的会话
       case "conv.submission": {
         const id = conversationIdOf(input)
@@ -492,13 +536,14 @@ export class IpcRouter {
   async #modelView(): Promise<ModelSettingsView> {
     const models = this.#models
     if (models === undefined) {
-      return { modelId: undefined, baseUrl: undefined, source: "none", key: { stored: false, env: false }, locked: false }
+      return { modelId: undefined, baseUrl: undefined, models: [], source: "none", key: { stored: false, env: false }, locked: false }
     }
     const snapshot = models.snapshot()
     const key = await models.keyState()
     return {
       modelId: snapshot?.modelId,
       baseUrl: snapshot?.baseUrl,
+      models: models.current().getModels(PROVIDER_ID).map(model => ({ id: model.id, name: model.name, thinkingLevels: getSupportedThinkingLevels(model) })),
       source: snapshot?.source ?? "none",
       key,
       locked: snapshot?.source === "env",

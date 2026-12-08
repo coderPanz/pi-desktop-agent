@@ -22,7 +22,7 @@
 | 聊天界面（消息、工具卡、审批、排队、流式、Markdown） | ✅ Apple 风格浅色工作区；代码块用 Shiki 高亮（带语言标签与复制）；状态刷新与体验细节待补 |
 | 会话管理 | ✅ 桌面侧栏支持新建、删除、置顶和重命名；「最近」按活跃时间倒序，按分叉关系显示为可折叠的树。终端另支持分叉、手动压缩和重置；删除是物理删除（不可恢复） |
 | 默认启动 / 新建会话 / 终态失败提示 | ✅ 开发目录加载 `.env`，新建默认使用 root 模型，终态失败可跨重启展示 |
-| 模型设置与密钥 | ✅ 环境变量优先；其次应用内配置。密钥经 Electron safeStorage 加密存 `userData`，不落 SQLite、不回显；保存后只影响新会话，空模型旧会话（含根）补默认模型 |
+| 模型设置与密钥 | ✅ 环境变量优先；其次应用内配置。密钥经 Electron safeStorage 加密存 `userData`，不落 SQLite、不回显；可在输入框切换当前会话的模型与思考强度，保存的默认配置只影响新会话 |
 
 主进程持有 `HarnessHost`，渲染进程通过 `window.pi.invoke` 走 IPC、靠推送拿已提交状态。
 CLI 与桌面共用 `@pi/core`。默认对话链路、宿主失效处理、强杀恢复与模型设置已接入；安装包验收仍见 ROADMAP。
@@ -343,6 +343,7 @@ CLI 与未打包桌面会加载根目录 `.env`（不入库），已导出的环
 | `ANTHROPIC_API_KEY` | 是 | 网关 API key，每次请求时解析 |
 | `ANTHROPIC_BASE_URL` | 否 | 默认 `https://api.anthropic.com` |
 | `ANTHROPIC_MODEL` | 是 | 网关支持的模型 id。不猜模型；缺配置或模型不可用时不能生成回答 |
+| `PI_MODEL_CATALOG` | 否 | 设置为 `tokenplan` 时启用 TokenPlan 模型目录及其请求头；须自行将网关地址和凭证配置为兼容服务 |
 | `PI_LOG_LEVEL` | 否 | `debug` 时把启动链路打到 stderr |
 | `PI_FAIL_STORAGE_COUNT` | 否 | 开发验收用：前 n 次提交输入时故意落库失败，以验证失效与重启恢复；注入后写标记，重启不再注入 |
 | `PI_CRASH_POINT` | 否 | 开发故障注入：`after-submit` / `during-tool` / `after-tool-result` / `mid-generation` / `between-phases`；命中真实运行阶段后强杀进程，恢复前必须清除该变量 |

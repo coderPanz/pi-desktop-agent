@@ -26,6 +26,8 @@ const CHANNEL_LIST = [
   "model.clearKey", // 清除应用内保存的密钥
   "conv.list", // 会话列表-含忙碌与排队数
   "conv.open", // 打开会话：返回副本起点 + 起始帧号
+  "conv.setModel", // 切换当前会话的模型
+  "conv.setThinking", // 切换当前会话的思考强度
   "conv.submission", // 最近一次用户输入的持久化状态（含终态失败）
   "conv.create", // 新建空白会话
   "conv.submit", // 提交一条用户输入

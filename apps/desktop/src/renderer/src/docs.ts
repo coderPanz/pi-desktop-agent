@@ -5,7 +5,7 @@
  * 文档 kind 定义在 `@pi/shared-types` 的 `DocKind`；这里只做「读到能用的形状」这一步
  */
 import { contentImages, DocKind } from "@pi/shared-types"
-import type { JsonObject, ViewEntry, ViewSnapshot } from "@pi/shared-types"
+import type { JsonObject, ModelThinkingLevel, ViewEntry, ViewSnapshot } from "@pi/shared-types"
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -14,6 +14,20 @@ function isObject(value: unknown): value is JsonObject {
 function doc(snapshot: ViewSnapshot, kind: string): JsonObject | undefined {
   const value = snapshot.docs[kind]
   return isObject(value) ? value : undefined
+}
+
+export function conversationModel(snapshot: ViewSnapshot): string | undefined {
+  const model = doc(snapshot, DocKind.agent)?.["model"]
+  if (!isObject(model) || model["provider"] !== "gateway") return undefined
+  return typeof model["modelId"] === "string" ? model["modelId"] : undefined
+}
+
+export function conversationThinking(snapshot: ViewSnapshot): ModelThinkingLevel {
+  const value = doc(snapshot, DocKind.agent)?.["thinkingLevel"]
+  switch (value) {
+    case "minimal": case "low": case "medium": case "high": case "xhigh": case "max": return value
+    default: return "off"
+  }
 }
 
 /** 从消息内容里取纯文本：可能是字符串，也可能是 `[{type:"text",text}]`。 */

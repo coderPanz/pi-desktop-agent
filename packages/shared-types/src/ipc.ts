@@ -2,7 +2,7 @@ import type { ChatImage } from "./images.ts"
 /**
  * IPC ：渲染进程通过该层调用主进程的方法
  */
-import type { ApprovalDecision, ApprovalView, ChangeSummaryView, ConversationSummary, HostInfo, HostStatus, ModelSettingsView } from "./domain.ts"
+import type { ApprovalDecision, ApprovalView, ChangeSummaryView, ConversationSummary, HostInfo, HostStatus, ModelSettingsView, ModelThinkingLevel } from "./domain.ts"
 import type { IpcErrorPayload } from "./errors.ts"
 import type { ConversationId, EntryId, OpenedView } from "./frame.ts"
 import type { JsonObject } from "./json.ts"
@@ -108,6 +108,16 @@ export type IpcMap = {
   "conv.open": {
     readonly request: { readonly conversationId: ConversationId }
     readonly response: OpenedView
+  }
+  /** 切换当前会话的模型；保存于会话，不改新会话默认值。 */
+  "conv.setModel": {
+    readonly request: { readonly conversationId: ConversationId; readonly modelId: string }
+    readonly response: Record<string, never>
+  }
+  /** 切换当前会话的思考强度。 */
+  "conv.setThinking": {
+    readonly request: { readonly conversationId: ConversationId; readonly thinkingLevel: ModelThinkingLevel }
+    readonly response: Record<string, never>
   }
   /** 当前/最近已开始输入的持久化状态；切换/重启后恢复终态失败提示。 */
   "conv.submission": {
