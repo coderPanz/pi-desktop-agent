@@ -59,7 +59,8 @@ export function createGatewayModel(config: GatewayConfig): GatewayModel {
     api: "anthropic-messages",
     provider: PROVIDER_ID,
     baseUrl: config.baseUrl,
-    input: ["text"],
+    // Anthropic Messages 支持传输图片；实际识图能力取决于配置的模型与网关。
+    input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     reasoning: true,
     contextWindow: 128_000,

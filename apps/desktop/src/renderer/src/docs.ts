@@ -4,7 +4,7 @@
  * `snapshot.docs` 是主进程传来的 JSON，一律当不可信数据：每个字段先判断类型再用
  * 文档 kind 定义在 `@pi/shared-types` 的 `DocKind`；这里只做「读到能用的形状」这一步
  */
-import { DocKind } from "@pi/shared-types"
+import { contentImages, DocKind } from "@pi/shared-types"
 import type { JsonObject, ViewEntry, ViewSnapshot } from "@pi/shared-types"
 
 function isObject(value: unknown): value is JsonObject {
@@ -49,7 +49,9 @@ export function queuedItems(snapshot: ViewSnapshot): readonly QueuedItem[] {
     const mode = item["mode"]
     if (typeof id !== "number") continue
     if (mode !== "steer" && mode !== "followUp" && mode !== "write") continue
-    queued.push({ id, mode, text: mode === "write" ? "" : contentText(item["content"]) })
+    const text = mode === "write" ? "" : contentText(item["content"])
+    const count = mode === "write" ? 0 : contentImages(item["content"]).length
+    queued.push({ id, mode, text: `${text}${count === 0 ? "" : `${text === "" ? "" : " "}[${count} 张图片]`}` })
   }
   return queued
 }

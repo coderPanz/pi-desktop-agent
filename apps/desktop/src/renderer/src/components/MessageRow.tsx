@@ -1,4 +1,4 @@
-import { EntryKind, entryText } from "@pi/shared-types"
+import { EntryKind, entryImages, entryText, imageDataUrl } from "@pi/shared-types"
 import type { ViewEntry } from "@pi/shared-types"
 
 import { AssistantAvatar } from "./AssistantAvatar.tsx"
@@ -47,9 +47,14 @@ export function MessageRow({ entry, path, onOpenFile, onCopyPath }: {
   }
 
   if (entry.kind === EntryKind.user) {
+    const text = entryText(entry)
+    const images = entryImages(entry)
     return (
       <div className="flex justify-end">
-        <p className="max-w-[85%] rounded-2xl rounded-tr-md border border-accent/5 bg-user px-4 py-3 text-[14px] leading-6 whitespace-pre-wrap break-words text-primary">{linkify(entryText(entry))}</p>
+        <div className="max-w-[85%] rounded-2xl rounded-tr-md border border-accent/5 bg-user px-4 py-3 text-[14px] leading-6 text-primary">
+          {images.length === 0 ? null : <div className="flex flex-wrap gap-2">{images.map((image, index) => <img key={index} src={imageDataUrl(image)} alt={`发送的图片 ${index + 1}`} className="max-h-60 max-w-full rounded-lg object-contain" />)}</div>}
+          {text === "" ? null : <p className={`${images.length === 0 ? "" : "mt-2 "}whitespace-pre-wrap break-words`}>{linkify(text)}</p>}
+        </div>
       </div>
     )
   }

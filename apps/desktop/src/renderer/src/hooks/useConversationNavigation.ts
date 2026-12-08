@@ -6,7 +6,7 @@ import { conversationAncestors } from "../lib/conversationTree.ts"
 import type { HostHandle } from "./useHost.ts"
 
 /** 会话选择、草稿和侧栏树的操作；列表本身仍由 useHost 持有。 */
-export function useConversationNavigation(host: HostHandle, run: (label: string, action: () => Promise<void>) => Promise<void>, onReturnToConversation: () => void) {
+export function useConversationNavigation(host: HostHandle, run: (label: string, action: () => Promise<void>) => Promise<unknown>, onReturnToConversation: () => void) {
   const [selected, setSelected] = useState<ConversationId>()
   const [collapsed, setCollapsed] = useState<ReadonlySet<ConversationId>>(new Set())
 

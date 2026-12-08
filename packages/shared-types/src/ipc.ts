@@ -1,3 +1,4 @@
+import type { ChatImage } from "./images.ts"
 /**
  * IPC ：渲染进程通过该层调用主进程的方法
  */
@@ -125,6 +126,7 @@ export type IpcMap = {
     readonly request: {
       readonly conversationId: ConversationId
       readonly text: string
+      readonly images?: readonly ChatImage[]
       readonly whenBusy?: WhenBusy
       readonly requestId?: string
     }

@@ -33,6 +33,7 @@ import type { FrameHub } from "../frames/frame-hub.ts"
 import type { SessionManager } from "../session/manager.ts"
 import type { HarnessHost } from "../harness/host.ts"
 import type { ModelSettings } from "../agent/model-settings.ts"
+import { parseChatInput } from "./chat-input.ts"
 
 // 路由配置选项
 export type IpcRouterOptions = {
@@ -299,7 +300,7 @@ export class IpcRouter {
       // 提交用户输入
       case "conv.submit": {
         const id = conversationIdOf(input)
-        const text = requiredText(input, "text")
+        const content = parseChatInput(input)
         const whenBusy = optionalWhenBusy(input) // 忙时等待策略
         const requestId = optionalText(input, "requestId") // 请求 id
         const conversation = await this.#conversation(id, context) // 获取会话实例
@@ -307,7 +308,7 @@ export class IpcRouter {
           // 提交用户输入
           {
             type: "input",
-            content: text,
+            content,
             whenBusy: whenBusy ?? "followUp", // 忙时等待策略
             ...(requestId === undefined ? {} : { requestId }),
           },

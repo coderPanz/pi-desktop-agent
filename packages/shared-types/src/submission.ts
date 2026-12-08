@@ -1,3 +1,5 @@
+import { entryImages } from "./images.ts"
+import type { ChatImage } from "./images.ts"
 import { EntryKind, entryText } from "./frame.ts"
 import type { ConversationId, EntryId, ViewSnapshot } from "./frame.ts"
 
@@ -47,24 +49,34 @@ export function submissionFailure(
  * 优先按 `entryId` 定位那条用户条目；条目已不在快照里（重置/压缩后的旧选区）就退回最后一条用户消息。
  * 拿不到就返回 undefined——此时界面不给重试按钮，而不是猜一段文本重发。
  */
+export function failedInput(
+  submission: InputSubmissionView | undefined,
+  snapshot: ViewSnapshot | undefined,
+): { readonly text: string; readonly images: readonly ChatImage[] } | undefined {
+  if (submission?.status !== "unanswered" || snapshot === undefined) return undefined
+  if (submission.conversationId !== snapshot.conversation.id) return undefined
+  const matched = submission.entryId === undefined
+    ? undefined
+    : snapshot.entries.find(entry => entry.id === submission.entryId && entry.kind === EntryKind.user)
+  const entry = matched ?? lastUserEntry(snapshot)
+  if (entry === undefined) return undefined
+  const text = entryText(entry)
+  const images = entryImages(entry)
+  return text.trim() === "" && images.length === 0 ? undefined : { text, images }
+}
+
 export function failedInputText(
   submission: InputSubmissionView | undefined,
   snapshot: ViewSnapshot | undefined,
 ): string | undefined {
-  if (submission?.status !== "unanswered" || snapshot === undefined) return undefined
-  if (submission.conversationId !== snapshot.conversation.id) return undefined
-  const matched =
-    submission.entryId === undefined
-      ? undefined
-      : snapshot.entries.find(entry => entry.id === submission.entryId)
-  const text = matched === undefined ? lastUserText(snapshot) : entryText(matched)
-  return text.trim() === "" ? undefined : text
+  const text = failedInput(submission, snapshot)?.text
+  return text === undefined || text.trim() === "" ? undefined : text
 }
 
-function lastUserText(snapshot: ViewSnapshot): string {
+function lastUserEntry(snapshot: ViewSnapshot) {
   for (let index = snapshot.entries.length - 1; index >= 0; index -= 1) {
     const entry = snapshot.entries[index]
-    if (entry !== undefined && entry.kind === EntryKind.user) return entryText(entry)
+    if (entry !== undefined && entry.kind === EntryKind.user) return entry
   }
-  return ""
+  return undefined
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
-import { failedInputText, hostUnavailable, submissionFailure } from "@pi/shared-types"
-import type { SubappInstallation } from "@pi/shared-types"
+import { failedInput, hostUnavailable, submissionFailure } from "@pi/shared-types"
+import type { ChatImage, SubappInstallation } from "@pi/shared-types"
 
 import { ApprovalBar } from "./components/ApprovalBar.tsx"
 import { BrowserPanel } from "./components/BrowserPanel.tsx"
@@ -59,16 +59,18 @@ export function App() {
   // 会话动作共用错误出口；存储失效时同步读取宿主健康状态。
   const run = useCallback(
     async (label: string, action: () => Promise<void>) => {
-      if (unavailable && label !== "重启") return
+      if (unavailable && label !== "重启") return false
       setBusyAction(label)
       setError(undefined)
       try {
         await action()
+        return true
       } catch (cause) {
         if (cause instanceof IpcCallError && cause.code === "SESSION_FAILED") {
           await host.checkHealth().catch(() => {})
         }
         setError(cause instanceof Error ? cause.message : String(cause))
+        return false
       } finally {
         setBusyAction(undefined)
       }
@@ -105,7 +107,7 @@ export function App() {
   // 本轮提交的终态失败（来自提交追踪，需结合快照校验是否仍属当前上下文）
   const terminalFailure = submissionFailure(submission, snapshot)
   // 重试要复用那次失败的输入原文；拿不到就不给按钮，不猜内容
-  const retryText = failedInputText(submission, snapshot)
+  const retryInput = failedInput(submission, snapshot)
   const retryInSeconds = useCountdownAt(retryFailure?.retryAt)
   // 最近一次压缩失败（来自快照的 pi.live.compactionFailure）
   const compactionError =
@@ -119,13 +121,12 @@ export function App() {
   // 「新建会话」只在动作在飞时置灰；当前会话还是空草稿时按钮照旧可点，只是点了不再新建（见 create）
   const createDisabled = unavailable || busyAction !== undefined
 
-  const send = (text: string): void => {
-    if (selected === undefined) return
-    void run("发送", async () => {
-      // 提交用户指令
-      await invoke("conv.submit", { conversationId: selected, text })
-      // 更新会话列表
-      await host.refresh()
+  const send = async (text: string, images: readonly ChatImage[]): Promise<boolean> => {
+    if (selected === undefined) return false
+    return await run("发送", async () => {
+      await invoke("conv.submit", { conversationId: selected, text, images })
+      // 提交成功后刷新失败不能让用户误以为消息没发出，造成重复提交。
+      await host.refresh().catch(() => {})
     })
   }
 
@@ -138,11 +139,12 @@ export function App() {
 
   /** 重试：用新的 requestId 重新提交同一段输入（复用旧 id 会命中幂等键，等于没重发）。 */
   const retry = (): void => {
-    if (selected === undefined || retryText === undefined) return
+    if (selected === undefined || retryInput === undefined) return
     void run("重试", async () => {
       await invoke("conv.submit", {
         conversationId: selected,
-        text: retryText,
+        text: retryInput.text,
+        images: retryInput.images,
         requestId: crypto.randomUUID(),
       })
       await host.refresh()
@@ -178,7 +180,7 @@ export function App() {
         <Banner
           tone="warn"
           action={
-            retryFailure === undefined && retryText !== undefined ? (
+            retryFailure === undefined && retryInput !== undefined ? (
               <button
                 className="shrink-0 rounded-lg border border-warning/25 px-2.5 py-1 font-medium hover:bg-warning/10 disabled:opacity-50"
                 disabled={unavailable || busyAction !== undefined}
@@ -428,6 +430,7 @@ export function App() {
             }}
           />
           <Composer
+            key={selected}
             disabled={unavailable || selected === undefined}
             running={running}
             onSend={send}

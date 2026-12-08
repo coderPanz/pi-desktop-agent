@@ -56,8 +56,11 @@ export type {
   ToolStatus,
 } from "./domain.ts"
 
+export type { ChatImage, ImageMimeType } from "./images.ts"
+export { contentImages, entryImages, imageDataUrl, isImageMimeType, MAX_CHAT_IMAGES, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_BYTES } from "./images.ts"
+
 export type { InputSubmissionView } from "./submission.ts"
-export { failedInputText, mergeSubmissionView, submissionFailure } from "./submission.ts"
+export { failedInput, failedInputText, mergeSubmissionView, submissionFailure } from "./submission.ts"
 export { hostUnavailable, mergeHostStatus } from "./host-status.ts"
 
 export type { IpcErrorCode, IpcErrorPayload } from "./errors.ts"

@@ -21,6 +21,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p apps/desktop/tsconfig.json",
     "lint": "eslint .",
     "smoke": "node -e \"process.stdout.write('/list\\n/new\\n/list\\n/quit\\n')\" | tsx --env-file-if-exists=.env apps/cli/src/main.ts --memory",
+    "check:chat-images": "tsx apps/desktop/checks/run-chat-images-e2e.ts",
     "p0:subapps:sandbox": "pnpm --filter @pi/desktop exec electron checks/subapp-p0-sandbox.mjs",
     "p0:subapps:public-sdk": "pnpm --filter @pi/desktop exec electron checks/subapp-p0-public-sdk.mjs",
     "p0:subapps:capability-broker": "tsx apps/desktop/checks/subapp-p0-capability-broker.ts",

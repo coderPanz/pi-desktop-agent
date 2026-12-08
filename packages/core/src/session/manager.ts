@@ -9,7 +9,7 @@
 
 // pi-durable 的 API 都要传 context；这里没特殊需求，默认传 BACKGROUND_CONTEXT 即可
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
-import { EntryKind, messageContentText } from "@pi/shared-types"
+import { EntryKind, entryImages, messageContentText } from "@pi/shared-types"
 import type { ConversationSummary } from "@pi/shared-types"
 
 import { clipTitle, countChars, RENAME_MAX_CHARS, TITLE_MAX_CHARS } from "../agent/summarize.ts"
@@ -718,8 +718,9 @@ export class SessionManager {
     for (const entry of page.items) {
       if (entry.kind !== EntryKind.user) continue
       const text = (entry.model ?? []).map(message => messageContentText(message)).join("").trim()
-      if (text === "") continue
-      const found = { entryId: entry.id, text }
+      const title = text === "" && entryImages(entry).length > 0 ? "图片" : text
+      if (title === "") continue
+      const found = { entryId: entry.id, text: title }
       this.#firstUser.set(conversationId, found)
       return found
     }
