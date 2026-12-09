@@ -450,6 +450,9 @@ export class SubappPlatform {
 
   /** 只由 Host 计算并控制 Subapp UI 的位置；可信主窗口不能指定原始 bounds。 */
   async listInstallations(): Promise<readonly SubappInstallation[]> { return await this.installations.list() }
+  async renameInstallation(installationId: string, name: string): Promise<SubappInstallation> {
+    return await this.#withInstallationOperation(installationId, async () => await this.installations.rename(installationId, name))
+  }
   async openUi(installationId: string): Promise<void> {
     const generation = ++this.#uiGeneration
     this.#requestedInstallationId = installationId

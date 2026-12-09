@@ -88,6 +88,16 @@ export class SubappInstallationStore {
     return next
   }
 
+  /** 显示名称属于安装实例元数据，不修改已签名的应用包。 */
+  async rename(installationId: string, name: string, now: number = Date.now()): Promise<StoredInstallation> {
+    const displayName = name.trim()
+    if (displayName.length === 0 || displayName.length > 80 || Array.from(displayName).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) throw new SubappPackageError("应用名称须为 1 到 80 个字符，且不能包含控制字符。")
+    const current = await this.#required(installationId)
+    const next = { ...current, displayName, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), next)
+    return next
+  }
+
   /** grant 只能由 Host 更新；运行时请求携带的 capability / scope 永不可信。 */
   async updateGrant(installationId: string, grant: SubappGrant, now: number = Date.now()): Promise<StoredInstallation> {
     const current = await this.#required(installationId)

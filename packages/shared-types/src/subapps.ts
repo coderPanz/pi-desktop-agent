@@ -149,6 +149,8 @@ export type SubappInstallationState =
 export interface SubappInstallation {
   installationId: string
   packageId: string
+  /** 用户自定义显示名称；不改变应用包身份。 */
+  displayName?: string
   packageVersion: string
   packageHash: string
   state: SubappInstallationState

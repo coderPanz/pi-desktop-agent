@@ -41,6 +41,7 @@ const subapps: SubappHostBridge = Object.freeze({
   canRotateLocalSigning: async () => await ipcRenderer.invoke("pi:subapps:can-rotate-local-signing"),
   rotateLocalSigning: async () => await ipcRenderer.invoke("pi:subapps:rotate-local-signing"),
   listInstallations: async () => await ipcRenderer.invoke("pi:subapps:list-installations"),
+  renameInstallation: async (installationId, name) => await ipcRenderer.invoke("pi:subapps:rename-installation", installationId, name),
   openUi: async installationId => await ipcRenderer.invoke("pi:subapps:open-ui", installationId),
   closeUi: async installationId => await ipcRenderer.invoke("pi:subapps:close-ui", installationId),
   closeActiveUi: async () => await ipcRenderer.invoke("pi:subapps:close-active-ui"),
