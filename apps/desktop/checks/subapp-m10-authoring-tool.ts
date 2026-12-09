@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import type { ToolExecutionResult } from "@earendil-works/pi-durable"
 import type { SubappPackageManifest } from "@pi/shared-types"
 import { createSubappAuthoringExtension } from "../src/main/subapps/authoring-tool.ts"
+import { createSubappTemplate } from "../src/main/subapps/authoring-templates.ts"
+import { createDeclarativeSubapp } from "../src/main/subapps/authoring-declarative.ts"
 import { diagnosticMismatch } from "../src/main/subapps/diagnostic-assertions.ts"
 import type { SubappRuntimeDiagnosticResult } from "../src/main/subapps/electron-runtime-adapter.ts"
 import type { SubappPlatform } from "../src/main/subapps/platform.ts"
@@ -12,6 +14,15 @@ import type { SubappPlatform } from "../src/main/subapps/platform.ts"
 const run = async (): Promise<void> => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), "pi-subapp-m10-author-"))
   try {
+    const reactTemplate = await createSubappTemplate(workspace, { packageId: "ui-kit-react", name: "控件", framework: "react" })
+    assert.match(await readFile(path.join(workspace, reactTemplate, "ui/index.html"), "utf8"), /pi-controls\.css/)
+    assert.match(await readFile(path.join(workspace, reactTemplate, "ui/src/pi-select.tsx"), "utf8"), /export function Select/)
+    assert.match(await readFile(path.join(workspace, reactTemplate, "ui/src/pi-icon.tsx"), "utf8"), /export function PiIcon/)
+    assert.match(await readFile(path.join(workspace, reactTemplate, "ui/pi-icons.js"), "utf8"), /window\.PiIcons/)
+    assert.match(await readFile(path.join(workspace, reactTemplate, "ui/pi-icons-license.txt"), "utf8"), /Lucide Icons/)
+    const declarative = await createDeclarativeSubapp(workspace, { packageId: "ui-kit-records", name: "记录", collection: "items", fields: [{ name: "enabled", label: "启用", type: "boolean", required: false }] })
+    assert.match(await readFile(path.join(workspace, declarative, "ui/index.html"), "utf8"), /pi-ui/)
+    assert.match(await readFile(path.join(workspace, declarative, "ui/pi-controls.css"), "utf8"), /appearance: none/)
     const source = path.join(workspace, "subapps", "demo"); await mkdir(source, { recursive: true })
     const manifest: SubappPackageManifest = { formatVersion: 1, apiVersion: 1, packageId: "author-demo", packageVersion: "1.0.0", name: "Author demo", description: "authoring test", ui: { entry: "ui/index.html" }, service: { entry: "service/index.js" }, capabilities: [] }
     await writeFile(path.join(source, "manifest.json"), JSON.stringify(manifest))

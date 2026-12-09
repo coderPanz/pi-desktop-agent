@@ -1,5 +1,5 @@
 import { SubappPackageError, validateSubappPackageManifest } from "./package-store.ts"
-import { writeNewSubappSource } from "./authoring-templates.ts"
+import { loadSubappUiKit, writeNewSubappSource } from "./authoring-templates.ts"
 
 export interface DeclarativeSubappSpec {
   packageId: string
@@ -49,6 +49,7 @@ export const createDeclarativeSubapp = async (workspaceRoot: string, input: Decl
     "ui/index.html": html,
     "ui/app.js": `const config = ${config}\n${uiSource}`,
     "ui/style.css": css,
+    "ui/pi-controls.css": (await loadSubappUiKit()).css,
   })
 }
 
@@ -77,8 +78,8 @@ window.piSubapp.service.handle("delete_record", async ({ expected }) => {
 `
 
 const html = `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>记录管理</title><link rel="stylesheet" href="./style.css"></head>
-<body><main><h1></h1><form><fieldset><legend>添加记录</legend><div id="fields"></div><button type="submit">保存</button><button type="button" id="cancel" hidden>取消编辑</button></fieldset></form><p role="status" aria-live="polite"></p><section><h2>记录</h2><ul id="records"></ul><button type="button" id="previous">上一页</button> <button type="button" id="next">下一页</button></section></main><script src="./app.js"></script></body></html>\n`
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>记录管理</title><link rel="stylesheet" href="./style.css"><link rel="stylesheet" href="./pi-controls.css"></head>
+<body class="pi-ui"><main><h1></h1><form><fieldset><legend>添加记录</legend><div id="fields"></div><button type="submit">保存</button><button type="button" id="cancel" hidden>取消编辑</button></fieldset></form><p role="status" aria-live="polite"></p><section><h2>记录</h2><ul id="records"></ul><button type="button" id="previous">上一页</button> <button type="button" id="next">下一页</button></section></main><script src="./app.js"></script></body></html>\n`
 
 const uiSource = `
 const form = document.querySelector("form")

@@ -1,0 +1,78 @@
+/* 本地 SubApp 可选择启用的基础表单样式；不影响宿主或其他应用。 */
+[hidden] { display: none !important; }
+.pi-ui { color: #242424; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+.pi-icon { display: inline-block; width: 16px; height: 16px; flex: none; vertical-align: -0.125em; }
+.pi-ui :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]), textarea), .pi-field {
+  box-sizing: border-box; min-height: 36px; padding: 7px 10px; border: 1px solid #d8d8d8; border-radius: 8px; background: #fff; color: #242424; font: inherit; font-size: 13px;
+}
+.pi-ui :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]), textarea):hover:not(:disabled), .pi-field:hover:not(:disabled) { border-color: #aaa; }
+.pi-ui :where(input, textarea):focus-visible, .pi-field:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-ui :where(input, textarea):disabled, .pi-field:disabled { opacity: .5; cursor: not-allowed; }
+.pi-ui :where(input, textarea)[aria-invalid="true"], .pi-field[aria-invalid="true"] { border-color: #444; box-shadow: 0 0 0 1px #444; }
+.pi-ui :where(input[type="checkbox"], input[type="radio"]), .pi-choice { appearance: none; display: inline-grid; place-content: center; box-sizing: border-box; width: 16px; height: 16px; padding: 0; border: 1px solid #aaa; background: white; color: white; vertical-align: middle; cursor: pointer; }
+.pi-ui input[type="checkbox"], .pi-choice[type="checkbox"] { border-radius: 4px; }
+.pi-ui input[type="radio"], .pi-choice[type="radio"] { border-radius: 50%; }
+.pi-ui :where(input[type="checkbox"], input[type="radio"]):checked, .pi-choice:checked { background: #242424; border-color: #242424; }
+.pi-ui :where(input[type="checkbox"], input[type="radio"]):checked::before, .pi-choice:checked::before { content: ""; width: 8px; height: 8px; background: currentColor; }
+.pi-ui input[type="checkbox"]:checked::before, .pi-choice[type="checkbox"]:checked::before { clip-path: polygon(14% 44%, 0 60%, 38% 100%, 100% 20%, 84% 6%, 36% 68%); }
+.pi-ui input[type="radio"]:checked::before, .pi-choice[type="radio"]:checked::before { width: 6px; height: 6px; border-radius: 50%; }
+.pi-choice:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-ui input.pi-switch, .pi-switch { appearance: none; display: inline-block; box-sizing: border-box; width: 32px; height: 18px; padding: 2px; border: 0; border-radius: 999px; background: #ccc; vertical-align: middle; cursor: pointer; transition: background 140ms ease; }
+.pi-ui input.pi-switch::before, .pi-switch::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; transition: transform 140ms ease; }
+.pi-ui input.pi-switch:checked, .pi-switch:checked { background: #242424; }
+.pi-ui input.pi-switch:checked::before, .pi-switch:checked::before { width: 14px; height: 14px; transform: translateX(14px); clip-path: none; }
+.pi-switch:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-switch:disabled { opacity: .45; cursor: not-allowed; }
+.pi-ui button:not(.pi-select-trigger):not(.pi-calendar-day):not(.pi-calendar-nav):not(.pi-calendar-clear), .pi-button { box-sizing: border-box; min-height: 36px; padding: 7px 12px; border: 1px solid #d8d8d8; border-radius: 8px; background: white; color: #242424; font: inherit; font-size: 13px; cursor: pointer; }
+.pi-ui button:hover:not(:disabled), .pi-button:hover:not(:disabled) { background: #f5f5f5; }
+.pi-ui button:focus-visible, .pi-button:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-ui button:disabled, .pi-button:disabled { opacity: .45; cursor: not-allowed; }
+.pi-select { position: relative; min-width: 0; font-family: inherit; }
+.pi-select-trigger { box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; border: 1px solid #d8d8d8; border-radius: 8px; background: white; color: #242424; font: inherit; font-size: 13px; cursor: pointer; }
+.pi-select-trigger:hover:not(:disabled), .pi-select-trigger[aria-expanded="true"] { border-color: #aaa; background: #fafafa; }
+.pi-select-trigger:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-select-trigger:disabled { opacity: .45; cursor: not-allowed; }
+.pi-select-trigger[aria-invalid="true"] { border-color: #444; box-shadow: 0 0 0 1px #444; }
+.pi-select-trigger--compact { min-height: 26px; padding: 3px 7px; font-size: 11px; }
+.pi-select-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.pi-select-icon { width: 14px; height: 14px; flex: none; color: #888; }
+.pi-select-panel { box-sizing: border-box; position: absolute; z-index: 60; top: calc(100% + 5px); left: 0; min-width: 100%; width: max-content; max-width: min(320px, 80vw); padding: 4px; border: 1px solid #d8d8d8; border-radius: 10px; background: white; box-shadow: 0 6px 24px rgb(0 0 0 / 10%); }
+.pi-select-panel--above { top: auto; bottom: calc(100% + 5px); }
+.pi-select-options { max-height: 220px; overflow-y: auto; }
+.pi-select-option { box-sizing: border-box; display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 8px; border-radius: 6px; color: #242424; font-size: 12px; cursor: pointer; }
+.pi-select-option.is-active, .pi-select-option:hover { background: #f2f2f2; }
+.pi-select-option[aria-selected="true"] { font-weight: 600; }
+.pi-select-option.is-disabled { opacity: .4; cursor: default; }
+.pi-select-search { padding: 3px 4px 6px; border-bottom: 1px solid #e8e8e8; }
+.pi-select-search input, .pi-ui .pi-select-search input { box-sizing: border-box; width: 100%; min-height: 0; padding: 5px; border: 0; outline: none; background: transparent; font-size: 12px; }
+.pi-select-empty { padding: 10px; color: #888; font-size: 12px; }
+.pi-native-select { position: absolute !important; width: 1px !important; height: 1px !important; min-width: 0 !important; padding: 0 !important; border: 0 !important; opacity: 0 !important; pointer-events: none !important; }
+.pi-select-panel[hidden], .pi-select-search[hidden] { display: none !important; }
+.pi-dom-control { display: inline-block; min-width: 120px; vertical-align: middle; }
+.field > .pi-dom-control { display: block; width: 100%; }
+.field > .pi-date-control, .pi-date-control { display: block; width: 100%; min-width: 0; }
+.pi-date-control > input { box-sizing: border-box; width: 100%; padding-right: 70px; }
+.pi-date-trigger { position: absolute; top: 1px; right: 1px; width: auto; min-height: 34px; border-color: transparent; background: transparent; }
+.pi-date-trigger .pi-select-icon { display: none; }
+.pi-date-control .pi-select-panel { width: 238px; min-width: 238px; left: auto; right: 0; padding: 8px; }
+.pi-calendar-header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 6px; font-size: 12px; font-weight: 600; }
+.pi-calendar-header button, .pi-calendar-day { display: grid; place-items: center; min-width: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #242424; font: inherit; cursor: pointer; }
+.pi-calendar-header button:hover, .pi-calendar-day:hover { background: #f2f2f2; }
+.pi-calendar-header button:focus-visible, .pi-calendar-day:focus-visible { outline: 2px solid #777; outline-offset: -2px; }
+.pi-calendar-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; text-align: center; font-size: 12px; }
+.pi-calendar-week { padding: 5px 0; color: #888; font-size: 11px; }
+.pi-calendar-day.is-selected { background: #242424; color: white; }
+.pi-calendar-day:disabled { opacity: .35; cursor: not-allowed; }
+.pi-calendar-clear { display: block; width: 100%; margin-top: 6px; padding: 6px; border: 0; border-top: 1px solid #eee; background: transparent; color: #666; font: inherit; font-size: 12px; cursor: pointer; }
+.pi-calendar-clear:hover { color: #222; background: #f5f5f5; }
+.pi-dialog-backdrop { position: fixed; z-index: 100; inset: 0; display: grid; place-items: center; padding: 20px; background: rgb(0 0 0 / 32%); }
+.pi-dialog { box-sizing: border-box; width: min(100%, 420px); padding: 22px; border: 1px solid #dedede; border-radius: 12px; background: #fff; color: #242424; box-shadow: 0 12px 38px rgb(0 0 0 / 14%); font-family: inherit; }
+.pi-dialog-title { margin: 0; font-size: 15px; line-height: 1.5; font-weight: 600; }
+.pi-dialog-message { margin: 8px 0 0; color: #666; font-size: 13px; line-height: 1.6; }
+.pi-dialog-form { margin-top: 16px; }
+.pi-dialog-form > input { width: 100%; }
+.pi-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.pi-dialog-actions button { min-height: 34px; padding: 6px 14px; border: 1px solid #d8d8d8; border-radius: 8px; background: #fff; color: #242424; font: inherit; font-size: 13px; cursor: pointer; }
+.pi-dialog-actions .pi-dialog-confirm { border-color: #242424; background: #242424; color: #fff; }
+.pi-dialog-actions button:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-dialog-actions button:hover { filter: brightness(.94); }

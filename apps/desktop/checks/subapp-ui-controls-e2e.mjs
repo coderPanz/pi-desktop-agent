@@ -1,0 +1,72 @@
+/* global console, process, setTimeout, URL */
+import { app, BrowserWindow } from 'electron'
+import assert from 'node:assert/strict'
+import { cpSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+const root = process.env.PI_UI_CONTROL_ROOT
+if (!root) throw new Error('缺少控件检查的隔离目录。')
+const kit = fileURLToPath(new URL('../src/subapp-ui-kit', import.meta.url))
+app.setPath('userData', path.join(root, 'profile'))
+cpSync(path.join(kit, 'controls.js'), path.join(root, 'controls.js'))
+cpSync(path.join(kit, 'controls.css'), path.join(root, 'controls.css'))
+cpSync(path.join(kit, 'pi-icons.js'), path.join(root, 'pi-icons.js'))
+writeFileSync(path.join(root, 'index.html'), `<!doctype html><html lang="zh-CN"><head><link rel="stylesheet" href="./controls.css"></head><body>
+<form id="form"><label>状态<select id="status" data-pi-select><option value="a">待办</option><option value="b" disabled>禁用</option><option value="c">完成</option></select></label>
+<label class="field">日期<input id="date" data-pi-date type="text" min="2024-01-01" max="2026-12-31"></label></form>
+<button id="outside">外部</button><button id="icon-button" aria-label="编辑"><span data-pi-icon="edit"></span></button><script src="./controls.js"></script><script src="./pi-icons.js"></script><script>window.PiControls.mount();window.PiIcons.mount();window.changes=[];document.querySelector('#status').addEventListener('change', e=>changes.push(e.target.value))</script></body></html>`)
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+let win
+async function run() {
+  await app.whenReady()
+  win = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
+  await win.loadFile(path.join(root, 'index.html'))
+  const js = code => win.webContents.executeJavaScript(code)
+  assert.equal(await js(`document.querySelector('#icon-button svg').getAttribute('aria-hidden')`), 'true', '图标应作为装饰隐藏，按钮保留可访问名称')
+  assert.equal(await js(`document.querySelector('#icon-button svg').getAttribute('stroke-width')`), '1.75')
+  assert.equal(await js(`document.querySelector('#icon-button').getAttribute('aria-label')`), '编辑')
+  await js(`document.querySelector('[role=combobox]').click()`)
+  assert.equal(await js(`document.querySelector('[role=combobox]').getAttribute('aria-expanded')`), 'true')
+  await js(`document.querySelector('[role=combobox]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));document.querySelector('[role=combobox]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))`)
+  assert.equal(await js(`document.querySelector('#status').value`), 'c', '键盘跳过禁用选项并更新真实字段')
+  assert.equal(await js(`document.querySelector('#status').getAttribute('aria-hidden')`), 'true', '隐藏的原字段不应重复出现在无障碍树')
+  assert.deepEqual(await js('window.changes'), ['c'])
+  await js(`document.querySelector('[role=combobox]').click();document.querySelector('[role=combobox]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`)
+  assert.equal(await js(`document.querySelector('[role=combobox]').getAttribute('aria-expanded')`), 'false')
+  await js(`document.querySelector('#status').innerHTML='<option value="x">新选项</option><option value="y">另一项</option>';document.querySelector('#status').value='y';window.PiControls.refresh()`)
+  assert.equal(await js(`document.querySelector('#status + .pi-select button').textContent.trim()`), '另一项', '程序更新字段后可同步显示')
+  await js(`document.querySelector('#status').innerHTML=Array.from({length:12},(_,i)=>'<option value="'+i+'">选项'+i+'</option>').join('');window.PiControls.refresh();document.querySelector('#status + .pi-select button').click();const search=document.querySelector('.pi-select-search input');search.value='选项11';search.dispatchEvent(new Event('input',{bubbles:true}))`)
+  assert.equal(await js(`document.querySelectorAll('.pi-select-panel:not([hidden]) [role=option]').length`), 1, '搜索过滤选项')
+  await js(`document.querySelector('.pi-select-panel:not([hidden]) [role=option]').click()`)
+  assert.equal(await js(`document.querySelector('#status').value`), '11')
+  await js(`document.querySelector('#status').innerHTML='<option value="">请选择</option><option value="x">有效值</option>';document.querySelector('#status').required=true;window.PiControls.refresh();document.querySelector('#status').reportValidity()`)
+  assert.equal(await js(`document.activeElement.getAttribute('aria-label')`), '状态', '必填错误应聚焦可见选择器')
+  assert.equal(await js(`document.querySelector('#status + .pi-select button').getAttribute('aria-invalid')`), 'true')
+  await js(`document.querySelector('#status + .pi-select button').click();[...document.querySelectorAll('.pi-select-panel:not([hidden]) [role=option]')].find(e=>e.textContent==='有效值').click()`)
+  assert.equal(await js(`document.querySelector('#status + .pi-select button').hasAttribute('aria-invalid')`), false)
+  await js(`document.querySelector('#outside').focus();void window.PiControls.dialog({title:'修改名称',value:'原名称',maxLength:80}).then(value=>window.dialogResult=value)`)
+  assert.equal(await js(`document.activeElement.getAttribute('aria-label')`), '修改名称', '弹窗打开时聚焦输入框')
+  await js(`document.activeElement.value='新名称';document.querySelector('.pi-dialog-form').requestSubmit()`)
+  assert.equal(await js(`window.dialogResult`), '新名称', '提交保留输入值')
+  assert.equal(await js(`document.activeElement.id`), 'outside', '关闭弹窗后恢复焦点')
+  await js(`void window.PiControls.dialog({title:'确认重置',message:'当前数据将被替换'}).then(value=>window.dialogResult=value)`)
+  await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`)
+  assert.equal(await js(`window.dialogResult`), null, 'Escape 取消确认')
+  assert.equal(await js(`document.querySelector('[role=dialog]')`), null)
+  assert.equal(await js(`(()=>{const input=document.querySelector('#date').getBoundingClientRect(), button=document.querySelector('[aria-label="选择日期"]').getBoundingClientRect();return button.left>=input.left && button.right<=input.right})()`), true, '日期按钮应位于输入框内')
+  await js(`document.querySelector('[aria-label="选择日期"]').click()`)
+  assert.equal(await js(`document.querySelector('.pi-calendar-grid').getAttribute('role')`), 'grid')
+  await js(`document.querySelector('.pi-calendar-day:not(:disabled)').click()`)
+  assert.match(await js(`document.querySelector('#date').value`), /^\d{4}-\d{2}-\d{2}$/)
+  await js(`(()=>{const input=document.querySelector('#date');input.value='2025-02-29';input.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  assert.equal(await js(`document.querySelector('#date').checkValidity()`), false)
+  await js(`(()=>{const input=document.querySelector('#date');input.value='2024-02-29';input.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  assert.equal(await js(`document.querySelector('#date').checkValidity()`), true)
+  await js(`(()=>{const input=document.querySelector('#date');input.value='2027-01-01';input.dispatchEvent(new Event('input',{bubbles:true}))})()`)
+  assert.equal(await js(`document.querySelector('#date').checkValidity()`), false, '边界日期不可超出 max')
+  await js(`document.querySelector('[aria-label="选择日期"]').click();document.querySelector('.pi-calendar-clear').click()`)
+  assert.equal(await js(`document.querySelector('#date').value`), '')
+  await pause(20)
+  console.log('✓ SubApp 控件｜下拉键盘与数据绑定、动态选项、日期和范围校验通过')
+}
+run().then(() => { win?.destroy(); app.exit(0) }, error => { console.error(error); win?.destroy(); app.exit(1) })

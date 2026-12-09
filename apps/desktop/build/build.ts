@@ -93,6 +93,9 @@ async function buildSubappWorker(): Promise<void> {
   await mkdir(path.join(templateRoot, "ui"), { recursive: true })
   await mkdir(path.join(templateRoot, "service"), { recursive: true })
   await Promise.all(["manifest.json", "ui/index.html", "service/index.ts"].map(file => copyFile(path.join(exampleRoot, file), path.join(templateRoot, file))))
+  const kitRoot = path.join(directory, "templates/ui-kit")
+  await mkdir(kitRoot, { recursive: true })
+  await Promise.all(["controls.css", "controls.js", "Select.tsx", "pi-icon.tsx", "pi-icons.js", "pi-icons-license.txt"].map(file => copyFile(path.join(appRoot, "src/subapp-ui-kit", file), path.join(kitRoot, file))))
   if (process.platform === "darwin") {
     // Ship a descriptor-relative snapshot helper; never compile native code at application runtime.
     const result = await new Promise<number | null>((resolve, reject) => {
