@@ -33,13 +33,13 @@ export function BrowserPanel(props: {
   return (
     <aside aria-label="内置浏览器" className="flex min-h-0 min-w-0 basis-1/2 flex-col border-l border-divider bg-canvas">
       <div className="flex h-14 shrink-0 items-center gap-1 border-b border-divider bg-toolbar px-2">
-        <button aria-label="后退" title="后退" disabled={!props.state.canGoBack} onClick={() => props.onAction("back")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="chevron" className="size-4 rotate-180" /></button>
-        <button aria-label="前进" title="前进" disabled={!props.state.canGoForward} onClick={() => props.onAction("forward")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="chevron" className="size-4" /></button>
-        <button aria-label="刷新" title="刷新" onClick={() => props.onAction("reload")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="refresh" className={`size-3.5 ${props.state.loading ? "animate-spin" : ""}`} /></button>
+        <button aria-label="后退" data-tooltip="后退" disabled={!props.state.canGoBack} onClick={() => props.onAction("back")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="chevron" className="size-4 rotate-180" /></button>
+        <button aria-label="前进" data-tooltip="前进" disabled={!props.state.canGoForward} onClick={() => props.onAction("forward")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="chevron" className="size-4" /></button>
+        <button aria-label="刷新" data-tooltip="刷新" onClick={() => props.onAction("reload")} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="refresh" className={`size-3.5 ${props.state.loading ? "animate-spin" : ""}`} /></button>
         <form className="min-w-0 flex-1" onSubmit={event => { event.preventDefault(); props.onNavigate(address); setEditing(false) }}>
-          <input aria-label="网址" placeholder="输入网址" value={address} onChange={event => { setEditing(true); setAddress(event.target.value) }} onBlur={() => setEditing(false)} className="h-8 w-full rounded-lg border border-control-border bg-surface px-2.5 text-[12px] text-primary outline-none focus:border-accent" />
+          <input aria-label="网址" placeholder="输入网址" value={address} onChange={event => { setEditing(true); setAddress(event.target.value) }} onBlur={() => setEditing(false)} className="pi-field pi-field--compact" />
         </form>
-        <button aria-label="关闭浏览器" title="关闭浏览器" onClick={props.onClose} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="close" className="size-3.5" /></button>
+        <button aria-label="关闭浏览器" data-tooltip="关闭浏览器" onClick={props.onClose} className="flex size-8 shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-hover"><Icon name="close" className="size-3.5" /></button>
       </div>
       {props.state.error === undefined ? null : <p role="alert" className="shrink-0 border-b border-divider bg-danger-soft px-3 py-2 text-[12px] text-danger">{props.state.error}</p>}
       <div ref={body} className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-tertiary">

@@ -158,7 +158,7 @@ export function InlineFileEditor({ path, onSaved }: InlineFileEditorProps) {
     <div className="mt-1">
       <textarea
         aria-label={`编辑 ${path}`}
-        className="max-h-80 min-h-24 w-full resize-y rounded-lg border border-control-border bg-canvas px-2.5 py-2 font-mono text-[11px] leading-5 text-primary outline-none focus:border-accent/60"
+        className="pi-field pi-field--editor max-h-80 min-h-24 resize-y"
         spellCheck={false}
         value={content}
         onChange={event => change(event.target.value)}

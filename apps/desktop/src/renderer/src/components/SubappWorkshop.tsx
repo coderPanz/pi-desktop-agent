@@ -28,13 +28,13 @@ export function SubappWorkshop(props: {
   return (
     <>
       <div className="pi-titlebar flex h-14 shrink-0 items-center gap-3 border-b border-divider px-6 text-[11px] text-tertiary">
-        <Icon name="sparkles" className="size-3.5 text-accent" />
+        <Icon name="subapp" className="size-3.5 text-accent" />
         <span className="font-medium text-secondary">应用工坊</span>
         <span className="rounded-full bg-subtle px-2 py-0.5">已安装 {installationCount}</span>
         <button
           className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-secondary hover:bg-hover hover:text-accent"
           onClick={props.onRefresh}
-          title="刷新子应用列表"
+          data-tooltip="刷新子应用列表"
         >
           <Icon name="refresh" className="size-3" />
           刷新
@@ -89,10 +89,10 @@ export function SubappWorkshop(props: {
                       <button
                         className="min-w-0 flex-1 text-left disabled:cursor-not-allowed disabled:opacity-50"
                         disabled={installation.state !== "ready"}
-                        title={`Package hash: ${installation.packageHash}`}
+                        data-tooltip={`Package hash: ${installation.packageHash}`}
                         onClick={() => props.onOpenInstallation(installation)}
                       >
-                        <span className="block truncate font-medium">{installation.packageId} <span className="font-normal text-secondary">v{installation.packageVersion}</span></span>
+                        <span className="block truncate font-medium">{installation.displayName ?? installation.packageId} <span className="font-normal text-secondary">v{installation.packageVersion}</span></span>
                         <span className="mt-1 block text-[11px] text-tertiary">{installation.state} · {new Date(installation.updatedAt).toLocaleString()}</span>
                       </button>
                       <button
@@ -110,11 +110,12 @@ export function SubappWorkshop(props: {
                         {installation.grant.capabilities.filter(capability => capability !== "network.fetch" && capability !== "network.directFetch").map((capability) => (
                           <button
                             key={capability}
-                            className="rounded bg-toolbar px-1.5 py-0.5 text-[10px] text-secondary hover:text-primary"
-                            title="撤销此权限"
+                            className="inline-flex items-center gap-1 rounded bg-toolbar px-1.5 py-0.5 text-[10px] text-secondary hover:text-primary"
+                            aria-label={`撤销 ${capability} 权限`}
+                            data-tooltip="撤销此权限"
                             onClick={() => props.onRevokeCapability(installation.installationId, capability)}
                           >
-                            {capability} ×
+                            {capability}<Icon name="close" className="size-3" />
                           </button>
                         ))}
                       </div>

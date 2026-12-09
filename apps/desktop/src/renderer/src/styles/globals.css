@@ -94,11 +94,66 @@ button, a, summary {
 :where(details > summary, button[aria-expanded]):focus-visible { outline-offset: -2px; }
 button:disabled { opacity: .4; }
 
+/* 公共表单控件：使用语义输入与自绘选中态，避免依赖系统外观。 */
+.pi-field {
+  width: 100%; min-height: 36px; border: 1px solid var(--pi-control-border); border-radius: 8px;
+  background: var(--pi-surface); color: var(--pi-text); font: inherit; font-size: 13px; padding: 7px 10px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.pi-field:hover:not(:disabled) { border-color: #b9b9b9; }
+.pi-field:focus-visible { outline: none; border-color: #777; box-shadow: 0 0 0 2px rgb(0 0 0 / 7%); }
+.pi-field[aria-invalid="true"] { border-color: #444; box-shadow: 0 0 0 1px #444; }
+.pi-field:disabled { opacity: .5; cursor: not-allowed; }
+.pi-field--compact { min-height: 32px; padding: 5px 10px; font-size: 12px; }
+.pi-field--rename { min-height: 28px; padding: 4px 8px; }
+.pi-field--editor { min-height: 6rem; max-height: 20rem; background: var(--pi-canvas); font-family: var(--font-mono); font-size: 11px; line-height: 1.25rem; }
+.pi-choice { appearance: none; display: inline-grid; place-content: center; width: 16px; height: 16px; flex: none; margin: 0; border: 1px solid #b8b8b8; background: white; color: white; cursor: pointer; }
+.pi-choice[type="checkbox"] { border-radius: 4px; }
+.pi-choice[type="radio"] { border-radius: 50%; }
+.pi-choice:checked { background: #242424; border-color: #242424; }
+.pi-choice:checked::before { content: ""; width: 8px; height: 8px; background: currentColor; }
+.pi-choice[type="checkbox"]:checked::before { clip-path: polygon(14% 44%, 0 60%, 38% 100%, 100% 20%, 84% 6%, 36% 68%); }
+.pi-choice[type="radio"]:checked::before { width: 6px; height: 6px; border-radius: 50%; }
+.pi-choice:hover:not(:disabled) { border-color: #555; }
+.pi-choice:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-choice:disabled { opacity: .45; cursor: not-allowed; }
+.pi-switch { appearance: none; width: 32px; height: 18px; flex: none; padding: 2px; border: 0; border-radius: 999px; background: #ccc; cursor: pointer; transition: background 140ms ease; }
+.pi-switch::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; transition: transform 140ms ease; }
+.pi-switch:checked { background: #242424; }
+.pi-switch:checked::before { transform: translateX(14px); }
+.pi-switch:focus-visible { outline: 2px solid #777; outline-offset: 2px; }
+.pi-switch:disabled { opacity: .45; cursor: not-allowed; }
+.pi-range { appearance: none; height: 4px; border-radius: 999px; background: #dedede; }
+.pi-range::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border: 1px solid #333; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(0 0 0 / 15%); }
+.pi-range:focus-visible { outline: 2px solid #777; outline-offset: 4px; }
+.pi-select { position: relative; min-width: 0; }
+.pi-select-trigger { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; border: 1px solid var(--pi-control-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); font-size: 13px; }
+.pi-select-trigger:hover:not(:disabled), .pi-select-trigger[aria-expanded="true"] { border-color: #b9b9b9; background: #fafafa; }
+.pi-select-trigger--compact { min-height: 26px; padding: 3px 7px; font-size: 11px; }
+.pi-select-label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.pi-select-icon { width: 14px; height: 14px; flex: none; color: #888; }
+.pi-select-panel { position: absolute; z-index: 60; top: calc(100% + 5px); left: 0; min-width: 100%; width: max-content; max-width: min(320px, 80vw); padding: 4px; border: 1px solid var(--pi-control-border); border-radius: 10px; background: var(--pi-surface); box-shadow: 0 6px 24px rgb(0 0 0 / 10%); }
+.pi-select-panel--above { top: auto; bottom: calc(100% + 5px); }
+.pi-select-options { max-height: 220px; overflow-y: auto; }
+.pi-select-option { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 6px 8px; border-radius: 6px; color: var(--pi-text); font-size: 12px; cursor: pointer; }
+.pi-select-option.is-active, .pi-select-option:hover { background: var(--pi-hover); }
+.pi-select-option.is-disabled { opacity: .4; cursor: default; }
+.pi-select-search { padding: 3px 4px 6px; border-bottom: 1px solid var(--pi-divider); }
+.pi-select-search input { width: 100%; padding: 5px; outline: none; background: transparent; font-size: 12px; }
+.pi-select-empty { padding: 10px; color: var(--pi-tertiary); font-size: 12px; }
+.pi-tooltip { position: fixed; z-index: 120; max-width: min(300px, calc(100vw - 16px)); padding: 6px 9px; border: 1px solid #ddd; border-radius: 7px; background: #fff; color: #333; box-shadow: 0 4px 14px rgb(0 0 0 / 10%); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; pointer-events: none; }
+
 /* macOS 红黄绿按钮留在原生窗口层；品牌行可拖动，侧栏内容与按钮不可拖动。 */
 .pi-titlebar { -webkit-app-region: drag; }
 .pi-sidebar-topbar {
   height: 32px;
   -webkit-app-region: drag;
+}
+.pi-composer {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 3%), 0 8px 24px rgb(0 0 0 / 4%);
+}
+.pi-composer:focus-within {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 3%), 0 8px 24px rgb(0 0 0 / 5%);
 }
 .pi-app[data-platform="darwin"] .pi-sidebar-topbar {
   height: 42px;

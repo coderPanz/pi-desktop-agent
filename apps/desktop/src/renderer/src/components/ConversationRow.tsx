@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import type { ConversationId, ConversationSummary } from "@pi/shared-types"
 
@@ -49,6 +49,10 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
   const cancelled = useRef(false)
   const stamp = relativeTime(item.updatedAt, now)
 
+  useEffect(() => {
+    if (active) row.current?.scrollIntoView({ block: "nearest" })
+  }, [active])
+
   const commitRename = (): void => {
     const next = (input.current?.value ?? "").trim()
     setRenaming(false)
@@ -85,7 +89,7 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
             defaultValue={item.title ?? ""}
             maxLength={24}
             aria-label={`重命名会话 #${item.id}`}
-            className="min-w-0 flex-1 rounded-md border border-accent/40 bg-surface px-2 py-1 text-[13px] text-primary outline-none focus:border-accent"
+            className="pi-field pi-field--rename min-w-0 flex-1"
             onFocus={(event) => event.currentTarget.select()}
             onBlur={() => {
               if (cancelled.current) {
@@ -108,18 +112,18 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
             data-conversation-id={item.id}
             data-depth={depth}
             aria-pressed={active}
-            title={hintOf(item)}
-            className={`flex min-w-0 flex-1 items-start gap-2.5 py-2.5 pr-1 text-left ${active ? "text-accent" : "text-secondary"}`}
+            data-tooltip={hintOf(item)}
+            className={`flex min-w-0 flex-1 items-start gap-2 py-2 pr-1 text-left ${active ? "text-primary" : "text-secondary hover:text-primary"}`}
             onClick={() => actions.select(item.id)}
           >
             {/* 图标表示「这一条自己是不是分叉」，子会话由左侧箭头表示 */}
-            <Icon name={item.parent === undefined ? "message" : "branch"} className="mt-0.5" />
+            <Icon name={item.parent === undefined ? "message" : "branch"} className="mt-0.5 size-3.5 text-tertiary" />
             <span className="min-w-0 flex-1">
               {/* 标题（第一条用户消息 / 它的摘要）+ 右侧时间节点；完整 id 与分叉来源挂在 title 提示上 */}
               <span className="flex items-baseline gap-2">
                 <span className="flex min-w-0 flex-1 items-baseline gap-1">
                   {item.pinned ? <Icon name="pin" className="size-3 shrink-0 self-center text-accent" /> : null}
-                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
+                  <span className={`min-w-0 flex-1 truncate text-[12px] ${active ? "font-semibold" : "font-medium"}`}>
                     {item.title ?? `会话 #${item.id}`}
                   </span>
                 </span>
@@ -141,7 +145,7 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
             aria-label={`会话 #${item.id} 的操作`}
             aria-haspopup="menu"
             aria-expanded={menu !== undefined}
-            title="删除 / 置顶 / 重命名"
+            data-tooltip="删除 / 置顶 / 重命名"
             className={`mt-0.5 mr-1 rounded-md p-1.5 text-secondary hover:bg-hover hover:text-primary focus-visible:opacity-100 ${menu === undefined ? "opacity-0 group-hover:opacity-100" : "bg-hover opacity-100"}`}
             onClick={(event) => {
               if (menu !== undefined) {
@@ -151,7 +155,7 @@ export function ConversationRow({ item, active, deletable, deleteBlockedReason, 
               setMenu(event.currentTarget.getBoundingClientRect())
             }}
           >
-            <Icon name="more" className="size-5" strokeWidth={2.8} />
+            <Icon name="more" className="size-5" />
           </button>
         </>
       )}

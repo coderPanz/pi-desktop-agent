@@ -124,6 +124,7 @@ export function App() {
   const now = useNow()
   // 「新建会话」只在动作在飞时置灰；当前会话还是空草稿时按钮照旧可点，只是点了不再新建（见 create）
   const createDisabled = unavailable || busyAction !== undefined
+  const conversationVisible = !subapps.workshopOpen && subapps.activeId === undefined
 
   const send = async (text: string, images: readonly ChatImage[]): Promise<boolean> => {
     if (selected === undefined) return false
@@ -189,7 +190,7 @@ export function App() {
                 className="shrink-0 rounded-lg border border-warning/25 px-2.5 py-1 font-medium hover:bg-warning/10 disabled:opacity-50"
                 disabled={unavailable || busyAction !== undefined}
                 onClick={retry}
-                title="用同样的输入重新提交"
+                data-tooltip="用同样的输入重新提交"
               >
                 {busyAction === "重试" ? "重试中…" : "重试"}
               </button>
@@ -212,8 +213,8 @@ export function App() {
         <aside
           aria-label="会话侧栏"
           className={sidebarCollapsed
-            ? "flex min-h-0 flex-col items-center border-r border-divider bg-sidebar pb-3 backdrop-blur-xl"
-            : "flex min-h-0 flex-col border-r border-divider bg-sidebar px-3.5 pb-4 backdrop-blur-xl"}
+            ? "flex min-h-0 flex-col items-center border-r border-divider bg-sidebar pb-3"
+            : "flex min-h-0 flex-col border-r border-divider bg-sidebar px-3 pb-3"}
         >
           {sidebarCollapsed ? (
             <>
@@ -221,39 +222,49 @@ export function App() {
                 <SidebarCollapseButton collapsed onClick={() => setSidebarCollapsed(false)} />
               </div>
               <button
-                className="mt-2 flex size-9 items-center justify-center rounded-xl bg-surface text-accent shadow-control hover:bg-canvas"
+                className="mt-2 flex size-9 items-center justify-center rounded-lg text-primary hover:bg-hover active:bg-selection"
                 aria-label="新建会话"
-                title="新建会话"
+                data-tooltip="新建会话"
                 disabled={createDisabled}
                 onClick={create}
               >
                 <Icon name="plus" className="size-4" />
               </button>
               <button
-                className={`mt-2 flex size-9 items-center justify-center rounded-xl ${subapps.workshopOpen ? "bg-selection text-accent" : "text-secondary hover:bg-hover hover:text-accent"}`}
+                className={`mt-1 flex size-9 items-center justify-center rounded-lg ${conversationVisible ? "bg-selection text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
+                aria-label="返回当前会话"
+                aria-current={conversationVisible ? "page" : undefined}
+                data-tooltip="返回当前会话"
+                disabled={selected === undefined}
+                onClick={() => { if (selected !== undefined) select(selected) }}
+              >
+                <Icon name="message" className="size-4" />
+              </button>
+              <button
+                className={`mt-1 flex size-9 items-center justify-center rounded-lg ${subapps.workshopOpen ? "bg-selection text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
                 aria-label="应用工坊"
-                title="应用工坊"
+                data-tooltip="应用工坊"
                 onClick={openWorkshop}
               >
-                <Icon name="sparkles" className="size-4" />
+                <Icon name="subapp" className="size-4" />
               </button>
               <div className="mt-2 flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto py-1">
                 {subapps.installations?.map(installation => (
                   <button
                     key={installation.installationId}
                     className={`flex size-8 shrink-0 items-center justify-center rounded-lg ${subapps.activeId === installation.installationId ? "bg-selection text-accent" : "text-tertiary hover:bg-hover hover:text-primary"}`}
-                    aria-label={installation.packageId}
-                    title={installation.packageId}
+                    aria-label={installation.displayName ?? installation.packageId}
+                    data-tooltip={installation.displayName ?? installation.packageId}
                     onClick={() => openSubapp(installation)}
                   >
-                    <span className="text-[11px] font-semibold">{installation.packageId.slice(0, 1).toUpperCase()}</span>
+                    <span className="text-[11px] font-semibold">{(installation.displayName ?? installation.packageId).slice(0, 1).toUpperCase()}</span>
                   </button>
                 ))}
               </div>
               <button
                 className="mt-2 flex size-9 shrink-0 items-center justify-center rounded-xl text-secondary hover:bg-hover hover:text-accent"
                 aria-label="设置"
-                title="设置"
+                data-tooltip="设置"
                 onClick={() => setSettingsOpen(true)}
               >
                 <Icon name="gear" className="size-4" />
@@ -261,43 +272,44 @@ export function App() {
             </>
           ) : (
             <>
-              {/* 顶部拖动区同时承载侧栏切换按钮，品牌行保持独立。 */}
+              {/* 保留原生窗口拖动区与侧栏切换。 */}
               <div className="pi-sidebar-topbar flex shrink-0 items-center justify-end">
                 <SidebarCollapseButton collapsed={false} onClick={() => setSidebarCollapsed(true)} />
               </div>
-              <div className="pi-titlebar mb-4 flex h-11 shrink-0 items-center gap-3 px-1">
-                <AssistantAvatar className="size-9 rounded-xl" />
+              <div className="pi-titlebar mb-3 flex h-10 shrink-0 items-center gap-2.5 px-2">
+                <AssistantAvatar className="size-8" />
                 <div className="min-w-0">
-                  <h1 className="truncate text-[15px] font-semibold tracking-tight">WorkPi</h1>
-                  <p className="mt-0.5 text-[10px] tracking-wide text-tertiary">你的 AI 工作空间</p>
+                  <h1 className="truncate text-[14px] font-semibold tracking-tight">WorkPi</h1>
+                  <p className="text-[10px] text-tertiary">你的 AI 工作空间</p>
                 </div>
               </div>
           {/* 侧栏第一行：新建会话。当前会话还没开始（没有标题）时它就是那个草稿，再点无效，但按钮保持正常样式。 */}
           <button
-            className={`flex w-full items-center gap-2.5 rounded-xl border border-control-border bg-surface px-3 py-2.5 text-left text-[12px] font-medium shadow-control active:bg-subtle ${createDisabled ? "text-tertiary shadow-none" : "text-primary hover:border-accent/30 hover:text-accent"}`}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] font-medium active:bg-selection ${draftOpen && conversationVisible ? "bg-selection text-primary" : "text-primary hover:bg-hover"}`}
             disabled={createDisabled}
+            aria-current={draftOpen && conversationVisible ? "page" : undefined}
             onClick={create}
-            title={
+            data-tooltip={
               draftOpen
                 ? "当前会话还没开始：先发一条消息，再新建"
                 : "新建一个空会话"
             }
           >
-            <Icon name="plus" className={`size-3.5 ${createDisabled ? "text-tertiary" : "text-accent"}`} />
+            <Icon name="plus" className="size-4" />
             新建会话
           </button>
-          <div className="mt-5">
+          <div className="mt-1 shrink-0">
             <div className="flex items-center">
             <button
-              className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[12px] font-medium ${subapps.workshopOpen ? "bg-selection text-accent" : "text-secondary hover:bg-hover hover:text-primary"}`}
+              className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] font-medium ${subapps.workshopOpen ? "bg-selection text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
               aria-current={subapps.workshopOpen ? "page" : undefined}
               onClick={openWorkshop}
-              title="打开应用工坊"
+              data-tooltip="打开应用工坊"
             >
-              <Icon name="sparkles" className="size-3.5 text-accent" />
+              <Icon name="subapp" className="size-4" />
               <span className="min-w-0 flex-1">应用工坊</span>
               {subapps.installations === undefined || subapps.installations.length === 0 ? null : (
-                <span className="rounded-full bg-accent/10 px-1.5 py-0.5 text-[10px] tabular-nums text-accent">{subapps.installations.length}</span>
+                <span className="text-[11px] tabular-nums text-tertiary">{subapps.installations.length}</span>
               )}
             </button>
             <button
@@ -310,7 +322,7 @@ export function App() {
                 <Icon name="chevron" className={`size-3 transition-transform ${subapps.expanded ? "rotate-90" : ""}`} />
               </button>
             </div>
-            {subapps.expanded ? <SubappSidebarMenu
+            {subapps.expanded ? <div className="max-h-[min(24vh,168px)] overflow-y-auto"><SubappSidebarMenu
               installations={subapps.installations}
               activeId={subapps.activeId}
               workshopActive={subapps.workshopOpen}
@@ -318,13 +330,14 @@ export function App() {
               onOpenApp={openSubapp}
               onCloseApp={subapps.closeApp}
               onReloadApp={subapps.reloadApp}
+              onRenameApp={subapps.renameApp}
               onUninstallApp={subapps.uninstallApp}
               uninstallingId={subapps.uninstallingId}
-            /> : null}
+            /></div> : null}
           </div>
 
-          <div className="mt-6 flex items-center justify-between px-3">
-            <h2 className="text-[11px] font-semibold tracking-wide text-tertiary">最近会话</h2>
+          <div className="mt-5 flex shrink-0 items-center justify-between px-3">
+            <h2 className="text-[11px] font-medium text-tertiary">最近会话</h2>
           </div>
 
           <div
@@ -338,7 +351,7 @@ export function App() {
             ) : (
               <ConversationTree
                 items={recent}
-                selected={selected}
+                selected={conversationVisible ? selected : undefined}
                 collapsed={collapsed}
                 actions={{ select, delete: remove, rename, pin, toggle }}
                 now={now}
@@ -347,9 +360,9 @@ export function App() {
           </div>
 
           <button
-            className="mt-3 flex w-full shrink-0 items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-[12px] font-medium text-secondary hover:bg-hover hover:text-primary"
+            className="mt-2 flex w-full shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13px] font-medium text-secondary hover:bg-hover hover:text-primary"
             onClick={() => setSettingsOpen(true)}
-            title="模型与密钥设置"
+            data-tooltip="模型与密钥设置"
           >
             <Icon name="gear" className="size-3.5 text-tertiary" />
             设置
@@ -395,7 +408,7 @@ export function App() {
           <div className="pi-titlebar flex h-14 shrink-0 items-center gap-2 border-b border-divider px-6">
             <Icon name="message" className="size-4 text-tertiary" />
             <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-secondary">{host.conversations.find(item => item.id === selected)?.title ?? "新会话"}</span>
-            <button aria-label="打开浏览器" title="打开浏览器" onClick={() => browser.show()} className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] ${browser.open ? "border-accent/20 bg-selection text-accent" : "border-transparent text-secondary hover:bg-hover hover:text-primary"}`}>
+            <button aria-label="打开浏览器" data-tooltip="打开浏览器" onClick={() => browser.show()} className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] ${browser.open ? "border-accent/20 bg-selection text-accent" : "border-transparent text-secondary hover:bg-hover hover:text-primary"}`}>
               <Icon name="globe" className="size-3.5" />浏览器
             </button>
           </div>
@@ -468,7 +481,7 @@ function SidebarCollapseButton(props: { readonly collapsed: boolean; readonly on
       type="button"
       aria-label={props.collapsed ? "展开侧栏" : "收起侧栏"}
       aria-expanded={!props.collapsed}
-      title={props.collapsed ? "展开侧栏" : "收起侧栏"}
+      data-tooltip={props.collapsed ? "展开侧栏" : "收起侧栏"}
       className={props.collapsed
         ? "flex size-9 shrink-0 items-center justify-center rounded-xl text-secondary hover:bg-hover hover:text-primary"
         : "flex size-7 shrink-0 items-center justify-center rounded-lg text-tertiary hover:bg-hover hover:text-primary"}

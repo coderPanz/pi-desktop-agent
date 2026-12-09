@@ -125,7 +125,72 @@ async function run(): Promise<void> {
     await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
     await waitFor(async () => await web.executeJavaScript("window.imageCheck.sent.length === 3") as boolean, "图文混合消息未发送")
     assert.deepEqual(await web.executeJavaScript("window.imageCheck.sent[2]"), { text: "请分析图片", images: [image] })
-    console.log("✓ 图片粘贴、图文发送、删除、失败保留、模型请求、历史恢复和图片会话标题通过")
+
+    await web.executeJavaScript(`(() => {
+      const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), c => c.charCodeAt(0));
+      const files = new DataTransfer(); files.items.add(new File([bytes], 'selected.png', {type:'image/png'}));
+      const input = document.querySelector('input[type=file]');
+      input.files = files.files; input.dispatchEvent(new Event('change', {bubbles:true}));
+    })()`)
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'img[alt="待发送图片 1"]\')') as boolean, "选择图片后未显示预览")
+    await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript("window.imageCheck.sent.length === 4") as boolean, "选择的图片未发送")
+    assert.deepEqual(await web.executeJavaScript("window.imageCheck.sent[3]"), { text: "", images: [image] })
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector(\'img[alt="待发送图片 1"]\')') as boolean, "发送后选择的图片未清除")
+
+    const initialHeight = await web.executeJavaScript('document.querySelector("textarea").getBoundingClientRect().height') as number
+    await web.executeJavaScript(`(() => {
+      const input = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(input, '第一行\\n第二行\\n第三行\\n第四行\\n第五行'); input.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`)
+    await waitFor(async () => await web.executeJavaScript(`document.querySelector('textarea').getBoundingClientRect().height > ${initialHeight}`) as boolean, "多行输入没有自动增高")
+    await web.executeJavaScript(`(() => {
+      const input = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(input, ''); input.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`)
+    await waitFor(async () => await web.executeJavaScript(`document.querySelector('textarea').getBoundingClientRect().height <= ${initialHeight}`) as boolean, "清空后输入框没有恢复高度")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="选择模型与思考强度"]\').click()')
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[aria-label="当前会话模型"]\')') as boolean, "模型选择器没有打开")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话模型"]\').click()')
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[aria-label="搜索当前会话模型"]\')') as boolean, "模型搜索没有打开")
+    await web.executeJavaScript(`(() => {
+      const search = document.querySelector('[aria-label="搜索当前会话模型"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(search, '第二个'); search.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`)
+    await waitFor(async () => await web.executeJavaScript('document.querySelectorAll(\'[role="option"]\').length === 1') as boolean, "模型搜索没有过滤选项")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="搜索当前会话模型"]\').dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript('document.querySelector(\'[aria-label="选择模型与思考强度"]\').textContent.includes("第二个模型")') as boolean, "模型切换后没有更新")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话模型"]\').click()')
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[aria-label="搜索当前会话模型"]\')') as boolean, "模型菜单没有重新打开")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="搜索当前会话模型"]\').dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true, cancelable:true}))')
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话模型"]\').getAttribute("aria-expanded")'), "false", "Escape 应关闭下拉菜单")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="打开测试设置"]\').focus()')
+    await waitFor(async () => await web.executeJavaScript('document.querySelector(\'[role="tooltip"]\')?.textContent === "测试设置提示"') as boolean, "键盘焦点没有显示统一提示")
+    await web.executeJavaScript('document.querySelector(\'[aria-label="打开测试设置"]\').click()')
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[role="dialog"][aria-label="模型设置"]\')') as boolean, "模型设置没有打开")
+    await waitFor(async () => await web.executeJavaScript('document.activeElement.getAttribute("aria-label") === "关闭"') as boolean, "弹窗没有获得焦点")
+    await web.executeJavaScript('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key:"Tab", shiftKey:true, bubbles:true, cancelable:true}))')
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[role="dialog"]\').contains(document.activeElement)'), true, "键盘焦点应停留在弹窗中")
+    await web.executeJavaScript('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector(\'[role="dialog"]\')') as boolean, "Escape 应关闭设置弹窗")
+    assert.equal(await web.executeJavaScript('document.activeElement.getAttribute("aria-label")'), "打开测试设置", "关闭弹窗后应恢复焦点")
+    await web.executeJavaScript('window.imageCheck.setRunning(true)')
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[aria-label="停止生成"]\')') as boolean, "生成时没有停止入口")
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[aria-label="选择模型与思考强度"]\').disabled'), true, "生成中应禁用模型切换")
+    await web.executeJavaScript(`(() => {
+      const input = document.querySelector('textarea');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(input, '排队消息'); input.dispatchEvent(new Event('input', {bubbles:true}));
+      document.querySelector('[aria-label="停止生成"]').click();
+    })()`)
+    assert.equal(await web.executeJavaScript("window.imageCheck.aborted"), 1, "停止按钮没有触发中断")
+    await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript("window.imageCheck.sent.length === 5") as boolean, "生成中无法提交排队消息")
+    assert.deepEqual(await web.executeJavaScript("window.imageCheck.sent[4]"), { text: "排队消息", images: [] })
+    console.log("✓ 图片粘贴与选择、多行输入、模型切换、生成时停止和排队发送、模型请求及历史恢复通过")
   } finally {
     window?.destroy()
     await runtime?.close()

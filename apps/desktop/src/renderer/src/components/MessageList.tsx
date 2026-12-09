@@ -75,7 +75,7 @@ export function MessageList({ snapshot, running, tools, queued, installations, i
         <div ref={content} className={`mx-auto w-full max-w-[var(--pi-content-max)] px-6 py-10 ${empty ? "flex min-h-full flex-col items-center justify-center" : "space-y-8"}`}>
           {empty ? (
             <div className="max-w-80 pb-8 text-center">
-              <AssistantAvatar className="mx-auto mb-6 size-16 rounded-2xl shadow-control" />
+              <AssistantAvatar className="mx-auto mb-6 size-16 shadow-control" />
               <p className="text-[11px] font-semibold tracking-[0.16em] text-accent">WORKPI</p>
               <h2 className="mt-2 text-[23px] font-semibold tracking-tight text-primary">今天想完成什么？</h2>
               <p className="mt-3 text-[13px] leading-6 text-secondary">{snapshot === undefined ? "正在准备工作区…" : "从一个想法开始，我会在你的工作区中协助你。"}</p>

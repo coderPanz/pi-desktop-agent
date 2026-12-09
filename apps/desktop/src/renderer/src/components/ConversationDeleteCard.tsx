@@ -7,7 +7,7 @@ const HEIGHT = 168
 const GAP = 10
 
 export type ConversationDeleteCardProps = {
-  /** 要删除的那一行的位置（视口坐标）：卡片贴在它右侧，箭头指向这一行。 */
+  /** 要删除的那一行的位置（视口坐标）。 */
   readonly anchor: DOMRect
   readonly onCancel: () => void
   readonly onConfirm: () => void
@@ -49,25 +49,23 @@ export function ConversationDeleteCard({ anchor, onCancel, onConfirm }: Conversa
     cancelButton.current?.focus()
   }, [])
 
-  const spaceRight = window.innerWidth - anchor.right - GAP - 8
-  const flipLeft = spaceRight < WIDTH
-  const left = flipLeft ? Math.max(8, anchor.left - WIDTH - GAP) : anchor.right + GAP
-  const top = Math.max(8, Math.min(anchor.top - 8, window.innerHeight - HEIGHT - 8))
+  // 子应用是独立的原生视图，会盖住主窗口 DOM。确认卡片必须留在侧栏内。
+  const sidebar = document.querySelector<HTMLElement>('aside[aria-label="会话侧栏"]')?.getBoundingClientRect()
+  const leftEdge = (sidebar?.left ?? 0) + 8
+  const rightEdge = (sidebar?.right ?? window.innerWidth) - 8
+  const width = Math.min(WIDTH, Math.max(1, rightEdge - leftEdge))
+  const left = Math.max(leftEdge, Math.min(anchor.right - width, rightEdge - width))
+  const below = anchor.bottom + GAP
+  const top = below + HEIGHT > window.innerHeight - 8 ? Math.max(8, anchor.top - HEIGHT - GAP) : below
 
   return createPortal(
     <div
       ref={ref}
       role="alertdialog"
       aria-label="确认删除会话"
-      style={{ top, left, width: WIDTH }}
+      style={{ top, left, width, maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
       className="fixed z-50 rounded-2xl border border-divider bg-surface p-4 shadow-control"
     >
-      {/* 指向那一行的小箭头：贴着卡片左（或被翻到左侧时的右）边缘 */}
-      <span
-        aria-hidden="true"
-        style={flipLeft ? { right: -5.5, top: 18 } : { left: -5.5, top: 18 }}
-        className={`absolute size-2.5 rotate-45 border-divider bg-surface ${flipLeft ? "border-t border-r" : "border-b border-l"}`}
-      />
       <p className="text-[14px] font-semibold text-primary">删除该会话？</p>
       <p className="mt-2 text-[12.5px] leading-6 text-secondary">
         删除后，这个会话的聊天记录会从本机数据里一并清除，且无法恢复。

@@ -4,10 +4,11 @@
  * 规则由主进程决定：环境变量优先时（locked）不允许改；密钥只显示“已保存/来自环境变量”，不回显。
  * 保存后只影响新会话——旧会话保持原模型，这里明确写出来，避免“改了没生效”的误解。
  */
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { ModelSettingsView } from "@pi/shared-types"
 
 import { Icon } from "./Icon.tsx"
+import { useDialogFocus } from "../hooks/useDialogFocus.ts"
 
 export type ModelSettingsDialogProps = {
   readonly view: ModelSettingsView | undefined
@@ -24,6 +25,9 @@ export function ModelSettingsDialog({ view, disabled, onClose, onSave, onClearKe
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>(undefined)
   const [saved, setSaved] = useState(false)
+  const dialog = useRef<HTMLDivElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  useDialogFocus(dialog, closeButton, onClose)
 
   // 打开时用当前生效值填充；密钥永远留空（不回显）。
   useEffect(() => {
@@ -60,14 +64,14 @@ export function ModelSettingsDialog({ view, disabled, onClose, onSave, onClearKe
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="模型设置" onMouseDown={onClose}>
+    <div ref={dialog} className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="模型设置" tabIndex={-1} onMouseDown={onClose}>
       <div className="max-h-full w-full max-w-[440px] overflow-y-auto rounded-2xl border border-divider bg-surface p-6 shadow-xl" onMouseDown={event => event.stopPropagation()}>
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-[17px] font-semibold tracking-tight text-primary">模型设置</h2>
             <p className="mt-1 text-[12px] text-tertiary">配置 WorkPi 使用的模型与连接</p>
           </div>
-          <button className="rounded p-1 text-tertiary hover:bg-hover hover:text-primary" aria-label="关闭" onClick={onClose}>
+          <button ref={closeButton} className="rounded p-1 text-tertiary hover:bg-hover hover:text-primary" aria-label="关闭" onClick={onClose}>
             <Icon name="close" className="size-4" />
           </button>
         </div>
@@ -80,17 +84,17 @@ export function ModelSettingsDialog({ view, disabled, onClose, onSave, onClearKe
 
         <label className="mt-4 block text-[12px] font-medium text-secondary">
           模型 id
-          <input className="mt-1.5 w-full rounded-lg border border-control-border bg-canvas px-3 py-2 text-[13px] text-primary outline-none focus:border-accent/60 disabled:opacity-60" value={modelId} disabled={locked || busy || disabled} placeholder="例如 deepseek-v4.1-flash" onChange={event => { setModelId(event.target.value); setSaved(false) }} />
+          <input className="pi-field mt-1.5" value={modelId} disabled={locked || busy || disabled} placeholder="例如 deepseek-v4.1-flash" onChange={event => { setModelId(event.target.value); setSaved(false) }} />
         </label>
 
         <label className="mt-3 block text-[12px] font-medium text-secondary">
           网关地址（可留空用默认）
-          <input className="mt-1.5 w-full rounded-lg border border-control-border bg-canvas px-3 py-2 text-[13px] text-primary outline-none focus:border-accent/60 disabled:opacity-60" value={baseUrl} disabled={locked || busy || disabled} placeholder="https://api.anthropic.com" onChange={event => { setBaseUrl(event.target.value); setSaved(false) }} />
+          <input className="pi-field mt-1.5" value={baseUrl} disabled={locked || busy || disabled} placeholder="https://api.anthropic.com" onChange={event => { setBaseUrl(event.target.value); setSaved(false) }} />
         </label>
 
         <label className="mt-3 block text-[12px] font-medium text-secondary">
           API Key
-          <input type="password" className="mt-1.5 w-full rounded-lg border border-control-border bg-canvas px-3 py-2 text-[13px] text-primary outline-none focus:border-accent/60 disabled:opacity-60" value={apiKey} disabled={locked || busy || disabled} placeholder={view?.key.stored === true ? "已保存（留空表示不修改）" : "未保存，请填写"} onChange={event => { setApiKey(event.target.value); setSaved(false) }} />
+          <input type="password" className="pi-field mt-1.5" value={apiKey} disabled={locked || busy || disabled} placeholder={view?.key.stored === true ? "已保存（留空表示不修改）" : "未保存，请填写"} onChange={event => { setApiKey(event.target.value); setSaved(false) }} />
         </label>
 
         <p className="mt-2 text-[11px] leading-5 text-tertiary">

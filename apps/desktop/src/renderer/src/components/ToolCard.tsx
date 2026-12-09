@@ -64,7 +64,7 @@ export function ToolCard({ slot, path, onOpenFile, onCopyPath }: {
         <div className="border-t border-divider bg-subtle/70 px-4 py-3">
           {path === undefined ? null : (
             <div className="mb-2.5 flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-tertiary" title={path}>{path}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-tertiary" data-tooltip={path}>{path}</span>
               <button className="shrink-0 rounded-md border border-control-border bg-surface px-2 py-1 text-[11px] text-secondary hover:bg-subtle hover:text-accent" onClick={() => onCopyPath(path)}>复制路径</button>
               <button className="shrink-0 rounded-md border border-control-border bg-surface px-2 py-1 text-[11px] text-secondary hover:bg-subtle hover:text-accent" onClick={() => onOpenFile(path)}>打开文件</button>
             </div>

@@ -9,6 +9,7 @@ import type { ChangeSummaryView } from "@pi/shared-types"
 
 import { Icon } from "./Icon.tsx"
 import { InlineFileEditor } from "./InlineFileEditor.tsx"
+import { Select } from "../../../subapp-ui-kit/Select.tsx"
 
 const MAX_LINES = 400
 
@@ -54,8 +55,9 @@ export function ChangeSummaryCard({ summary, touchedPaths, onOpenFile, onEdited,
   }
 
   return (
-    <div className="overflow-hidden rounded-xl border border-divider bg-surface">
-      <button className="flex w-full items-center gap-2.5 px-3.5 py-3 text-left hover:bg-subtle/70" onClick={toggle} aria-expanded={open}>
+    <div className="rounded-xl border border-divider bg-surface">
+      <div className="flex items-center gap-2.5 px-3.5 py-3">
+      <button className="flex min-w-0 items-center gap-2.5 rounded-md text-left hover:text-primary" onClick={toggle} aria-expanded={open}>
         <Icon name="tool" className="text-tertiary" />
         <span className="text-[12px] font-medium text-primary">本轮改动</span>
         {repo ? (
@@ -67,22 +69,12 @@ export function ChangeSummaryCard({ summary, touchedPaths, onOpenFile, onEdited,
         ) : (
           <span className="text-[11px] text-tertiary">{touchedPaths.length} 个文件</span>
         )}
-        {rounds > 1 ? (
-          <select
-            aria-label="对比基线"
-            className="pointer-events-auto rounded-md border border-control-border bg-surface px-1.5 py-0.5 text-[10px] text-secondary"
-            value={round}
-            onClick={event => event.stopPropagation()}
-            onChange={event => onRoundChange(Number(event.target.value))}
-          >
-            {Array.from({ length: Math.min(rounds, 10) }, (_, index) => (
-              <option key={index} value={index}>{index === 0 ? "本轮" : index === 1 ? "上一轮" : `上 ${index} 轮`}</option>
-            ))}
-          </select>
-        ) : null}
-        <span className="ml-auto text-[11px] text-tertiary">{open ? "收起" : "展开"}</span>
-        <Icon name="chevron" className={`pi-disclosure size-3 text-tertiary ${open ? "rotate-90" : ""}`} />
       </button>
+      {rounds > 1 ? <Select compact label="对比基线" value={String(round)} options={Array.from({ length: Math.min(rounds, 10) }, (_, index) => ({ value: String(index), label: index === 0 ? "本轮" : index === 1 ? "上一轮" : `上 ${index} 轮` }))} onChange={value => onRoundChange(Number(value))} /> : null}
+      <button type="button" className="ml-auto flex shrink-0 items-center gap-2 rounded-md text-[11px] text-tertiary hover:text-primary" onClick={toggle} aria-label={open ? "收起本轮改动" : "展开本轮改动"} aria-expanded={open}>
+        {open ? "收起" : "展开"}<Icon name="chevron" className={`pi-disclosure size-3 ${open ? "rotate-90" : ""}`} />
+      </button>
+      </div>
 
       {open ? (
         <div className="border-t border-divider bg-subtle/50 px-3.5 py-3">
@@ -99,7 +91,7 @@ export function ChangeSummaryCard({ summary, touchedPaths, onOpenFile, onEdited,
               <div className="flex items-center gap-2">
                 <button
                   className={`min-w-0 flex-1 truncate text-left font-mono text-[11px] hover:text-accent ${editing === file ? "text-accent" : "text-secondary"}`}
-                  title={`${file}（点击${editing === file ? "收起" : "编辑"}）`}
+                  data-tooltip={`${file}（点击${editing === file ? "收起" : "编辑"}）`}
                   onClick={() => setEditing(current => (current === file ? undefined : file))}
                 >
                   {file}

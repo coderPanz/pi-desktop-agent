@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react"
+import { useRef } from "react"
 import { createPortal } from "react-dom"
 
 import { useSubappInstallReview } from "../hooks/useSubappInstallReview.ts"
+import { useDialogFocus } from "../hooks/useDialogFocus.ts"
 import { Icon } from "./Icon.tsx"
 
 type Props = { candidateId: string; onClose: () => void; onInstalled?: () => void }
@@ -9,15 +10,8 @@ type Props = { candidateId: string; onClose: () => void; onInstalled?: () => voi
 export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props) {
   const { review, target, targetId, grants, error, busy, selectTarget, toggleGrant, confirm, reload } = useSubappInstallReview(candidateId)
   const cancelButton = useRef<HTMLButtonElement>(null)
-
-  useEffect(() => {
-    cancelButton.current?.focus()
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === "Escape" && !busy) onClose()
-    }
-    document.addEventListener("keydown", onKeyDown)
-    return () => document.removeEventListener("keydown", onKeyDown)
-  }, [busy, onClose])
+  const dialog = useRef<HTMLElement>(null)
+  useDialogFocus(dialog, cancelButton, onClose, busy)
 
   const expires = review === undefined ? "" : new Date(review.expiresAt).toLocaleString()
   const submit = async (): Promise<void> => {
@@ -35,8 +29,10 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
       }}
     >
       <section
+        ref={dialog}
         className="flex max-h-[min(720px,calc(100dvh-32px))] w-full max-w-[560px] flex-col overflow-hidden rounded-2xl border border-divider bg-surface text-primary shadow-2xl"
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby="subapp-install-title"
         aria-describedby="subapp-install-description"
@@ -102,12 +98,12 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                 <fieldset className="mt-4 rounded-lg border border-control-border px-3 py-2 text-[12px] text-primary" disabled={busy}>
                   <legend className="px-1 text-secondary">安装方式</legend>
                   <label className="flex cursor-pointer items-center gap-2 py-1">
-                    <input type="radio" name="subapp-install-target" checked={targetId === ""} onChange={() => selectTarget("")} />
+                    <input className="pi-choice" type="radio" name="subapp-install-target" checked={targetId === ""} onChange={() => selectTarget("")} />
                     安装为新应用
                   </label>
                     {review.upgradeTargets.map(item => (
                       <label key={item.installation.installationId} className="flex cursor-pointer items-center gap-2 py-1">
-                        <input type="radio" name="subapp-install-target" checked={targetId === item.installation.installationId} onChange={() => selectTarget(item.installation.installationId)} />
+                        <input className="pi-choice" type="radio" name="subapp-install-target" checked={targetId === item.installation.installationId} onChange={() => selectTarget(item.installation.installationId)} />
                         升级 v{item.installation.packageVersion}（{item.installation.installationId.slice(0, 8)}）
                       </label>
                     ))}
@@ -168,7 +164,7 @@ export function SubappInstallDialog({ candidateId, onClose, onInstalled }: Props
                   >
                     <input
                       type="checkbox"
-                      className="mt-0.5 size-4 shrink-0 accent-[var(--pi-accent)]"
+                      className="pi-choice mt-0.5"
                       checked={grants.has(capability.name)}
                       disabled={capability.required || busy}
                       onChange={() => toggleGrant(capability.name)}

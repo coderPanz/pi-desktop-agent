@@ -22,6 +22,8 @@
     "lint": "eslint .",
     "smoke": "node -e \"process.stdout.write('/list\\n/new\\n/list\\n/quit\\n')\" | tsx --env-file-if-exists=.env apps/cli/src/main.ts --memory",
     "check:chat-images": "tsx apps/desktop/checks/run-chat-images-e2e.ts",
+    "check:sidebar-overlays": "pnpm --filter @pi/desktop build && tsx apps/desktop/checks/run-sidebar-overlays-e2e.ts",
+    "check:subapp-ui-controls": "tsx apps/desktop/checks/run-subapp-ui-controls-e2e.ts",
     "p0:subapps:sandbox": "pnpm --filter @pi/desktop exec electron checks/subapp-p0-sandbox.mjs",
     "p0:subapps:public-sdk": "pnpm --filter @pi/desktop exec electron checks/subapp-p0-public-sdk.mjs",
     "p0:subapps:capability-broker": "tsx apps/desktop/checks/subapp-p0-capability-broker.ts",
