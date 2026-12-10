@@ -3,10 +3,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import { app, BrowserWindow } from "electron"
 import { failedInput, entryImages, entryText } from "@pi/shared-types"
 import type { IpcChannel, IpcRequest } from "@pi/shared-types"
 import { DesktopRuntime } from "../src/main/runtime.ts"
+
+// Keep Electron alive while cleanup runs, so failures reach the final error handler.
+app.on("window-all-closed", () => {})
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
 const image = { type: "image" as const, mimeType: "image/png" as const, data: png }
@@ -79,19 +83,61 @@ async function run(): Promise<void> {
     assert.ok(JSON.stringify(requests[1]).includes("请分析图片"))
     assert.ok(JSON.stringify(requests[1]).includes(png))
     await waitFor(async () => (await invoke("conv.submission", { conversationId: mixed.conversationId }))?.status === "done", "图文混合请求未完成")
+    const mixedEntry = (await invoke("conv.open", { conversationId: mixed.conversationId })).snapshot.entries.find(item => item.kind === "pi.user")
+    assert.ok(mixedEntry)
     await runtime.close()
     runtime = await DesktopRuntime.open(options)
     const restored = await invoke("conv.open", { conversationId })
     assert.deepEqual(entryImages(restored.snapshot.entries.find(item => item.kind === "pi.user")!), [image], "重启后应恢复图片")
 
     const uiPath = process.env["PI_CHAT_IMAGE_UI"]
+    const cssPath = process.env["PI_CHAT_IMAGE_CSS"]
     assert.ok(uiPath)
+    assert.ok(cssPath)
     const html = path.join(root, "index.html")
-    await writeFile(html, `<!doctype html><div id="root"></div><script src="${uiPath}"></script>`)
+    await writeFile(html, `<!doctype html><link rel="stylesheet" href="${pathToFileURL(cssPath).href}"><div id="root"></div><script src="${pathToFileURL(uiPath).href}"></script>`)
     window = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
     await window.loadFile(html)
     const web = window.webContents
     await waitFor(async () => await web.executeJavaScript('!!document.querySelector("textarea")') as boolean, "输入框未加载")
+    const messageEntries = [
+      { ...mixedEntry, id: 101 },
+      { ...entry, id: 102 },
+      { ...entry, id: 103, model: [{ role: "user", content: [image, image, image, image] }] },
+      { ...entry, id: 104, model: [{ role: "user", content: "第一行\nhttps://example.com" }] },
+    ]
+    await web.executeJavaScript(`window.imageCheck.setEntries(${JSON.stringify(messageEntries)})`)
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[data-entry-id="103"] img\')') as boolean, "历史消息图片未渲染")
+    const layout = await web.executeJavaScript(`(() => {
+      const mixed = document.querySelector('[data-entry-id="101"]');
+      const thumbnail = mixed.querySelector('button');
+      const picture = thumbnail.querySelector('img');
+      const bubble = mixed.querySelector('p');
+      const thumbRect = thumbnail.getBoundingClientRect();
+      const bubbleRect = bubble.getBoundingClientRect();
+      const rowRect = mixed.getBoundingClientRect();
+      return { width: thumbRect.width, height: thumbRect.height, fit: getComputedStyle(picture).objectFit,
+        above: thumbRect.bottom <= bubbleRect.top, imageRight: rowRect.right - thumbRect.right,
+        textRight: rowRect.right - bubbleRect.right, text: bubble.textContent,
+        separate: !bubble.contains(thumbnail), emptyBubble: !!document.querySelector('[data-entry-id="102"] p'),
+        multiple: document.querySelectorAll('[data-entry-id="103"] button').length,
+        link: document.querySelector('[data-entry-id="104"] a')?.getAttribute('href'),
+        whitespace: getComputedStyle(document.querySelector('[data-entry-id="104"] p')).whiteSpace };
+    })()`)
+    assert.deepEqual(layout, { width: 80, height: 80, fit: "cover", above: true, imageRight: 0, textRight: 0, text: "请分析图片", separate: true, emptyBubble: false, multiple: 4, link: "https://example.com", whitespace: "pre-wrap" }, "图片和文字应独立右对齐，纯图片不显示空气泡")
+    await web.executeJavaScript(`document.querySelector('[data-entry-id="103"]').parentElement.style.width = '220px'`)
+    assert.equal(await web.executeJavaScript(`(() => { const buttons = [...document.querySelectorAll('[data-entry-id="103"] button')]; return buttons[2].getBoundingClientRect().top > buttons[0].getBoundingClientRect().top })()`), true, "空间不足时多图应换行")
+    await web.executeJavaScript(`document.querySelector('[data-entry-id="101"] button').focus(); document.activeElement.click()`)
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[role="dialog"][aria-label="图片预览"]\')') as boolean, "原图预览未打开")
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[role="dialog"] img\').src'), `data:image/png;base64,${png}`, "预览应使用原始图片")
+    assert.equal(await web.executeJavaScript('document.activeElement.getAttribute("aria-label")'), "关闭图片预览", "预览打开时应聚焦关闭按钮")
+    await web.executeJavaScript('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector(\'[role="dialog"]\')') as boolean, "Escape 应关闭图片预览")
+    assert.equal(await web.executeJavaScript('document.activeElement.getAttribute("aria-label")'), "查看发送的图片 1", "关闭预览应恢复焦点")
+    await web.executeJavaScript(`document.querySelector('[data-entry-id="103"] button').click()`)
+    await web.executeJavaScript(`document.querySelector('[aria-label="关闭图片预览"]').click()`)
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector(\'[role="dialog"]\')') as boolean, "关闭按钮应关闭图片预览")
+    await web.executeJavaScript('window.imageCheck.setEntries([])')
     await web.executeJavaScript(`(() => {
       const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), c => c.charCodeAt(0));
       const data = new DataTransfer(); data.items.add(new File([bytes], 'clip.png', {type:'image/png'}));
@@ -167,7 +213,12 @@ async function run(): Promise<void> {
     await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[aria-label="搜索当前会话模型"]\')') as boolean, "模型菜单没有重新打开")
     await web.executeJavaScript('document.querySelector(\'[aria-label="搜索当前会话模型"]\').dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true, cancelable:true}))')
     assert.equal(await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话模型"]\').getAttribute("aria-expanded")'), "false", "Escape 应关闭下拉菜单")
-    await web.executeJavaScript('document.querySelector(\'[aria-label="打开测试设置"]\').focus()')
+    await web.executeJavaScript(`(() => {
+      const button = document.querySelector('[aria-label="打开测试设置"]');
+      button.focus({preventScroll: true});
+      // Hidden Electron windows have an activeElement but do not emit focusin.
+      if (!document.hasFocus()) button.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+    })()`)
     await waitFor(async () => await web.executeJavaScript('document.querySelector(\'[role="tooltip"]\')?.textContent === "测试设置提示"') as boolean, "键盘焦点没有显示统一提示")
     await web.executeJavaScript('document.querySelector(\'[aria-label="打开测试设置"]\').click()')
     await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'[role="dialog"][aria-label="模型设置"]\')') as boolean, "模型设置没有打开")
@@ -190,7 +241,10 @@ async function run(): Promise<void> {
     await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
     await waitFor(async () => await web.executeJavaScript("window.imageCheck.sent.length === 5") as boolean, "生成中无法提交排队消息")
     assert.deepEqual(await web.executeJavaScript("window.imageCheck.sent[4]"), { text: "排队消息", images: [] })
-    console.log("✓ 图片粘贴与选择、多行输入、模型切换、生成时停止和排队发送、模型请求及历史恢复通过")
+    const completed = process.env["PI_CHAT_IMAGE_DONE"]
+    assert.ok(completed)
+    await writeFile(completed, "ok")
+    console.log("✓ 图片消息布局与原图预览、粘贴与选择、多行输入、模型切换、模型请求及历史恢复通过")
   } finally {
     window?.destroy()
     await runtime?.close()
