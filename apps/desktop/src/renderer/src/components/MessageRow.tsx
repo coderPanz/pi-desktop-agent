@@ -1,6 +1,9 @@
 import { EntryKind, entryImages, entryText, imageDataUrl } from "@pi/shared-types"
-import type { ViewEntry } from "@pi/shared-types"
+import type { ChatImage, ViewEntry } from "@pi/shared-types"
+import { useRef, useState } from "react"
+import { createPortal } from "react-dom"
 
+import { useDialogFocus } from "../hooks/useDialogFocus.ts"
 import { AssistantAvatar } from "./AssistantAvatar.tsx"
 import { Icon } from "./Icon.tsx"
 import { MarkdownText } from "./Markdown.tsx"
@@ -47,16 +50,7 @@ export function MessageRow({ entry, path, onOpenFile, onCopyPath }: {
   }
 
   if (entry.kind === EntryKind.user) {
-    const text = entryText(entry)
-    const images = entryImages(entry)
-    return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-tr-md border border-accent/5 bg-user px-4 py-3 text-[14px] leading-6 text-primary">
-          {images.length === 0 ? null : <div className="flex flex-wrap gap-2">{images.map((image, index) => <img key={index} src={imageDataUrl(image)} alt={`发送的图片 ${index + 1}`} className="max-h-60 max-w-full rounded-lg object-contain" />)}</div>}
-          {text === "" ? null : <p className={`${images.length === 0 ? "" : "mt-2 "}whitespace-pre-wrap break-words`}>{linkify(text)}</p>}
-        </div>
-      </div>
-    )
+    return <UserMessage entry={entry} />
   }
 
   return (
@@ -66,6 +60,47 @@ export function MessageRow({ entry, path, onOpenFile, onCopyPath }: {
       </div>
       <MarkdownText text={entryText(entry)} />
     </div>
+  )
+}
+
+function UserMessage({ entry }: { readonly entry: ViewEntry }) {
+  const [preview, setPreview] = useState<number | null>(null)
+  const text = entryText(entry)
+  const images = entryImages(entry)
+  const selected = preview === null ? undefined : images[preview]
+  return (
+    <div className="flex justify-end">
+      <div className="flex max-w-[85%] min-w-0 flex-col items-end gap-2">
+        {images.length === 0 ? null : (
+          <div className="flex flex-wrap justify-end gap-2">
+            {images.map((image, index) => (
+              <button key={index} type="button" aria-label={`查看发送的图片 ${index + 1}`} className="size-20 shrink-0 overflow-hidden rounded-xl border border-divider bg-subtle" onClick={() => setPreview(index)}>
+                <img src={imageDataUrl(image)} alt={`发送的图片 ${index + 1}`} className="size-full object-cover" />
+              </button>
+            ))}
+          </div>
+        )}
+        {text === "" ? null : <p className="max-w-full whitespace-pre-wrap break-words rounded-2xl rounded-tr-md border border-accent/5 bg-user px-4 py-3 text-[14px] leading-6 text-primary">{linkify(text)}</p>}
+      </div>
+      {selected === undefined ? null : <ImagePreview image={selected} onClose={() => setPreview(null)} />}
+    </div>
+  )
+}
+
+function ImagePreview({ image, onClose }: { readonly image: ChatImage; readonly onClose: () => void }) {
+  const dialog = useRef<HTMLElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  useDialogFocus(dialog, closeButton, onClose)
+  return createPortal(
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-6" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+      <section ref={dialog} role="dialog" aria-modal="true" aria-label="图片预览" tabIndex={-1} className="relative flex max-h-full max-w-full items-center justify-center">
+        <img src={imageDataUrl(image)} alt="发送图片的原图" className="max-h-[calc(100dvh-48px)] max-w-full rounded-lg object-contain" />
+        <button ref={closeButton} type="button" aria-label="关闭图片预览" className="absolute right-2 top-2 rounded-full bg-surface/90 p-2 text-primary shadow-control hover:bg-surface" onClick={onClose}>
+          <Icon name="close" />
+        </button>
+      </section>
+    </div>,
+    document.body,
   )
 }
 
