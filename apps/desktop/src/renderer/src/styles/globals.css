@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 /* 黑白灰语义色：通过明暗、边框和文字区分界面层次与状态。 */
-:root {
+:root, :host {
   color-scheme: light;
   --pi-canvas: #fcfcfc;
   --pi-surface: #ffffff;
@@ -31,11 +31,11 @@
 }
 
 @media (min-width: 1440px) {
-  :root { --pi-content-max: 900px; }
+  :root, :host { --pi-content-max: 900px; }
 }
 
 @media (min-width: 1800px) {
-  :root { --pi-content-max: 960px; }
+  :root, :host { --pi-content-max: 960px; }
 }
 
 @theme inline {

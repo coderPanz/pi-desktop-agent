@@ -33,10 +33,10 @@ export function Select({ label, value, options, onChange, disabled = false, sear
   useEffect(() => {
     if (!open) return
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false)
+      if (root.current !== null && !event.composedPath().includes(root.current)) setOpen(false)
     }
     const onScroll = (event: Event) => {
-      if (event.target instanceof Node && root.current?.contains(event.target)) return
+      if (root.current !== null && event.composedPath().includes(root.current)) return
       setOpen(false)
     }
     document.addEventListener("pointerdown", outside, true)
@@ -102,7 +102,8 @@ export function Select({ label, value, options, onChange, disabled = false, sear
 
   useEffect(() => {
     if (!open || activeOption === undefined) return
-    document.getElementById(`${id}-option-${options.indexOf(activeOption)}`)?.scrollIntoView({ block: "nearest" })
+    const scope = root.current?.getRootNode() as Document | ShadowRoot | undefined
+    scope?.getElementById(`${id}-option-${options.indexOf(activeOption)}`)?.scrollIntoView({ block: "nearest" })
   }, [open, activeOption, id, options])
 
   return <div ref={root} className={`pi-select ${className}`} onKeyDown={onKeyDown}>

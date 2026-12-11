@@ -45,6 +45,7 @@ export type SubappHostBridge = {
   readonly rotateLocalSigning: () => Promise<boolean>
   readonly listInstallations: () => Promise<readonly SubappInstallation[]>
   readonly renameInstallation: (installationId: string, name: string) => Promise<SubappInstallation>
+  readonly setAiModel: (installationId: string, modelId: string | null) => Promise<SubappInstallation>
   readonly openUi: (installationId: string) => Promise<void>
   readonly closeUi: (installationId: string) => Promise<void>
   readonly closeActiveUi: () => Promise<void>

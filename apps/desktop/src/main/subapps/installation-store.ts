@@ -98,6 +98,13 @@ export class SubappInstallationStore {
     return next
   }
 
+  async setAiModel(installationId: string, modelId: string | undefined, now: number = Date.now()): Promise<StoredInstallation> {
+    const current = await this.#required(installationId)
+    const next = { ...current, aiModelId: modelId, updatedAt: now }
+    await writeAtomic(this.#metadataFile(installationId), next)
+    return next
+  }
+
   /** grant 只能由 Host 更新；运行时请求携带的 capability / scope 永不可信。 */
   async updateGrant(installationId: string, grant: SubappGrant, now: number = Date.now()): Promise<StoredInstallation> {
     const current = await this.#required(installationId)

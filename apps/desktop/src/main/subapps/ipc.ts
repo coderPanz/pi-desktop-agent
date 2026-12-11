@@ -10,6 +10,7 @@ const canRotateChannel = "pi:subapps:can-rotate-local-signing"
 const rotateChannel = "pi:subapps:rotate-local-signing"
 const listChannel = "pi:subapps:list-installations"
 const renameChannel = "pi:subapps:rename-installation"
+const setAiModelChannel = "pi:subapps:set-ai-model"
 const openUiChannel = "pi:subapps:open-ui"
 const closeUiChannel = "pi:subapps:close-ui"
 const closeActiveUiChannel = "pi:subapps:close-active-ui"
@@ -77,6 +78,10 @@ export const registerSubappInstallIpc = (input: {
   ipcMain.handle(renameChannel, async (event, installationId: unknown, name: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string" || typeof name !== "string") throw new Error("无效的 Subapp 重命名请求。")
     return await input.platform.renameInstallation(installationId, name)
+  })
+  ipcMain.handle(setAiModelChannel, async (event, installationId: unknown, modelId: unknown) => {
+    if (!input.isTrustedSender(event) || typeof installationId !== "string" || (modelId !== null && (typeof modelId !== "string" || modelId.length === 0 || modelId.length > 256 || modelId.trim() !== modelId))) throw new Error("无效的 Subapp 模型选择请求。")
+    return await input.platform.setAiModel(installationId, modelId === null ? undefined : modelId as string)
   })
   ipcMain.handle(openUiChannel, async (event, installationId: unknown) => {
     if (!input.isTrustedSender(event) || typeof installationId !== "string") throw new Error("无效的 Subapp UI 打开请求。")
@@ -173,6 +178,7 @@ export const registerSubappInstallIpc = (input: {
     ipcMain.removeHandler(rotateChannel)
     ipcMain.removeHandler(listChannel)
     ipcMain.removeHandler(renameChannel)
+    ipcMain.removeHandler(setAiModelChannel)
     ipcMain.removeHandler(openUiChannel)
     ipcMain.removeHandler(closeUiChannel)
     ipcMain.removeHandler(closeActiveUiChannel)

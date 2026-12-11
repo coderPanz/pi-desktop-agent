@@ -151,6 +151,8 @@ export interface SubappInstallation {
   packageId: string
   /** 用户自定义显示名称；不改变应用包身份。 */
   displayName?: string
+  /** 用户为此安装实例选择的模型；缺省时使用宿主默认模型。 */
+  aiModelId?: string
   packageVersion: string
   packageHash: string
   state: SubappInstallationState
@@ -240,7 +242,7 @@ export interface SubappJob {
   error?: { code: string; message: string }
 }
 
-export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.transaction" | "storage.transactionAndEmit" | "storage.transaction.callback.version" | "storage.transaction.callback.commit" | "storage.transaction.callback.commitAndEmit" | "storage.transaction.callback.query" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
+export type SubappSdkOperation = "storage.kv.get" | "storage.kv.set" | "storage.kv.delete" | "storage.transaction" | "storage.transactionAndEmit" | "storage.transaction.callback.version" | "storage.transaction.callback.commit" | "storage.transaction.callback.commitAndEmit" | "storage.transaction.callback.query" | "storage.records.get" | "storage.records.put" | "storage.records.list" | "storage.records.query" | "storage.records.batch" | "storage.records.conditionalBatch" | "storage.records.transaction" | "storage.records.transactionAndEmit" | "storage.blobs.put" | "storage.blobs.get" | "storage.blobs.delete" | "workspace.read" | "workspace.list" | "system.notify" | "network.fetch" | "ai.run" | "ai.models" | "service.call" | "jobs.enqueue" | "jobs.schedule" | "jobs.scheduleRecurring" | "jobs.emitEvent" | "jobs.get" | "jobs.list" | "jobs.cancel" | "jobs.delete"
 
 export type SubappRecordMutation =
   | { type: "put"; collection: string; key: string; value: unknown }

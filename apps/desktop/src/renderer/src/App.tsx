@@ -36,6 +36,7 @@ import { useNow } from "./hooks/useNow.ts"
 import { useSubmission } from "./hooks/useSubmission.ts"
 import { useSubapps } from "./hooks/useSubapps.ts"
 import { useBrowser } from "./hooks/useBrowser.ts"
+import { ChatDrafts } from "./lib/chatDrafts.ts"
 
 export function App() {
   // 获取应用信息和状态，host.status 左侧会话列表的汇总信息
@@ -58,6 +59,7 @@ export function App() {
   // 文件在卡片内被编辑后，用它触发「本轮改动」刷新
   const [changesRevision, setChangesRevision] = useState(0)
   const [busyAction, setBusyAction] = useState<string | undefined>(undefined)
+  const [drafts] = useState(() => new ChatDrafts())
   // 会话动作共用错误出口；存储失效时同步读取宿主健康状态。
   const run = useCallback(
     async (label: string, action: () => Promise<void>) => {
@@ -80,7 +82,7 @@ export function App() {
     [unavailable, host.checkHealth],
   )
 
-  const { selected, collapsed, draftOpen, recent, create, select, remove, rename, pin, toggle } = useConversationNavigation(host, run, subapps.returnToConversation)
+  const { selected, collapsed, draftOpen, recent, create, select, remove, rename, pin, toggle } = useConversationNavigation(host, run, subapps.returnToConversation, drafts)
   // 对话内容、流式生成的状态
   const conversation = useConversation(selected, !unavailable)
   // 当前会话还有哪些工具调用在等你批准」
@@ -331,6 +333,9 @@ export function App() {
               onCloseApp={subapps.closeApp}
               onReloadApp={subapps.reloadApp}
               onRenameApp={subapps.renameApp}
+              models={modelSettings.view?.models ?? []}
+              defaultModelId={modelSettings.view?.modelId}
+              onSetAiModel={subapps.setAiModel}
               onUninstallApp={subapps.uninstallApp}
               uninstallingId={subapps.uninstallingId}
             /></div> : null}
@@ -448,6 +453,8 @@ export function App() {
           />
           <Composer
             key={selected}
+            conversationId={selected}
+            drafts={drafts}
             disabled={unavailable || selected === undefined}
             running={running}
             modelOptions={modelSettings.view?.models ?? []}

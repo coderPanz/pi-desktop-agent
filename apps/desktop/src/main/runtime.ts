@@ -85,6 +85,7 @@ export class DesktopRuntime {
   readonly registry: ReturnType<typeof createPiRegistry>
   /** 只读模型网关 resolver；Subapp 仅复用 provider 配置，不复用主 Harness。 */
   readonly subappModels: () => Models
+  readonly subappDefaultModel: () => { provider: string; modelId: string } | undefined
   readonly #publish: DesktopRuntimeOptions["publish"] // 推送出口： 用于运行时想把某个状态告诉界面时
   readonly #stopSink: () => void // 停止帧 sink ：用于停止向接受者推送会话帧
   #closing: Promise<void> | undefined // 应用退出，持续关闭
@@ -105,6 +106,7 @@ export class DesktopRuntime {
     manager: SessionManager
     registry: ReturnType<typeof createPiRegistry>
     subappModels: () => Models
+    subappDefaultModel: () => { provider: string; modelId: string } | undefined
   }) {
     this.paths = input.paths
     this.host = input.host
@@ -114,6 +116,7 @@ export class DesktopRuntime {
     this.info = input.info
     this.registry = input.registry
     this.subappModels = input.subappModels
+    this.subappDefaultModel = input.subappDefaultModel
     this.#publish = input.options.publish
     this.#stopSink = input.stopSink
     this.#manager = input.manager
@@ -304,6 +307,10 @@ export class DesktopRuntime {
       manager,
       registry,
       subappModels: resolveModels,
+      subappDefaultModel: () => {
+        const modelId = modelRef.current?.snapshot()?.modelId
+        return modelId === undefined ? undefined : { provider: PROVIDER_ID, modelId }
+      },
     })
   }
 

@@ -241,10 +241,76 @@ async function run(): Promise<void> {
     await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
     await waitFor(async () => await web.executeJavaScript("window.imageCheck.sent.length === 5") as boolean, "生成中无法提交排队消息")
     assert.deepEqual(await web.executeJavaScript("window.imageCheck.sent[4]"), { text: "排队消息", images: [] })
+
+    await web.executeJavaScript("window.imageCheck.setDraftMode(true)")
+    await waitFor(async () => await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话"]\')?.textContent === "1" && !!window.draftCheck') as boolean, "草稿验证页面没有加载")
+    const switchConversation = async (id: number): Promise<void> => {
+      await web.executeJavaScript(`Array.from(document.querySelectorAll('button')).find(button => button.textContent === '切换会话 ${id}').click()`)
+      await waitFor(async () => await web.executeJavaScript(`document.querySelector('[aria-label="当前会话"]').textContent === '${id}'`) as boolean, `没有切换到会话 ${id}`)
+    }
+    const setText = async (value: string): Promise<void> => {
+      await web.executeJavaScript(`(() => { const input = document.querySelector('textarea'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(value)}); input.dispatchEvent(new Event('input', {bubbles: true})); })()`)
+    }
+    await setText("会话一草稿\n第二行")
+    await web.executeJavaScript(`(() => {
+      const bytes = Uint8Array.from(atob(${JSON.stringify(png)}), c => c.charCodeAt(0));
+      const data = new DataTransfer(); data.items.add(new File([bytes], 'draft.png', {type:'image/png'}));
+      document.querySelector('textarea').dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      Array.from(document.querySelectorAll('button')).find(button => button.textContent === '切换会话 3').click();
+    })()`)
+    await waitFor(async () => await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话"]\').textContent === "3"') as boolean, "粘贴图片后没有切换会话")
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "", "其他会话不应显示前一个会话的草稿")
+    await setText("会话三草稿")
+    await switchConversation(1)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话一草稿\n第二行", "切换回来应恢复文本草稿")
+    await waitFor(async () => await web.executeJavaScript('!!document.querySelector(\'img[alt="待发送图片 1"]\')') as boolean, "切换回来应恢复正在读取的图片草稿")
+    await web.executeJavaScript(`Array.from(document.querySelectorAll('button')).find(button => button.textContent === '打开工坊').click()`)
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector("textarea")') as boolean, "工坊未打开")
+    await web.executeJavaScript(`Array.from(document.querySelectorAll('button')).find(button => button.textContent === '返回会话').click()`)
+    await waitFor(async () => await web.executeJavaScript('document.querySelector("textarea")?.value === "会话一草稿\\n第二行" && !!document.querySelector(\'img[alt="待发送图片 1"]\')') as boolean, "离开工坊后应恢复图文草稿")
+
+    await switchConversation(2)
+    await setText("新会话未发送草稿")
+    await switchConversation(3)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话三草稿", "各会话草稿应互相独立")
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[aria-label="最近会话"]\').textContent.includes("2")'), true, "有草稿的新会话应出现在最近会话")
+    assert.equal(await web.executeJavaScript("window.draftCheck.deleted.includes(2)"), false, "有草稿的新会话不能被自动删除")
+    await switchConversation(2)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "新会话未发送草稿")
+    await web.executeJavaScript("window.draftCheck.pauseDelete = true")
+    await switchConversation(4)
+    await switchConversation(3)
+    await waitFor(async () => await web.executeJavaScript('typeof window.draftCheck.resolveDelete === "function"') as boolean, "空会话清理未开始")
+    await switchConversation(1)
+    await web.executeJavaScript("window.draftCheck.resolveDelete()")
+    await waitFor(async () => await web.executeJavaScript("window.draftCheck.deleted.includes(4)") as boolean, "没有草稿的新会话仍应清理")
+    assert.equal(await web.executeJavaScript('document.querySelector(\'[aria-label="当前会话"]\').textContent'), "1", "延迟清理不能覆盖用户之后的会话选择")
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话一草稿\n第二行", "延迟清理不能影响当前草稿")
+
+    await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript("window.draftCheck.sent.length === 1") as boolean, "草稿未发起发送")
+    assert.deepEqual(await web.executeJavaScript("window.draftCheck.sent[0]"), { conversationId: 1, text: "会话一草稿\n第二行", images: [image] })
+    await switchConversation(3)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话三草稿", "发送中切换会话不能覆盖其他草稿")
+    await switchConversation(1)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").disabled'), true, "返回后同一会话仍应保持发送中")
+    await web.executeJavaScript("window.draftCheck.resolveSend(false)")
+    await waitFor(async () => await web.executeJavaScript('!document.querySelector("textarea").disabled') as boolean, "失败后应恢复编辑")
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话一草稿\n第二行", "发送失败应保留草稿")
+    assert.equal(await web.executeJavaScript('!!document.querySelector(\'img[alt="待发送图片 1"]\')'), true, "发送失败应保留图片")
+    await web.executeJavaScript('document.querySelector("textarea").dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}))')
+    await waitFor(async () => await web.executeJavaScript("window.draftCheck.sent.length === 2") as boolean, "重试未发起")
+    await switchConversation(3)
+    await web.executeJavaScript("window.draftCheck.resolveSend(true)")
+    await switchConversation(1)
+    await waitFor(async () => await web.executeJavaScript('document.querySelector("textarea").value === "" && !document.querySelector(\'img[alt="待发送图片 1"]\')') as boolean, "发送成功应只清除所属会话的草稿")
+    await switchConversation(3)
+    assert.equal(await web.executeJavaScript('document.querySelector("textarea").value'), "会话三草稿", "其他会话草稿不能随发送成功被清除")
+
     const completed = process.env["PI_CHAT_IMAGE_DONE"]
     assert.ok(completed)
     await writeFile(completed, "ok")
-    console.log("✓ 图片消息布局与原图预览、粘贴与选择、多行输入、模型切换、模型请求及历史恢复通过")
+    console.log("✓ 会话草稿切换与发送、图片消息、模型切换、模型请求及历史恢复通过")
   } finally {
     window?.destroy()
     await runtime?.close()

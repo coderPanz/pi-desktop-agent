@@ -37,14 +37,15 @@ export function ActionMenu({ anchor, height, label, triggerSelector, align = "st
       const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
       items[next]?.focus()
     }
+    const onScroll = (event: Event) => { if (event.target instanceof Node && ref.current?.contains(event.target)) return; onClose() }
     document.addEventListener("pointerdown", onPointerDown, true)
     document.addEventListener("keydown", onKeyDown)
-    window.addEventListener("scroll", onClose, true)
+    window.addEventListener("scroll", onScroll, true)
     window.addEventListener("resize", onClose)
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true)
       document.removeEventListener("keydown", onKeyDown)
-      window.removeEventListener("scroll", onClose, true)
+      window.removeEventListener("scroll", onScroll, true)
       window.removeEventListener("resize", onClose)
       if (previous?.isConnected === true && (document.activeElement === document.body || ref.current?.contains(document.activeElement))) previous.focus()
     }
@@ -54,7 +55,7 @@ export function ActionMenu({ anchor, height, label, triggerSelector, align = "st
   const left = Math.max(8, Math.min(align === "end" ? anchor.right - WIDTH : anchor.left, window.innerWidth - WIDTH - 8))
 
   return createPortal(
-    <div ref={ref} role="menu" aria-label={label} style={{ top, left, width: WIDTH }} className="fixed z-50 rounded-xl border border-divider bg-surface/97 p-1 shadow-control backdrop-blur-xl">
+    <div ref={ref} role="menu" aria-label={label} style={{ top, left, width: WIDTH }} className="fixed z-50 max-h-[min(300px,calc(100vh-16px))] overflow-y-auto rounded-xl border border-divider bg-surface/97 p-1 shadow-control backdrop-blur-xl">
       {children}
     </div>,
     document.body,

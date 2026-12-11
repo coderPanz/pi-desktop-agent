@@ -1,14 +1,16 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import type { ConversationId } from "@pi/shared-types"
 
 import { invoke } from "../ipc.ts"
 import { conversationAncestors } from "../lib/conversationTree.ts"
+import type { ChatDrafts } from "../lib/chatDrafts.ts"
 import type { HostHandle } from "./useHost.ts"
 
 /** 会话选择、草稿和侧栏树的操作；列表本身仍由 useHost 持有。 */
-export function useConversationNavigation(host: HostHandle, run: (label: string, action: () => Promise<void>) => Promise<unknown>, onReturnToConversation: () => void) {
+export function useConversationNavigation(host: HostHandle, run: (label: string, action: () => Promise<void>) => Promise<unknown>, onReturnToConversation: () => void, drafts: ChatDrafts) {
   const [selected, setSelected] = useState<ConversationId>()
   const [collapsed, setCollapsed] = useState<ReadonlySet<ConversationId>>(new Set())
+  useSyncExternalStore(drafts.subscribePresence, drafts.getPresenceVersion)
 
   /**
    * 起始会话：等列表拉到之后再选，优先宿主给的起始会话（正常就是根会话），
@@ -35,7 +37,7 @@ export function useConversationNavigation(host: HostHandle, run: (label: string,
 
   const current = host.conversations.find(item => item.id === selected)
   const draftOpen = current !== undefined && current.title === undefined
-  const recent = host.conversations.filter(item => item.title !== undefined)
+  const recent = host.conversations.filter(item => item.title !== undefined || drafts.hasContent(item.id))
 
   const create = (): void => {
     // 从工坊返回并新建/继续会话。
@@ -50,8 +52,7 @@ export function useConversationNavigation(host: HostHandle, run: (label: string,
   }
 
   /**
-   * 切会话。如果离开的是一条还没说过话的草稿，它永远不会进「最近」，
-   * 留着只会变成看不见的死记录，这里顺手物理删掉（空会话没有条目，删了无副作用；根会话不删）。
+   * 切会话时仅清理没有输入内容的新会话；有草稿的会话保留并显示在「最近」。
    */
   const select = (id: ConversationId): void => {
     onReturnToConversation()
@@ -59,17 +60,17 @@ export function useConversationNavigation(host: HostHandle, run: (label: string,
     const draftId =
       current !== undefined &&
       current.title === undefined &&
+      !drafts.hasContent(current.id) &&
       current.id !== host.info?.rootConversationId
         ? current.id
         : undefined
-    if (draftId === undefined) {
-      setSelected(id)
-      return
-    }
+    // 先切走再异步清理，避免删除请求在途时用户仍能向旧会话输入。
+    setSelected(id)
+    if (draftId === undefined) return
     void run("切换", async () => {
       await invoke("conv.delete", { conversationId: draftId })
+      drafts.delete(draftId)
       await host.refresh()
-      setSelected(id)
     })
   }
 
@@ -77,6 +78,7 @@ export function useConversationNavigation(host: HostHandle, run: (label: string,
   const remove = (id: ConversationId): void => {
     void run("删除", async () => {
       await invoke("conv.delete", { conversationId: id })
+      drafts.delete(id)
       // 先把列表刷新掉，再清空选中：反过来的话「起始会话」那个 effect 会拿旧列表把删掉的会话又选回来
       await host.refresh()
       // 删的是当前这条（可能就是根会话）：交给那个 effect 重新挑一条

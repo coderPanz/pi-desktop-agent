@@ -14,9 +14,10 @@ export type ModelPickerProps = {
   readonly disabled: boolean
   readonly onModelChange: (modelId: string) => Promise<boolean>
   readonly onThinkingChange: (level: ModelThinkingLevel) => Promise<boolean>
+  readonly allowThinking?: boolean
 }
 
-export function ModelPicker({ models, modelId, thinkingLevel, disabled, onModelChange, onThinkingChange }: ModelPickerProps) {
+export function ModelPicker({ models, modelId, thinkingLevel, disabled, onModelChange, onThinkingChange, allowThinking = true }: ModelPickerProps) {
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState(false)
   const root = useRef<HTMLDivElement>(null)
@@ -34,7 +35,7 @@ export function ModelPicker({ models, modelId, thinkingLevel, disabled, onModelC
   useEffect(() => {
     if (!open) return
     const closeOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !root.current?.contains(event.target)) setOpen(false)
+      if (root.current !== null && !event.composedPath().includes(root.current)) setOpen(false)
     }
     const closeEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false) }
     document.addEventListener("pointerdown", closeOutside)
@@ -69,16 +70,16 @@ export function ModelPicker({ models, modelId, thinkingLevel, disabled, onModelC
         setPending(true)
         void onModelChange(next).finally(() => { saving.current = false; setPending(false) })
       }} />
-      <div className="mt-4 flex items-center justify-between text-[11px] text-tertiary">
+      {allowThinking ? <><div className="mt-4 flex items-center justify-between text-[11px] text-tertiary">
         <span>思考强度</span><span className="font-medium text-accent">{LEVEL_LABELS[thinkingLevel]}</span>
       </div>
       {levels.length > 0 ? <>
         <input key={`${modelId ?? ""}:${thinkingLevel}`} ref={slider} aria-label="思考强度" aria-valuetext={LEVEL_LABELS[thinkingLevel]} type="range" min={0} max={levels.length - 1} step={1} defaultValue={levelIndex} disabled={disabled || pending || levels.length < 2} className="pi-range mt-3 w-full cursor-pointer disabled:opacity-50" onPointerDown={() => { dragging.current = true }} onPointerUp={event => { dragging.current = false; chooseLevel(event.currentTarget.value) }} onPointerCancel={event => { dragging.current = false; event.currentTarget.value = String(levelIndex) }} onChange={event => { if (!dragging.current) chooseLevel(event.currentTarget.value) }} />
         <div className="mt-1 flex justify-between gap-1 text-[10px] text-tertiary">{levels.map(level => <span key={level}>{LEVEL_LABELS[level]}</span>)}</div>
-      </> : <p className="mt-2 text-[11px] text-tertiary">当前模型未配置或不可用。</p>}
+      </> : <p className="mt-2 text-[11px] text-tertiary">此会话未提供思考强度设置。</p>}</> : null}
     </div> : null}
     <button type="button" aria-label="选择模型与思考强度" aria-expanded={open} disabled={disabled || models.length === 0} onClick={() => setOpen(value => !value)} className={`flex max-w-44 min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] text-secondary hover:bg-hover hover:text-primary disabled:opacity-50 ${open ? "bg-hover text-primary" : ""}`} data-tooltip="选择模型与思考强度">
-      <span className="min-w-0 truncate">{model?.name ?? modelId ?? "未配置模型"}</span><span className="shrink-0 text-tertiary">{LEVEL_LABELS[thinkingLevel]}</span><Icon name="chevron" className="size-3 shrink-0 rotate-90 text-tertiary" />
+      <span className="min-w-0 truncate">{model?.name ?? modelId ?? "未配置模型"}</span>{allowThinking ? <span className="shrink-0 text-tertiary">{LEVEL_LABELS[thinkingLevel]}</span> : null}<Icon name="chevron" className="size-3 shrink-0 rotate-90 text-tertiary" />
     </button>
   </div>
 }

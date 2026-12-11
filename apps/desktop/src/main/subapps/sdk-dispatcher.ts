@@ -1,5 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord"
-import type { SubappInstallation, SubappJob, SubappJobEvent, SubappJobStatus, SubappRecordModel, SubappSdkRequest, SubappTransactionalEvent } from "@pi/shared-types"
+import type { SubappInstallation, SubappJob, SubappJobEvent, SubappJobStatus, SubappRecordModel, SubappSdkRequest, SubappTransactionalEvent, ViewSnapshot } from "@pi/shared-types"
 import type { SubappJobResource } from "./job-resource-governor.ts"
 
 import { constants } from "node:fs"
@@ -28,7 +28,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   readonly #requests = new Map<string, number>()
   readonly #workspace: { id: string; root: string }
   readonly #auditFile: string
-  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>
+  readonly #aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; modelId?: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string; onProgress?: (snapshot: ViewSnapshot) => void }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>
+  readonly #aiModels?: (installation: SubappInstallation) => Promise<{ models: readonly { id: string; name: string }[]; modelId?: string }>
   readonly #charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void
   readonly #jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }
   readonly #onJobRequest?: (jobId: string, occurrenceId: string) => () => void
@@ -36,17 +37,18 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
   #outboxTimer: ReturnType<typeof setInterval> | undefined
   #closing = false
 
-  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }, onJobRequest?: (jobId: string, occurrenceId: string) => () => void) {
+  constructor(dataRoot: string, workspace: { id: string; root: string }, aiRun?: (input: { installation: SubappInstallation; sessionName: string; profile: SubappAiProfile; prompt: string; modelId?: string; signal?: AbortSignal; jobId?: string; occurrenceId?: string; onProgress?: (snapshot: ViewSnapshot) => void }) => Promise<{ output: string; textOutput?: string; chargedTokens: number }>, charge?: (input: { installationId: string; jobId?: string; occurrenceId?: string; resource: SubappJobResource; amount: number; consumed?: boolean }) => void, jobs?: { scheduler: SubappJobScheduler; canEnqueue: (installationId: string) => Promise<boolean>; canDeliver?: (installationId: string) => Promise<boolean> }, onJobRequest?: (jobId: string, occurrenceId: string) => () => void, aiModels?: (installation: SubappInstallation) => Promise<{ models: readonly { id: string; name: string }[]; modelId?: string }>) {
     this.#dataRoot = dataRoot
     this.#workspace = { id: workspace.id, root: path.resolve(workspace.root) }
     this.#auditFile = path.join(path.resolve(dataRoot), "subapps", "audit", "sdk.jsonl")
     this.#aiRun = aiRun
+    this.#aiModels = aiModels
     this.#charge = charge
     this.#jobs = jobs
     this.#onJobRequest = onJobRequest
   }
 
-  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown> {
+  async dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal; onAiProgress?: (snapshot: ViewSnapshot) => void }): Promise<unknown> {
     const installationId = input.installation.installationId
     const active = this.#requests.get(installationId) ?? 0
     if (active >= maxRequestsPerInstallation) {
@@ -72,7 +74,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
     }
   }
 
-  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown> {
+  async #dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal; onAiProgress?: (snapshot: ViewSnapshot) => void }): Promise<unknown> {
     input.signal?.throwIfAborted()
     const { installation, request } = input
     if (request.operation === "jobs.enqueue" || request.operation === "jobs.schedule" || request.operation === "jobs.scheduleRecurring" || request.operation === "jobs.emitEvent" || request.operation === "jobs.get" || request.operation === "jobs.list" || request.operation === "jobs.cancel" || request.operation === "jobs.delete") {
@@ -123,6 +125,11 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       if (request.operation === "jobs.cancel") { await scheduler.cancel(jobId); return undefined }
       return jobStatus(job)
     }
+    if (request.operation === "ai.models") {
+      if (!installation.grant.capabilities.includes("ai.run")) throw new SubappPackageError("用户未授予 ai.run capability。")
+      if (this.#aiModels === undefined) throw new SubappPackageError("Host 未配置 Subapp 模型目录。")
+      return await this.#aiModels(installation)
+    }
     if (request.operation === "ai.run") {
       if (input.source !== "service") throw new SubappPackageError("AI run 仅允许 Subapp Service Runtime 请求。")
       if (!installation.grant.capabilities.includes("ai.run")) throw new SubappPackageError("用户未授予 ai.run capability。")
@@ -130,6 +137,8 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       const profile = request.payload["profile"]
       const prompt = request.payload["prompt"]
       if (typeof sessionName !== "string" || typeof profile !== "string" || typeof prompt !== "string" || !isAiProfile(profile)) throw new SubappPackageError("AI run 参数无效。")
+      const modelId = request.payload["modelId"]
+      if (modelId !== undefined && (typeof modelId !== "string" || modelId.length === 0 || modelId.length > 256 || modelId.trim() !== modelId)) throw new SubappPackageError("AI 模型 ID 无效。")
       const outputSchema = request.payload["outputSchema"]
       const validateOutput = Object.hasOwn(request.payload, "outputSchema")
       if (validateOutput) {
@@ -138,7 +147,7 @@ export class SubappSdkBrokerDispatcher implements SubappSdkDispatcher {
       }
       if (this.#aiRun === undefined) throw new SubappPackageError("Host 未配置 Subapp AI runner。")
       this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "aiTokens", amount: 0 })
-      const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt, signal: input.signal, jobId: input.jobId, occurrenceId: input.occurrenceId })
+      const result = await this.#aiRun({ installation, sessionName, profile: profile as SubappAiProfile, prompt, ...(typeof modelId === "string" ? { modelId } : {}), signal: input.signal, jobId: input.jobId, occurrenceId: input.occurrenceId, onProgress: input.onAiProgress })
       this.#charge?.({ installationId: installation.installationId, jobId: input.jobId, occurrenceId: input.occurrenceId, resource: "aiTokens", amount: result.chargedTokens, consumed: true })
       input.signal?.throwIfAborted()
       if (validateOutput) {

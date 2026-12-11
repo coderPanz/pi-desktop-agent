@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util"
 
 import { ipcMain, nativeTheme, protocol, session, WebContentsView } from "electron"
 import type { BrowserWindow, WebContents } from "electron"
-import type { SubappCapabilityName, SubappInstallation, SubappPackageManifest, SubappSdkRequest, SubappServiceMethod } from "@pi/shared-types"
+import type { SubappCapabilityName, SubappInstallation, SubappPackageManifest, SubappSdkRequest, SubappServiceMethod, ViewSnapshot } from "@pi/shared-types"
 import { SubappJobScheduler, type SubappJobExecutor } from "./job-scheduler.ts"
 import type { SubappToolRpc, SubappToolRpcResponse } from "./extension-proxy.ts"
 
@@ -19,6 +19,8 @@ import { diagnosticMismatch } from "./diagnostic-assertions.ts"
 
 const scheme = "pi-subapp"
 const packageRoots = new Map<string, { directory: string; policy: string }>()
+let sharedChatDirectory: string | undefined
+export const configureSubappSharedChat = (directory: string): void => { sharedChatDirectory = path.resolve(directory) }
 let protocolInstalled = false
 let schemeRegistered = false
 const sdkSenders = new Map<number, (request: SubappSdkRequest) => Promise<unknown>>()
@@ -161,7 +163,8 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
   const now = Date.now()
   const capabilities = input.temporaryStorage === true ? diagnosticStorageCapabilities.filter(name => input.manifest.capabilities.some(capability => capability.name === name)) : []
   if (fixtures.size > 0) capabilities.push("network.fetch")
-  if (aiFixtures.size > 0) capabilities.push("ai.run")
+  const diagnosticAi = input.manifest.capabilities.some(capability => capability.name === "ai.run")
+  if (diagnosticAi) capabilities.push("ai.run")
   if ((input.jobInput !== undefined || input.temporaryStorage === true) && input.manifest.capabilities.some(capability => capability.name === "jobs.manage")) capabilities.push("jobs.manage")
   const networkScopes = [...new Set([...fixtures.values()].flatMap(fixture => [`host:${fixture.host}`, `method:${fixture.method}`]))]
   const installation: SubappInstallation = {
@@ -183,7 +186,7 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
   let progressCount = 0
   let eventJobs: SubappRuntimeDiagnosticResult["eventJobs"]
   try {
-    if (input.temporaryStorage === true || aiFixtures.size > 0 || (input.jobInput !== undefined && capabilities.includes("jobs.manage"))) {
+    if (input.temporaryStorage === true || diagnosticAi || (input.jobInput !== undefined && capabilities.includes("jobs.manage"))) {
       // 数据和任务位于构建任务临时目录，不复用生产 installation 或审计数据。
       diagnosticRoot = await mkdtemp(path.join(path.dirname(input.directory), "diagnostic-data-"))
     }
@@ -201,9 +204,10 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
         } },
       })
     }
-    if ((input.temporaryStorage === true || aiFixtures.size > 0) && diagnosticRoot !== undefined) {
-      const aiRun = aiFixtures.size === 0 ? undefined : async (request: { sessionName: string; profile: string; prompt: string; signal?: AbortSignal }): Promise<{ output: string; chargedTokens: number }> => {
+    if ((input.temporaryStorage === true || diagnosticAi) && diagnosticRoot !== undefined) {
+      const aiRun = aiFixtures.size === 0 ? undefined : async (request: { sessionName: string; profile: string; prompt: string; modelId?: string; signal?: AbortSignal }): Promise<{ output: string; chargedTokens: number }> => {
         request.signal?.throwIfAborted()
+        if (request.modelId !== undefined && request.modelId !== "diagnostic-model") throw new SubappPackageError("AI 诊断只能使用模拟模型。")
         const key = JSON.stringify([request.sessionName, request.profile, request.prompt])
         const result = aiFixtures.get(key)
         if (result === undefined || aiFixtureRequests >= 32) throw new SubappPackageError("AI 诊断没有匹配的模拟响应或已达请求上限。")
@@ -214,7 +218,7 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
       storage = new SubappSdkBrokerDispatcher(diagnosticRoot, { id: "diagnostic", root: diagnosticRoot }, aiRun, undefined, scheduler === undefined ? undefined : {
         scheduler, canEnqueue: async id => diagnosticReady && id === installationId,
         canDeliver: async id => diagnosticReady && id === installationId,
-      })
+      }, undefined, async () => aiFixtures.size === 0 ? { models: [] } : { models: [{ id: "diagnostic-model", name: "诊断模拟模型" }], modelId: "diagnostic-model" })
       if (input.temporaryStorage === true) {
         await storage.configureRecordModels(installationId, input.manifest.recordModels ?? [])
         storage.configureJobEvents(installationId, input.manifest.jobEvents ?? [])
@@ -244,7 +248,7 @@ export const runSubappRuntimeDiagnostic = async (input: { host: BrowserWindow; p
             throw new SubappPackageError("网络诊断没有匹配的已声明模拟响应。")
           }
         }
-        if (storage !== undefined && ((input.temporaryStorage === true && diagnosticStorageOperations.has(request.request.operation)) || (input.temporaryStorage === true && (input.uiSteps?.length ?? 0) > 0 && ["jobs.get", "jobs.list"].includes(request.request.operation)) || (aiFixtures.size > 0 && request.request.operation === "ai.run"))) {
+        if (storage !== undefined && ((input.temporaryStorage === true && diagnosticStorageOperations.has(request.request.operation)) || (input.temporaryStorage === true && (input.uiSteps?.length ?? 0) > 0 && ["jobs.get", "jobs.list"].includes(request.request.operation)) || (aiFixtures.size > 0 && request.request.operation === "ai.run") || (diagnosticAi && request.request.operation === "ai.models"))) {
           try { return await storage.dispatch(request) }
           catch (error) {
             if (error instanceof SubappPackageError || error instanceof StorageDeniedError || error instanceof StorageQuotaError || error instanceof SubappResourceQuotaError) deniedRequests += 1
@@ -499,7 +503,7 @@ export const createElectronSubappToolRpc = (): SubappToolRpc => ({
 })
 
 export interface SubappSdkDispatcher {
-  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal }): Promise<unknown>
+  dispatch(input: { installation: SubappInstallation; source: "ui" | "service"; request: SubappSdkRequest; uiStorageWritesAllowed?: boolean; jobId?: string; occurrenceId?: string; signal?: AbortSignal; onAiProgress?: (snapshot: ViewSnapshot) => void }): Promise<unknown>
 }
 
 /** 必须在 app.whenReady() 前调用；否则 Electron 不会把自定义 scheme 当成安全标准 origin。 */
@@ -570,6 +574,15 @@ const installPackageProtocol = (targetProtocol: Pick<typeof protocol, "handle">)
     const packageInfo = packageRoots.get(url.hostname)
     if (packageInfo === undefined) return new Response("not found", { status: 404 })
     const relative = decodeURIComponent(url.pathname).replace(/^\/+/, "")
+    // 保留路径由宿主提供，应用包不能覆盖；只暴露固定的 UI 资源，不授予额外权限。
+    if (relative.startsWith("__pi_host/")) {
+      const file = relative === "__pi_host/chat/v1/chat.js" ? "chat.js" : relative === "__pi_host/chat/v1/chat.css" ? "chat.css" : undefined
+      if (file === undefined || sharedChatDirectory === undefined) return new Response("not found", { status: 404 })
+      try {
+        const bytes = await readFile(path.join(sharedChatDirectory, file))
+        return new Response(bytes, { headers: { "content-type": file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8", "cache-control": "no-store" } })
+      } catch { return new Response("not found", { status: 404 }) }
+    }
     if (relative === "service/index.html") {
       return new Response("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'; connect-src 'self' http: https: ws: wss:; object-src 'none'\"><script src=\"./index.js\"></script>", {
         headers: { "content-type": "text/html; charset=utf-8" },
@@ -889,7 +902,7 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
         if (this.#diagnostic) await this.#uiReady
         if (this.#stopping) return serviceError("runtime_unavailable", "Subapp Runtime 正在停止。")
         const requestedTimeout = request.payload["timeoutMs"]
-        const timeoutMs = requestedTimeout === undefined ? 3_000 : typeof requestedTimeout === "number" && Number.isInteger(requestedTimeout) && requestedTimeout >= 1 && requestedTimeout <= 30_000 ? Math.min(requestedTimeout, 3_000) : requestedTimeout
+        const timeoutMs = requestedTimeout === undefined ? 3_000 : typeof requestedTimeout === "number" && Number.isInteger(requestedTimeout) && requestedTimeout >= 1 && requestedTimeout <= 300_000 ? Math.min(requestedTimeout, 3_000) : requestedTimeout
         const result = await this.#callService(view, this.#diagnostic ? { ...request.payload, timeoutMs } : request.payload)
         if (this.#diagnostic && !result.ok) this.#recordDiagnosticUiServiceFailure(request.payload, result.code)
         return result
@@ -951,11 +964,13 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
   }
 
   async #callService(ui: WebContentsView, payload: Record<string, unknown>): Promise<ServiceCallResult> {
-    const { callId, method, input, timeoutMs } = payload
+    const { callId, method, input, timeoutMs, aiProgress } = payload
     if (typeof callId !== "string" || !/^[0-9]{1,20}$/.test(callId) || typeof method !== "string") return serviceError("invalid_argument", "Service 调用参数无效。")
-    if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || typeof timeoutMs !== "number" || timeoutMs < 1 || timeoutMs > 30_000)) return serviceError("invalid_argument", "Service 调用超时必须为 1 至 30000 毫秒。")
     const declaration = this.#methods.get(method)
     if (declaration === undefined || !declaration.allowedCallers.includes("ui")) return serviceError("undeclared", "Service 方法未声明或不允许 UI 调用。")
+    if (aiProgress !== undefined && (aiProgress !== true || !declaration.requiredCapabilities.includes("ai.run"))) return serviceError("invalid_argument", "AI 进度仅可用于声明 ai.run 的 Service 方法。")
+    const maxTimeout = declaration.requiredCapabilities.includes("ai.run") ? 300_000 : 30_000
+    if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || typeof timeoutMs !== "number" || timeoutMs < 1 || timeoutMs > maxTimeout)) return serviceError("invalid_argument", `Service 调用超时必须为 1 至 ${maxTimeout} 毫秒。`)
     if (!isServiceJson(input) || !matchesServiceSchema(input, declaration.inputSchema)) return serviceError("invalid_argument", "Service 方法输入不符合声明。")
     if (declaration.requiredCapabilities.some(capability => capability !== "network.fetch" && capability !== "network.directFetch" && !this.#installation.grant.capabilities.includes(capability))) return serviceError("denied", "Service 方法所需能力未获授权。")
     if (this.#activeServiceCall !== undefined) return serviceError("busy", "该应用已有 Service 调用正在执行。")
@@ -1008,7 +1023,11 @@ class ElectronSubappRuntime implements SubappRuntimeHandle {
       const installation = { ...this.#installation, grant }
       sdkSenders.set(contents.id, async request => {
         if (cancellation !== undefined || this.#stopping || request.operation === "service.call") throw new SubappPackageError("Service 调用已结束。")
-        const pending = this.#dispatcher.dispatch({ installation, source: "service", request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, signal: controller.signal })
+        const onAiProgress = request.operation !== "ai.run" || aiProgress !== true ? undefined : (snapshot: ViewSnapshot): void => {
+          if (cancellation !== undefined || this.#activeServiceCall !== record || ui.webContents.isDestroyed() || !isServiceJson(snapshot)) return
+          try { ui.webContents.send("pi-subapp:ai-progress", { callId, snapshot }) } catch { /* UI 已关闭。 */ }
+        }
+        const pending = this.#dispatcher.dispatch({ installation, source: "service", request, uiStorageWritesAllowed: this.#uiStorageWritesAllowed, signal: controller.signal, onAiProgress })
         pendingSdk.add(pending)
         this.#inflightSdk.add(pending)
         try { return await pending } finally { pendingSdk.delete(pending); this.#inflightSdk.delete(pending) }

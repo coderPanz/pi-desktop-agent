@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url" // 将 file URL 转为标准 path
 import electronBinary from "electron" 
 import { build as esbuild, context as esbuildContext, type Plugin } from "esbuild"
 import { build as viteBuild, createServer } from "vite"
+import tailwindcss from "@tailwindcss/vite"
+import react from "@vitejs/plugin-react"
 
 // 桌面应用根目录：/apps/desktop
 const appRoot = fileURLToPath(new URL("..", import.meta.url)) 
@@ -154,6 +156,22 @@ async function buildRenderer(): Promise<void> {
   await viteBuild({ configFile: path.join(appRoot, "vite.config.ts") })
 }
 
+/** 子应用每次加载时读取当前宿主的聊天组件，不将组件复制进应用包。 */
+async function buildSharedChat(): Promise<void> {
+  await viteBuild({
+    configFile: false,
+    root: path.join(appRoot, "src/renderer"),
+    plugins: [react(), tailwindcss()],
+    define: { "process.env.NODE_ENV": '"production"' },
+    build: {
+      outDir: path.join(outDir, "build/shared-chat"),
+      emptyOutDir: true,
+      lib: { entry: path.join(appRoot, "src/renderer/src/shared-chat/index.tsx"), formats: ["es"], fileName: () => "chat.js", cssFileName: "chat" },
+      rollupOptions: { output: { inlineDynamicImports: true } },
+    },
+  })
+}
+
 /** 
  * 用 Electron 跑一个脚本路径（gate 模式）
  * 用 Node 脚本启动 Electron，把 `main/gate.mjs` 作为 Electron 的主进程入口文件
@@ -200,6 +218,7 @@ async function runDev(): Promise<void> {
   await buildMain()
   await buildPreload()
   await buildSubappWorker()
+  await buildSharedChat()
 
   // 编程式启动 Vite dev server（复用同一份 vite.config.ts，renderer 改动走 HMR）
   const server = await createServer({
@@ -285,6 +304,7 @@ if (isGate) {
   await buildMain()
   await buildPreload()
   await buildSubappWorker()
+  await buildSharedChat()
   await buildRenderer()
   console.log("[build] 完成：dist/main、dist/preload、dist/build、dist/renderer")
 }

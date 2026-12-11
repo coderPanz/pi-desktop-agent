@@ -99,6 +99,12 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     void bridge.renameInstallation(id, name).then(() => refresh())
       .catch(error => onError(error instanceof Error ? error.message : "无法重命名子应用。"))
   }
+  const setAiModel = (id: string, modelId: string | null): void => {
+    const bridge = window.pi?.subapps
+    if (bridge === undefined) { onError("主窗口 Subapp Bridge 不可用。"); return }
+    void bridge.setAiModel(id, modelId).then(() => refresh())
+      .catch(error => onError(error instanceof Error ? error.message : "无法切换子应用模型。"))
+  }
   const uninstallApp = (id: string): void => {
     const bridge = window.pi?.subapps
     if (bridge === undefined || uninstallingId !== undefined) return
@@ -169,5 +175,5 @@ export function useSubapps(hostLoaded: boolean, onError: (message: string) => vo
     setInstallCandidateId(null)
   }
 
-  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, clearingJobsId, jobNotice, installCandidateId, canRotateSigning, rotatingSigning, signingNotice, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, renameApp, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, clearCompletedJobs, closeInstallDialog, rotateSigning }
+  return { installations, workshopOpen, expanded, setExpanded, activeId, uninstallingId, diagnostics, jobs, clearingJobsId, jobNotice, installCandidateId, canRotateSigning, rotatingSigning, signingNotice, refresh, openWorkshop, returnToConversation, openApp, closeApp, reloadApp, renameApp, setAiModel, uninstallApp, loadJobs, loadDiagnostics, toggleApp, revokeCapability, cancelJob, clearCompletedJobs, closeInstallDialog, rotateSigning }
 }

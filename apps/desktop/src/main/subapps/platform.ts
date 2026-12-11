@@ -7,7 +7,7 @@ import type { Models } from "@earendil-works/pi-ai"
 import { createPiRegistry } from "@pi/core"
 import type { SubappCapabilityName, SubappDiagnosticEvent, SubappDiagnosticKind, SubappInstallCandidate, SubappInstallReview, SubappInstallation, SubappJobSummary, SubappPackageManifest, SubappPackageSignature, SubappUpgradeConfirmation } from "@pi/shared-types"
 
-import { createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol, runSubappRuntimeDiagnostic, type SubappRuntimeDiagnosticAiFixture, type SubappRuntimeDiagnosticCase, type SubappRuntimeDiagnosticNetworkFixture, type SubappRuntimeDiagnosticResult, type SubappRuntimeDiagnosticUiStep } from "./electron-runtime-adapter.ts"
+import { configureSubappSharedChat, createElectronSubappJobExecutor, createElectronSubappToolRpc, ElectronSubappRuntimeFactory, installSubappProtocol, runSubappRuntimeDiagnostic, type SubappRuntimeDiagnosticAiFixture, type SubappRuntimeDiagnosticCase, type SubappRuntimeDiagnosticNetworkFixture, type SubappRuntimeDiagnosticResult, type SubappRuntimeDiagnosticUiStep } from "./electron-runtime-adapter.ts"
 import { SubappInstallationStore } from "./installation-store.ts"
 import type { StoredInstallation } from "./installation-store.ts"
 import { createReviewedGrant, SubappInstaller } from "./installer.ts"
@@ -17,6 +17,7 @@ import { SubappRuntimeManager } from "./runtime-manager.ts"
 import { SubappSdkBrokerDispatcher } from "./sdk-dispatcher.ts"
 import { SubappAiSessionManager } from "./ai-session-manager.ts"
 import { SubappAiRunGovernor } from "./ai-run-governor.ts"
+import { SubappAiModels } from "./ai-models.ts"
 import { SubappAiWorkspaceWriter } from "./ai-workspace-writer.ts"
 import { SubappAiCommandRunner } from "./ai-command-runner.ts"
 import { createIsolatedHarnessRunner, SubappAiService } from "./ai-service.ts"
@@ -52,7 +53,8 @@ export class SubappPlatform {
   readonly runtimes: SubappRuntimeManager
   readonly #builder: SubappPackageBuilder
   readonly #buildWorker: string
-  readonly #aiRunnerConfigured: boolean
+  readonly #aiRunnerConfigured: () => boolean
+  readonly #aiModels: SubappAiModels
   readonly #prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>
   readonly #rotateLocalSigning?: () => Promise<void>
   readonly #loadPackageTrust: () => Promise<SubappPackageTrustStore>
@@ -83,7 +85,7 @@ export class SubappPlatform {
   #closing = false
   #restoring = false
 
-  private constructor(input: { host: BrowserWindow; preload: string; hostVersion: string; dataRoot: string; buildWorker: string; aiRunnerConfigured: boolean; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
+  private constructor(input: { host: BrowserWindow; preload: string; hostVersion: string; dataRoot: string; buildWorker: string; aiRunnerConfigured: () => boolean; aiModels: SubappAiModels; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void>; loadPackageTrust: () => Promise<SubappPackageTrustStore>; installations: SubappInstallationStore; runtimes: SubappRuntimeManager; builder: SubappPackageBuilder; candidates: SubappInstallCandidateStore; installer: SubappInstaller; sdk: SubappSdkBrokerDispatcher; aiSessions: SubappAiSessionManager; extensions: SubappExtensionRegistry; jobs: SubappJobScheduler; jobResources: SubappJobResourceGovernor; diagnostics: SubappDiagnostics; migrations: SubappStorageMigrations }) {
     this.#host = input.host
     this.#preload = input.preload
     this.#hostVersion = input.hostVersion
@@ -93,6 +95,7 @@ export class SubappPlatform {
     this.#builder = input.builder
     this.#buildWorker = input.buildWorker
     this.#aiRunnerConfigured = input.aiRunnerConfigured
+    this.#aiModels = input.aiModels
     this.#prepareLocalBuild = input.prepareLocalBuild
     this.#rotateLocalSigning = input.rotateLocalSigning
     this.#loadPackageTrust = input.loadPackageTrust
@@ -115,13 +118,16 @@ export class SubappPlatform {
     this.#host.on("resize", this.#resizeListener)
   }
 
-  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore; loadPackageTrust?: () => Promise<SubappPackageTrustStore>; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void> }): Promise<SubappPlatform> {
+  static async open(input: { dataRoot: string; host: BrowserWindow; preload: string; buildWorker: string; workspaceRoot: string; model?: ModelRef; defaultModel?: () => ModelRef | undefined; models?: Models | (() => Models); registry?: Registry<ToolRegistration>; hostVersion?: string; packageTrust?: SubappPackageTrustStore; loadPackageTrust?: () => Promise<SubappPackageTrustStore>; prepareLocalBuild?: () => Promise<{ sign: (hash: string) => SubappPackageSignature; trust: SubappPackageTrustStore }>; rotateLocalSigning?: () => Promise<void> }): Promise<SubappPlatform> {
+    configureSubappSharedChat(path.join(path.dirname(input.buildWorker), "shared-chat"))
     installSubappProtocol()
     const installations = new SubappInstallationStore(input.dataRoot)
     const workspaceRoot = path.resolve(input.workspaceRoot)
     const workspaceId = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24)
     const aiSessions = new SubappAiSessionManager({ dataRoot: path.join(input.dataRoot, "subapps"), models: input.models })
-    const ai = input.model === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, input.model) })
+    const defaultModel = input.defaultModel ?? (() => input.model)
+    const aiModels = new SubappAiModels(installations, input.models, defaultModel)
+    const ai = input.model === undefined && input.models === undefined ? undefined : new SubappAiService({ sessions: aiSessions, governor: new SubappAiRunGovernor(), runner: createIsolatedHarnessRunner(aiSessions, defaultModel) })
     const jobResources = new SubappJobResourceGovernor({}, { dataRoot: input.dataRoot })
     const diagnostics = new SubappDiagnostics(input.dataRoot)
     const migrations = new SubappStorageMigrations(input.dataRoot)
@@ -179,7 +185,7 @@ export class SubappPlatform {
       })
       return result.response === 1 && await authorized() ? { revalidate: authorized, stillValid } : undefined
     } })
-    const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal, readWorkspace: async (filePath, signal) => {
+    const sdk: SubappSdkBrokerDispatcher = new SubappSdkBrokerDispatcher(input.dataRoot, { id: workspaceId, root: workspaceRoot }, ai === undefined ? undefined : async request => await ai.run({ installationId: request.installation.installationId, sessionName: request.sessionName, profile: request.profile, model: await aiModels.resolve(request.installation.installationId, request.modelId), prompt: request.prompt, grantedCapabilities: request.installation.grant.capabilities, signal: request.signal, onProgress: request.onProgress, readWorkspace: async (filePath, signal) => {
       const result = await sdk.dispatch({ installation: request.installation, source: "service", request: { operation: "workspace.read", payload: { path: filePath } }, signal, jobId: request.jobId, occurrenceId: request.occurrenceId })
       if (typeof result !== "string") throw new SubappPackageError("工作区读取结果无效。")
       return result
@@ -205,7 +211,7 @@ export class SubappPlatform {
         const installation = await installations.get(installationId)
         return !self.#restoring && installation?.state === "ready" && installation.upgrade === undefined && installation.recovery === undefined && runtimes.status(installationId)?.service === "ready" && installation.grant.capabilities.includes("jobs.manage") && installation.grant.capabilities.includes("storage.records")
       },
-    }, (jobId, occurrenceId) => jobResources.beginJobRequest(jobId, occurrenceId))
+    }, (jobId, occurrenceId) => jobResources.beginJobRequest(jobId, occurrenceId), async installation => await aiModels.list(installation.installationId))
     const onUiClose = { current: undefined as ((installationId: string) => void) | undefined }
     const runtimes: SubappRuntimeManager = new SubappRuntimeManager({
       installations,
@@ -240,7 +246,8 @@ export class SubappPlatform {
       hostVersion: input.hostVersion ?? "0.0.0",
       dataRoot: input.dataRoot,
       buildWorker: input.buildWorker,
-      aiRunnerConfigured: ai !== undefined,
+      aiRunnerConfigured: () => ai !== undefined && defaultModel() !== undefined,
+      aiModels,
       prepareLocalBuild: input.prepareLocalBuild,
       rotateLocalSigning: input.rotateLocalSigning,
       loadPackageTrust,
@@ -375,7 +382,7 @@ export class SubappPlatform {
     return this.#candidates.create({ packageHash: published.packageHash, trust: published.trust, manifest: published.manifest, trustedSenderId: input.trustedSenderId, ttlMs: input.ttlMs ?? 5 * 60_000 })
   }
 
-  get aiRunnerConfigured(): boolean { return this.#aiRunnerConfigured }
+  get aiRunnerConfigured(): boolean { return this.#aiRunnerConfigured() }
 
   /** 与安装候选使用相同快照、构建和包校验，但不签名、不发布、不创建候选。 */
   async inspectSubapp(input: { source: string; sourceBoundary?: string }): Promise<SubappPackageManifest> {
@@ -452,6 +459,9 @@ export class SubappPlatform {
   async listInstallations(): Promise<readonly SubappInstallation[]> { return await this.installations.list() }
   async renameInstallation(installationId: string, name: string): Promise<SubappInstallation> {
     return await this.#withInstallationOperation(installationId, async () => await this.installations.rename(installationId, name))
+  }
+  async setAiModel(installationId: string, modelId: string | undefined): Promise<SubappInstallation> {
+    return await this.#withInstallationOperation(installationId, async () => await this.#aiModels.set(installationId, modelId))
   }
   async openUi(installationId: string): Promise<void> {
     const generation = ++this.#uiGeneration

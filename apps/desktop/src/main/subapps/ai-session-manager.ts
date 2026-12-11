@@ -4,12 +4,13 @@ import path from "node:path"
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context"
 import { createModels, type Models } from "@earendil-works/pi-ai"
 import { defineExtension, defineTool, type ConversationId, type ModelRef, type Registry, type ToolRegistration } from "@earendil-works/pi-durable"
-import type { SubappCapabilityName } from "@pi/shared-types"
-import { createPiRegistry, createStorage, HarnessHost } from "@pi/core"
+import type { SubappCapabilityName, ViewSnapshot } from "@pi/shared-types"
+import { createPiRegistry, createStorage, HarnessHost, materializeView } from "@pi/core"
 import { Type } from "typebox"
 
 import { scopedCodingTools, type ScopedCodingTool } from "./scoped-coding-tools.ts"
 import type { ScopedAiToolProxies } from "./scoped-tool-proxies.ts"
+import { subappAiProgress } from "./ai-progress.ts"
 
 export interface SubappContextSnapshot {
   /** 用户显式选择并发送给 Subapp 的快照标识；不是主对话 ID。 */
@@ -122,7 +123,7 @@ export class SubappAiSessionManager {
   }
 
   /** 真实独立 Harness run：只使用该 session 的 Conversation，绝不引用主 Harness。 */
-  async runPrompt(input: { installationId: string; name: string; model: ModelRef; prompt: string; signal: AbortSignal } & ScopedAiToolProxies): Promise<{ output: string; textOutput?: string; chargedTokens: number }> {
+  async runPrompt(input: { installationId: string; name: string; model: ModelRef; prompt: string; signal: AbortSignal; onProgress?: (snapshot: ViewSnapshot) => void } & ScopedAiToolProxies): Promise<{ output: string; textOutput?: string; chargedTokens: number }> {
     const key = `${input.installationId}:${input.name}`
     const opened = this.#open.get(key)
     if (opened === undefined) throw new Error("Subapp AI Session 尚未打开。")
@@ -154,7 +155,16 @@ export class SubappAiSessionManager {
       input.signal.throwIfAborted()
       const abort = (): void => { void opened.host.root.abort(BACKGROUND_CONTEXT).catch(error => console.error("[subapp] AI 取消失败", error)) }
       input.signal.addEventListener("abort", abort, { once: true })
+      let watch: Awaited<ReturnType<typeof opened.host.root.watch>> | undefined
       try {
+        watch = input.onProgress === undefined ? undefined : await opened.host.root.watch(BACKGROUND_CONTEXT)
+        const initial = watch === undefined ? undefined : materializeView(watch.value)
+        const afterEntry = initial?.entries.at(-1)?.id ?? 0
+        if (watch !== undefined) watch.start(async value => {
+          if (!input.signal.aborted) {
+            try { input.onProgress?.(subappAiProgress(materializeView(value), afterEntry)) } catch { /* UI 不可用不能中断 AI。 */ }
+          }
+        })
         input.signal.throwIfAborted()
         const submission = await opened.host.root.submit({ type: "input", content: input.prompt, whenBusy: "reject" }, BACKGROUND_CONTEXT)
         if (input.signal.aborted) await opened.host.root.abort(BACKGROUND_CONTEXT)
@@ -170,7 +180,7 @@ export class SubappAiSessionManager {
           : undefined
         const chargedTokens = typeof last?.usage?.totalTokens === "number" && Number.isSafeInteger(last.usage.totalTokens) && last.usage.totalTokens >= 0 ? last.usage.totalTokens : 0
         return { output, ...(textOutput === undefined ? {} : { textOutput }), chargedTokens }
-      } finally { input.signal.removeEventListener("abort", abort) }
+      } finally { input.signal.removeEventListener("abort", abort); await watch?.stop() }
     } finally {
       lifetime.abort()
       for (const extension of installed.reverse()) opened.registry.uninstall(extension)

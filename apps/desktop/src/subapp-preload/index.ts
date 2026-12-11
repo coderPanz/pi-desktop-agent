@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron"
 
-import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent } from "@pi/shared-types"
+import type { SubappConditionalBatchResult, SubappJobStatus, SubappRecordCondition, SubappRecordEventTransactionResult, SubappRecordMutation, SubappRecordPage, SubappRecordQuery, SubappRecordTransactionAction, SubappRecordTransactionResult, SubappSdkOperation, SubappStorageEventTransactionResult, SubappStorageTransactionAction, SubappStorageTransactionCondition, SubappStorageTransactionResult, SubappTransactionalEvent, ViewSnapshot } from "@pi/shared-types"
 
 import { runCallbackTransaction, runCallbackTransactionAndEmit } from "./callback-transaction.ts"
 
@@ -84,6 +84,11 @@ for (const type of ["dragenter", "dragover", "drop"] as const)
 
 const lifecycleListeners = new Set<(event: { type: "shown" | "hidden" }) => void>()
 const themeListeners = new Set<(theme: "light" | "dark") => void>()
+const aiProgressListeners = new Map<string, (snapshot: ViewSnapshot) => void>()
+ipcRenderer.on("pi-subapp:ai-progress", (_event, value: { callId?: unknown; snapshot?: ViewSnapshot }) => {
+  if (typeof value?.callId !== "string" || value.snapshot === undefined) return
+  try { aiProgressListeners.get(value.callId)?.(value.snapshot) } catch { /* 应用回调不能中断 IPC。 */ }
+})
 ipcRenderer.on("pi-subapp:lifecycle", (_event, value: unknown) => {
   if (typeof value !== "object" || value === null || ((value as { type?: unknown }).type !== "shown" && (value as { type?: unknown }).type !== "hidden")) return
   for (const listener of lifecycleListeners) listener(value as { type: "shown" | "hidden" })
@@ -93,7 +98,7 @@ ipcRenderer.on("pi-subapp:theme", (_event, value: unknown) => {
   for (const listener of themeListeners) listener(value)
 })
 
-const features = new Set(["storage.kv", "storage.kv.delete", "storage.transaction", "storage.transactionAndEmit", "storage.transaction.callback", "storage.transaction.callback.query", "storage.transaction.callback.emit", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "ai.run.outputSchema", "service.call"])
+const features = new Set(["storage.kv", "storage.kv.delete", "storage.transaction", "storage.transactionAndEmit", "storage.transaction.callback", "storage.transaction.callback.query", "storage.transaction.callback.emit", "storage.records", "storage.records.get", "storage.records.query", "storage.records.query.numeric-range", "storage.records.batch", "storage.records.conditionalBatch", "storage.records.transaction", "storage.records.transactionAndEmit", "storage.records.models", "storage.records.models.indexes", "storage.blobs", "workspace", "network.fetch", "system.lifecycle", "system.theme", "tools", "jobs", "jobs.manage", "jobs.schedule", "jobs.scheduleRecurring", "jobs.emitEvent", "jobs.idempotency", "jobs.list", "jobs.delete", "ai.run", "ai.run.outputSchema", "ai.models", "ai.run.modelId", "service.call", "service.call.aiProgress", "service.call.aiLong"])
 let nextServiceCall = 0
 const api = Object.freeze({
   apiVersion: 1,
@@ -132,7 +137,10 @@ const api = Object.freeze({
     onTheme: (listener: (theme: "light" | "dark") => void): (() => void) => { themeListeners.add(listener); return () => themeListeners.delete(listener) },
   }),
   network: Object.freeze({ fetch: async (url: string, method = "GET"): Promise<unknown> => await invoke("network.fetch", { url, method }) }),
-  ai: Object.freeze({ run: async (sessionName: string, profile: string, prompt: string, options?: { outputSchema: Record<string, unknown> }): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt, ...(options === undefined ? {} : { outputSchema: options.outputSchema }) }) }),
+  ai: Object.freeze({
+    models: async (): Promise<{ models: readonly { id: string; name: string }[]; modelId?: string }> => await invoke("ai.models", {}),
+    run: async (sessionName: string, profile: string, prompt: string, options?: { outputSchema?: Record<string, unknown>; modelId?: string }): Promise<{ output: string }> => await invoke("ai.run", { sessionName, profile, prompt, ...(options?.outputSchema === undefined ? {} : { outputSchema: options.outputSchema }), ...(options?.modelId === undefined ? {} : { modelId: options.modelId }) }),
+  }),
   tools: Object.freeze({ handle: (name: string, handler: ToolHandler): void => { if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) throw new Error("Subapp Tool 名称无效。"); if (toolHandlers.has(name)) throw new Error("Subapp Tool 已注册。"); toolHandlers.set(name, handler) } }),
   jobs: Object.freeze({
     handle: (handler: JobHandler): void => { if (jobHandlers.has("default")) throw new Error("Subapp Job Handler 已注册。"); jobHandlers.set("default", handler) },
@@ -151,13 +159,16 @@ const api = Object.freeze({
       if (serviceHandlers.has(name)) throw new Error("Subapp Service 方法已注册。")
       serviceHandlers.set(name, handler)
     },
-    start: (method: string, input: unknown, timeoutMs?: number): { result: Promise<unknown>; cancel: () => void } => {
+    start: (method: string, input: unknown, timeoutMs?: number, onProgress?: (snapshot: ViewSnapshot) => void): { result: Promise<unknown>; cancel: () => void } => {
       const callId = String(++nextServiceCall)
+      if (onProgress !== undefined) aiProgressListeners.set(callId, onProgress)
       const cancel = (): void => { void ipcRenderer.invoke("pi-subapp:service-cancel", { callId }).catch(() => {}) }
       const result = (async () => {
-        const response = await invoke<{ ok: true; value: unknown } | { ok: false; code: string; message: string }>("service.call", { callId, method, input, timeoutMs })
-        if (!response.ok) throw new Error(`${response.code}: ${response.message}`)
-        return response.value
+        try {
+          const response = await invoke<{ ok: true; value: unknown } | { ok: false; code: string; message: string }>("service.call", { callId, method, input, timeoutMs, ...(onProgress === undefined ? {} : { aiProgress: true }) })
+          if (!response.ok) throw new Error(`${response.code}: ${response.message}`)
+          return response.value
+        } finally { aiProgressListeners.delete(callId) }
       })()
       return { result, cancel }
     },
@@ -176,10 +187,10 @@ contextBridge.executeInMainWorld({ func: () => {
   }
   const service = Object.freeze({
     handle: bridge.service.handle,
-    call: async (method: string, input: unknown, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> => {
+    call: async (method: string, input: unknown, options: { timeoutMs?: number; signal?: AbortSignal; onProgress?: (snapshot: ViewSnapshot) => void } = {}): Promise<unknown> => {
       const signal = options.signal
       if (signal?.aborted) throw serviceError("cancelled: Service 调用已取消。")
-      const pending = bridge.service.start(method, input, options.timeoutMs)
+      const pending = bridge.service.start(method, input, options.timeoutMs, options.onProgress)
       signal?.addEventListener("abort", pending.cancel, { once: true })
       if (signal?.aborted) pending.cancel()
       try { return await pending.result }
