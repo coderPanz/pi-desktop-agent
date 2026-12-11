@@ -3,12 +3,12 @@
  */
 import { useEffect } from "react"
 
-import { EntryKind, entryText, liveGenerationText } from "@pi/shared-types"
+import { EntryKind } from "@pi/shared-types"
 import type { ChangeSummaryView, SubappInstallation, ViewEntry, ViewSnapshot } from "@pi/shared-types"
 
-import { toolCallPath, toolResultCallId } from "../docs.ts"
 import type { QueuedItem, ToolSlot } from "../docs.ts"
 import { useStickToBottom } from "../hooks/useStickToBottom.ts"
+import { conversationTimeline, liveAssistantBlocks } from "../lib/conversationTimeline.ts"
 import { subappProgress } from "../lib/subappProgress.ts"
 import { AssistantAvatar } from "./AssistantAvatar.tsx"
 import { Icon } from "./Icon.tsx"
@@ -16,7 +16,7 @@ import { ChangeSummaryCard } from "./ChangeSummaryCard.tsx"
 import { MessageRow } from "./MessageRow.tsx"
 import { StreamingMarkdown } from "./StreamingMarkdown.tsx"
 import { SubappCreationProgress } from "./SubappCreationProgress.tsx"
-import { ToolCard } from "./ToolCard.tsx"
+import { ThinkingDisclosure, ToolTimeline } from "./ToolTimeline.tsx"
 
 export type MessageListProps = {
   readonly snapshot: ViewSnapshot | undefined
@@ -47,11 +47,12 @@ export type MessageListProps = {
 // 已提交历史 + 实时生成 + 实时工具状态 + 排队输入统一组织成对话区 UI 的组件
 export function MessageList({ snapshot, running, tools, queued, installations, installCandidateId, onOpenFile, onCopyPath, onEdited, onRevert, changes, touchedPaths }: MessageListProps) {
   const progress = subappProgress(snapshot, tools, running, installations, installCandidateId)
-  const entries = snapshot === undefined ? [] : visibleEntries(snapshot.entries).filter(entry => !progress.hiddenEntries.has(entry.id))
-  const liveText = snapshot === undefined ? undefined : liveGenerationText(snapshot)
-  const lastAssistant = snapshot === undefined ? undefined : lastAssistantText(snapshot.entries)
-  const streaming = running && liveText !== undefined && liveText !== lastAssistant
-  const empty = entries.length === 0 && !running && tools.length === 0 && queued.length === 0
+  const timeline = conversationTimeline(snapshot, tools, progress.hiddenEntries, progress.hiddenCalls)
+  const entries = snapshot?.entries ?? []
+  // Runtime commits the final entry and removes the live partial in the same transaction.
+  const liveBlocks = running ? liveAssistantBlocks(snapshot) : []
+  const liveLength = liveBlocks.reduce((total, block) => total + block.text.length, 0)
+  const empty = timeline.length === 0 && !running && queued.length === 0
   // 只有用户本来就在底部时才跟随流式内容；往上翻就不动，靠「回到最新」回去
   const { scroller, content, stuck, onScroll, follow, nudge } = useStickToBottom(snapshot?.conversation.id)
   const lastEntry = entries.at(-1)
@@ -66,7 +67,7 @@ export function MessageList({ snapshot, running, tools, queued, installations, i
   // 条目从流式节点变成正式消息时高度会变但不一定触发 ResizeObserver；贴底时补一次。
   useEffect(() => {
     nudge()
-  }, [entries.length, liveText?.length, nudge])
+  }, [entries.length, liveLength, nudge])
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -82,30 +83,22 @@ export function MessageList({ snapshot, running, tools, queued, installations, i
             </div>
           ) : null}
 
-          {entries.map((entry) => {
-            const callId = snapshot === undefined ? undefined : toolResultCallId(entry)
-            const path = snapshot === undefined || callId === undefined ? undefined : toolCallPath(snapshot, callId)
-            return (
-              <MessageRow key={entry.id} entry={entry} path={path} onOpenFile={onOpenFile} onCopyPath={onCopyPath} />
-            )
+          {timeline.map(item => {
+            const key = `${snapshot?.conversation.id ?? ""}:${item.key}`
+            if (item.kind === "entry") return <MessageRow key={key} entry={item.entry} path={undefined} onOpenFile={onOpenFile} onCopyPath={onCopyPath} />
+            if (item.kind === "tools") return <ToolTimeline key={key} tools={item.tools} onOpenFile={onOpenFile} onCopyPath={onCopyPath} />
+            if (item.kind === "thinking") return <ThinkingDisclosure key={key} text={item.text} live={item.live} />
+            const entry: ViewEntry = { id: 0, conversationId: snapshot?.conversation.id ?? 0, kind: EntryKind.assistant, model: [{ role: "assistant", content: [{ type: "text", text: item.text }] }] }
+            return <MessageRow key={key} entry={entry} path={undefined} onOpenFile={onOpenFile} onCopyPath={onCopyPath} />
           })}
-          {tools.filter(slot => !progress.hiddenCalls.has(slot.callId)).map((slot) => (
-            <ToolCard
-              key={slot.callId}
-              slot={slot}
-              path={snapshot === undefined ? undefined : toolCallPath(snapshot, slot.callId)}
-              onOpenFile={onOpenFile}
-              onCopyPath={onCopyPath}
-            />
-          ))}
 
-          {streaming ? (
-            <div>
+          {liveBlocks.map(block => block.kind === "thinking"
+            ? <ThinkingDisclosure key={`live-${snapshot?.conversation.id}-${block.index}`} text={block.text} live />
+            : <div key={`live-${snapshot?.conversation.id}-${block.index}`}>
               <p className="mb-2.5 flex items-center gap-2 text-[12px] font-medium text-secondary"><AssistantAvatar className="size-6" />正在生成</p>
-              <StreamingMarkdown text={liveText} />
-            </div>
-          ) : null}
-          {running && !streaming ? <p className="flex items-center gap-2 text-[12px] text-secondary"><AssistantAvatar className="size-6" />生成中…</p> : null}
+              <StreamingMarkdown text={block.text} />
+            </div>)}
+          {running && liveBlocks.length === 0 && !tools.some(tool => tool.status === "running" || tool.status === "pending") ? <p className="flex items-center gap-2 text-[12px] text-secondary"><AssistantAvatar className="size-6" />正在处理…</p> : null}
 
           {empty ? null : (
             <ChangeSummaryCard
@@ -145,20 +138,4 @@ export function MessageList({ snapshot, running, tools, queued, installations, i
       )}
     </div>
   )
-}
-
-function visibleEntries(entries: readonly ViewEntry[]): readonly ViewEntry[] {
-  return entries.filter((entry) => {
-    if (entry.kind === EntryKind.system) return false
-    if (entry.kind === EntryKind.assistant) return entryText(entry).trim() !== ""
-    return entry.kind === EntryKind.user || entry.kind === EntryKind.toolResult || entry.kind === EntryKind.reset || entry.kind === EntryKind.compaction
-  })
-}
-
-function lastAssistantText(entries: readonly ViewEntry[]): string | undefined {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index]
-    if (entry !== undefined && entry.kind === EntryKind.assistant) return entryText(entry)
-  }
-  return undefined
 }
