@@ -213,6 +213,30 @@ Host 会执行隔离构建并创建 candidate，返回结构化候选信息或�
 
 授予 `workspace.read` 后，单次读取只接受普通文件且最多返回 1 MiB；目录列表最多返回 5000 项。超出限制会返回错误，应用应缩小访问范围。
 
+## 模型选择
+
+已获 `ai.run` 授权的应用，可在左侧应用名称的「…」菜单中选择模型；选择按安装实例保存，重启后仍生效。选择「使用默认模型」后，后续调用跟随宿主模型设置。正在运行的调用继续使用启动时选择的模型。
+
+现有应用无需更改代码：原有 `ai.run(sessionName, profile, prompt)` 会使用该应用选择的模型。应用自己的模型选择器也可使用 SDK（需先声明并获得 `ai.run`）：
+
+```js
+if (window.piSubapp.supports("ai.models")) {
+  const { models, modelId } = await window.piSubapp.ai.models()
+  // models: [{ id, name }]；modelId 是当前应用默认模型，可能不存在。
+}
+
+// 只能在 Service 中调用；modelId 必须来自宿主模型目录。
+const result = await window.piSubapp.ai.run("default", "analysis", "请分析需求", {
+  modelId: "用户选择的模型 ID",
+})
+```
+
+`ai.models()` 可在本地 UI 或 Service 调用，只返回模型 ID、名称和当前默认值，不返回密钥或网关地址。若选择器位于 UI，需通过已声明的 Service 方法传递 `modelId`。显式 `modelId` 只影响本次调用；省略时使用应用选择，再回退到宿主默认模型。旧版本宿主可通过 `supports("ai.run.modelId")` 检测兼容性。
+
+宿主模型目录或凭据变化后，原有选择可能不可用：此时调用会报错，用户可重新选择模型或恢复默认。模型调用仍在独立会话中执行，并受原有权限与资源限制约束。
+
+运行诊断不访问真实模型。提供 AI 模拟响应时，`ai.models()` 返回 `diagnostic-model`；未提供时返回空目录。模拟结果不能证明真实模型可用。
+
 ## 嵌入外部 HTTPS 页面
 
 如果子应用需要嵌入学工系统、管理后台等第三方页面，必须显式声明 `external.embed` 与允许的 origin。Host 只放行这些 origin，第三方页面仍不能访问 WorkPi 主窗口或 Subapp SDK。
